@@ -130,14 +130,17 @@ pub struct LibraryRootAddArgs {
     /// Scan only main files that match, or that are in a folder that matches. `*` stands for any part
     /// of a name, `?` for one character, `**` for any number of folders. A pattern without `/`
     /// matches a name at any depth, another one the path from the root. Can be repeated. Match the
-    /// names of converted files too, or their originals are converted again.
+    /// names of converted files too. If one is left out, its original is converted again; if it
+    /// replaced its original, the film leaves the library.
     #[arg(long = "include-glob")]
     pub include_glob: Vec<String>,
     /// Leave out files and folders that match, with the same pattern signs as `--include-glob`. The
-    /// next full scan marks files that VOOM knew before as absent. Can be repeated.
+    /// next full scan marks files that VOOM knew before as absent. Can be repeated. Do not leave out
+    /// converted files, for the reasons given at `--include-glob`.
     #[arg(long = "exclude-glob")]
     pub exclude_glob: Vec<String>,
-    /// Primary-media extension allowlist. Empty = the built-in default set.
+    /// Primary-media extension allowlist. Empty = the built-in default set. Include the extension of
+    /// converted files, for the reasons given at `--include-glob`.
     #[arg(long = "extension")]
     pub extension: Vec<String>,
     #[arg(long, default_value_t = SymlinkPolicyArg::Reject)]
@@ -172,19 +175,23 @@ pub struct LibraryRootUpdateArgs {
     /// Scan only main files that match, or that are in a folder that matches. `*` stands for any part
     /// of a name, `?` for one character, `**` for any number of folders. A pattern without `/`
     /// matches a name at any depth, another one the path from the root. Can be repeated. Match the
-    /// names of converted files too, or their originals are converted again.
+    /// names of converted files too. If one is left out, its original is converted again; if it
+    /// replaced its original, the film leaves the library.
     #[arg(long = "include-glob")]
     pub include_glob: Option<Vec<String>>,
     /// Remove all include patterns.
     #[arg(long, conflicts_with = "include_glob")]
     pub clear_include_globs: bool,
     /// Leave out files and folders that match, with the same pattern signs as `--include-glob`. The
-    /// next full scan marks files that VOOM knew before as absent. Can be repeated.
+    /// next full scan marks files that VOOM knew before as absent. Can be repeated. Do not leave out
+    /// converted files, for the reasons given at `--include-glob`.
     #[arg(long = "exclude-glob")]
     pub exclude_glob: Option<Vec<String>>,
     /// Remove all exclude patterns.
     #[arg(long, conflicts_with = "exclude_glob")]
     pub clear_exclude_globs: bool,
+    /// Replace the primary-media extension allowlist. Include the extension of converted files, for
+    /// the reasons given at `--include-glob`.
     #[arg(long = "extension")]
     pub extension: Option<Vec<String>>,
     #[arg(long)]
