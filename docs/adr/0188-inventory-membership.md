@@ -107,6 +107,15 @@ Keep compatible histories when undated visits can wait.
 
 #1433 checks the effect of choosing a primary on both addresses,
 including lookup pins, resulting allocation bounds and alternatives.
+A higher primary proves allocation of intervening replacements.
+Reserve the lookup and the compulsory part of each visit, including a
+shared destination outside inventory. A last rename must fit after
+release and before the next excluding start. Preserve the pair if
+either order fits, or another affordable visit avoids the conflict.
+
+- **Count feasible visits separately.** verified: [#1431 review 5, finding 5.1](https://github.com/randomparity/voom-v2/issues/1431#issuecomment-8194787855)
+  shows a primary keeping the destination past the film’s deadline.
+
 #1422 combines eligible statements
 with the shared movement budget. #1423 reconciles conditional
 indexing and carried holds across earlier batches.
