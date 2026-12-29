@@ -54,8 +54,7 @@ fn inventory_hold_path_held_earlier_stays_and_deadlines_bound_departure() {
         index.scans.insert(ScanSessionId(i as u64), i);
     }
     index.index_starts(&vec![Some(film); n]);
-    index.offer(0..n, index.assets[&primary]);
-    index.finish();
+    index.offer(0..n, primary, None);
     let mut occupied = Occupants::new();
     let mut visits = VisitWindows::default();
     for i in (0..n).step_by(4) {
@@ -128,13 +127,69 @@ fn inventory_hold_path_held_repeated_trips_preserve_the_initial_arrival_cost() {
                     .enumerate()
                     .map(|(i, m)| (m, i)),
             );
-            let candidate = starts.candidate(film, (2 * trips + extra) as u64, Some(n));
+            let candidate = starts.candidate(film, (2 * trips + extra) as u64, Some(n), None);
             assert!(candidate.affordable);
             assert_eq!(candidate.excluded, 2);
             assert_eq!(candidate.allocated, 0);
             assert_eq!(candidate.delayed.is_some(), extra == 1);
             if extra == 1 {
                 assert!(matches!(candidate.delayed, Some(VisitAddress::Return(_))));
+            }
+        }
+    }
+}
+
+#[test]
+fn inventory_hold_path_primary_pair_keeps_bounded_alternatives() {
+    for (n, reverse) in [
+        (3_usize, false),
+        (16, false),
+        (63, false),
+        (128, false),
+        (128, true),
+    ] {
+        let mut index = Primaries::default();
+        let film = FileLocationId(0);
+        let entry = InventoryEntryId(1);
+        for at in 0..n {
+            index.scans.insert(ScanSessionId(at as u64), at);
+        }
+        index.index_starts(&vec![Some(film); n]);
+        let mut all = Vec::new();
+        let height = (2 * n - 1).ilog2() as usize + 1;
+        for i in 1..=1024 {
+            let i = if reverse { 1025 - i } else { i };
+            let id = FileLocationId(i);
+            let asset = FileAssetId(i % 5);
+            let at = InventoryEntryId((i / 5) % 4);
+            let start = usize::try_from((i * 11) % n as u64).unwrap();
+            let len = usize::try_from((i * 7) % (n - start) as u64).unwrap();
+            let range = start..start + len + 1;
+            index.assets.insert(id, asset);
+            NODES.set(0);
+            index.offer(range.clone(), id, Some(at));
+            assert!((1..=2 * height).contains(&NODES.get()));
+            assert!(index.nodes.iter().all(|node| node.len() <= 6));
+            all.push((range, id, asset, at));
+        }
+        all.sort_unstable_by_key(|offer| offer.1);
+        for (&scan, &pos) in &index.scans {
+            let asset = FileAssetId(scan.0 % 5);
+            index.assets.insert(film, asset);
+            let first = all
+                .iter()
+                .find(|(range, _, a, e)| range.contains(&pos) && *a != asset && *e != entry);
+            let bound = first.map_or(1025, |(_, id, _, _)| id.0);
+            for limit in [bound, bound + 1] {
+                NODES.set(0);
+                let found = index.has_primary(PrimaryLookup {
+                    entry,
+                    id: film,
+                    pos,
+                    limit: Some(FileLocationId(limit)),
+                });
+                assert_eq!(found, first.is_some() && limit > bound);
+                assert!((1..=height).contains(&NODES.get()));
             }
         }
     }

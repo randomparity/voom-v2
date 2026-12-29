@@ -105,8 +105,18 @@ Keep compatible histories when undated visits can wait.
 - **Count distinct assets alone.** verified: [#1426 review 3, finding 3.1](https://github.com/randomparity/voom-v2/issues/1426#issuecomment-8188042782)
   shows a forced alias at the film’s address despite a primary elsewhere.
 
-#1433 checks the effect of choosing a primary on both addresses,
-including lookup pins, resulting allocation bounds and alternatives.
+#1433 requires simultaneous visits at different addresses. A higher
+primary ID proves intervening allocations at lookup. Test a paid
+arrival after an undated displacement when the budget allows it.
+Retain a choice on a different asset after excluding the lookup
+address. #1435 checks subsequent destination occupancy, allocation,
+release order, deadlines and competing renames.
+
+- **Count distinct assets without addresses.** verified: the live
+  rooted address index in migration 0001 forbids two occupants at the
+  same lookup. The prior asset count in `Primaries::protects` at
+  `8b823e87` did not exclude that address.
+
 #1422 combines eligible statements
 with the shared movement budget. #1423 reconciles conditional
 indexing and carried holds across earlier batches.

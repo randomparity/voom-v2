@@ -8796,6 +8796,271 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_primary_pair_needs_a_different_live_address() {
+        for alias in [true, false] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let primary = if alias {
+                Some(w.alias("primary.mkv").await)
+            } else {
+                None
+            };
+            // The old asset at film cannot coexist with its replacement.
+            // A second address of that asset still can.
+            w.retire(w.location).await;
+            w.tx.commit().await.unwrap();
+            w.location = seed_rooted_location(&pool, w.root, "film.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.legacy(film(1), false).await;
+            w.add_bundle(primary).await;
+            if alias {
+                let walk = w.start(ScanScope::Full).await;
+                w.record(walk, vec![observation("primary.mkv")], false)
+                    .await
+                    .unwrap();
+                w.finish(walk).await;
+            } else {
+                w.skip_film().await;
+            }
+            let id = w.start(ScanScope::Inventory).await;
+            w.record(id, vec![film(1)], false).await.unwrap();
+            assert_eq!(w.proof().await, (None, alias.then_some(w.location)));
+            w.prepare(id).await;
+            if !alias {
+                let location = w.location;
+                w.rejects_completion(
+                    &pool,
+                    id,
+                    &format!("UPDATE inventory_entries SET withheld_location_id={location}"),
+                )
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_primary_pair_lookup_at_the_destination_pins_an_alias() {
+        for moves in [1, 2] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let alias = w.alias("away.mkv").await;
+            w.tx.commit().await.unwrap();
+            let primary = seed_rooted_location(&pool, w.root, "other.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.retire(primary).await;
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='other.mkv',
+                 epoch=? WHERE id=?",
+            )
+            .bind(moves)
+            .bind(alias)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            w.add_bundle(None).await;
+            // The size mismatch forces a lookup at the final address.
+            let first = w.start(ScanScope::Inventory).await;
+            let mut other = observation("other.mkv");
+            other.size_bytes = 2;
+            w.record(first, vec![film(1), other], false).await.unwrap();
+            w.finish(first).await;
+            let walk = w.start(ScanScope::Full).await;
+            w.skip_both(walk).await;
+            if moves == 1 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_primary_pair_must_precede_immobile_displacement() {
+        for (moves, gone) in [(0, true), (1, false), (1, true), (2, true)] {
+            for displaced in [true, false] {
+                let (pool, db) = fresh_pool().await;
+                let mut w = Walks::from_database(pool.clone(), db).await;
+                w.legacy(film(1), false).await;
+                w.skip_film().await;
+                if moves == 0 {
+                    w.retire(w.location).await;
+                } else {
+                    if moves == 2 {
+                        w.move_film("temporary.mkv").await;
+                    }
+                    w.move_film("away.mkv").await;
+                }
+                // Marks 1,1,3. If primary 3 proves allocation of 2,
+                // a film that left the lookup address must have paid
+                // for arrival after 2 as well as its final rename.
+                if displaced {
+                    let successor = w.alias("film.mkv").await;
+                    if gone {
+                        w.retire(successor).await;
+                    }
+                }
+                w.tx.commit().await.unwrap();
+                seed_rooted_location(&pool, w.root, "other.mkv").await;
+                w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                    .await
+                    .unwrap();
+                if !displaced {
+                    let successor = w.alias("film.mkv").await;
+                    if gone {
+                        w.retire(successor).await;
+                    }
+                }
+                w.add_bundle(None).await;
+                if displaced && moves < 2 {
+                    w.reject_forged_hold(&pool).await;
+                } else {
+                    w.accept_possible_hold().await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_primary_pair_must_respect_a_witnessed_alias() {
+        for alias_first in [true, false] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.legacy(film(1), false).await;
+            w.skip_film().await;
+            w.move_film("temporary.mkv").await;
+            w.move_film("away.mkv").await;
+            let alias = if alias_first {
+                Some(w.alias("film.mkv").await)
+            } else {
+                None
+            };
+            w.tx.commit().await.unwrap();
+            let primary = seed_rooted_location(&pool, w.root, "other.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.retire(primary).await;
+            let alias = match alias {
+                Some(id) => id,
+                None => w.alias("film.mkv").await,
+            };
+            let seen = w.start(ScanScope::Inventory).await;
+            w.interrupt(seen).await;
+            w.retire(alias).await;
+            w.add_bundle(None).await;
+            // An interrupted start witnesses the unmoved alias. Even
+            // a paid arrival cannot displace it if the chosen primary
+            // proves it had already been allocated at the full writer.
+            if alias_first {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_primary_pair_relisting_does_not_extend_a_retired_alias() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let alias = w.alias("other.mkv").await;
+        sqlx::query("UPDATE file_locations SET epoch=1 WHERE id=?")
+            .bind(alias)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let mut other = observation("other.mkv");
+        other.size_bytes = 2;
+        let first = w.start(ScanScope::Inventory).await;
+        w.record(first, vec![film(1), other.clone()], false)
+            .await
+            .unwrap();
+        w.finish(first).await;
+        w.retire(alias).await;
+        w.tx.commit().await.unwrap();
+        seed_rooted_location(&pool, w.root, "other.mkv").await;
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        let second = w.start(ScanScope::Inventory).await;
+        w.record(second, vec![film(1), other], false).await.unwrap();
+        w.finish(second).await;
+        // Relisting keeps the first ID without another lookup. Its
+        // replacement can be the primary at the subsequent full walk.
+        let held: i64 = sqlx::query_scalar(
+            "SELECT withheld_location_id FROM inventory_entries WHERE provider_relative_locator='other.mkv'",
+        )
+        .fetch_one(w.tx.raw_conn())
+        .await
+        .unwrap();
+        assert_eq!(held, alias);
+        let full = w.start(ScanScope::Full).await;
+        w.skip_both(full).await;
+        w.add_bundle(None).await;
+        w.accept_possible_hold().await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_primary_pair_selected_after_relisting_must_have_survived() {
+        for (moves, earlier) in [(1, false), (2, false), (1, true), (2, true)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let first = w.start(ScanScope::Inventory).await;
+            w.tx.commit().await.unwrap();
+            let primary = seed_rooted_location(&pool, w.root, "other.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            let mut other = observation("other.mkv");
+            other.size_bytes = 2;
+            w.record(first, vec![film(1), other.clone()], false)
+                .await
+                .unwrap();
+            w.finish(first).await;
+            sqlx::query("UPDATE file_locations SET epoch=? WHERE id=?")
+                .bind(moves)
+                .bind(primary)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            w.retire(primary).await;
+            let alias = w.alias("other.mkv").await;
+            let second = w.start(ScanScope::Inventory).await;
+            w.record(second, vec![film(1), other], false).await.unwrap();
+            w.finish(second).await;
+            if earlier {
+                // The interference ends before lookup, but 2 must
+                // also have survived the interval leading up to it.
+                let seen = w.start(ScanScope::Inventory).await;
+                w.interrupt(seen).await;
+                w.retire(alias).await;
+                w.alias("high.mkv").await;
+                let full = w.start(ScanScope::Full).await;
+                w.skip_both(full).await;
+            } else {
+                let full = w.start(ScanScope::Full).await;
+                w.skip_both(full).await;
+                let seen = w.start(ScanScope::Inventory).await;
+                w.interrupt(seen).await;
+                w.retire(alias).await;
+            }
+            // Neither sequence witnesses 2 directly. Choosing 2
+            // requires it to survive from the inherited visit through
+            // the full writer. Yielding to 3 and returning costs two.
+            w.add_bundle(None).await;
+            if moves == 1 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_primary_indexes_aliases_once_across_walks() {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;
