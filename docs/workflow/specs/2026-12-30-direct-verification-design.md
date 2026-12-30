@@ -28,7 +28,9 @@ readable. Reusing the inventory lease field would violate migration
 Resolve the selected entry and pin under the request writer lock.
 Require the current completed, lease-bound inventory for the same
 root, owner, epoch and primary. Check its saved observation and
-typed sidecars. A newer inventory attempt, missing entry, or later
+typed sidecars. Bind a digest of the typed group at request and check
+it at start, publication and completion. Returned sidecar evidence
+omits identity and mtime. A newer inventory attempt, missing entry, or later
 full sighting of this path requires re-inventory. Preserve the
 membership references used by history validation. A later direct
 verification may reuse the same revision and reads the bytes anew.
@@ -45,7 +47,9 @@ errors that roll back replay reservations. Require one sequence-zero
 observation matching primary facts, hash evidence and ordered sidecar
 paths, roles and sizes. Only the owner sees sidecar identity and mtime
 during hashing. Keep #1450's publication savepoint and protected
-replacement rejection. Successful batch publication remains durable
+replacement rejection. Reject verification if a protected sidecar,
+including external audio, could not be replaced. Retain existing
+full-scan and audio publication rules. Successful batch publication remains durable
 if completion fails later. Only full scans retire absent locations.
 
 ## Owner and wire
@@ -63,7 +67,8 @@ symlinks, nonregular files, escapes, held paths, excluded ancestors,
 disallowed primary extensions, role changes or metadata drift.
 Apply existing file patterns and sidecar classification including
 external audio. Validate association with the saved primary without
-looking for competitors. Use the owner's normal hash and guarded
+looking for competitors. Confirm read access by opening each named
+regular file without reading its payload, including on the final check. Use the owner's normal hash and guarded
 ffprobe path. Compare identity, size and mtime of each hash result
 to the corresponding member. Do not accept degraded evidence.
 
