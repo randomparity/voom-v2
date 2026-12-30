@@ -3083,9 +3083,11 @@ async fn batch_observations_read_only_the_checked_batch() {
 thread_local! {
     pub(super) static WINDOW_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PRIMARY_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static ASSIGNMENT_GROUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static ASSIGNMENT_EDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OMISSION_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SIDECAR_PAGES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-    static ASSIGNMENT_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(super) static ASSIGNMENT_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn count_window_comparison() {
@@ -3103,6 +3105,16 @@ pub(super) fn count_omission_candidate() {
 pub(super) fn count_sidecar_page(rows: usize) {
     let (total, largest) = SIDECAR_PAGES.get();
     SIDECAR_PAGES.set((total + rows, largest.max(rows)));
+}
+
+pub(super) fn count_assignment_group() {
+    ASSIGNMENT_GROUPS.set(ASSIGNMENT_GROUPS.get() + 1);
+    count_assignment_step();
+}
+
+pub(super) fn count_assignment_edge() {
+    ASSIGNMENT_EDGES.set(ASSIGNMENT_EDGES.get() + 1);
+    count_assignment_step();
 }
 
 pub(super) fn count_assignment_step() {
@@ -6248,6 +6260,75 @@ mod inventory {
         ).await;
     }
 
+    #[tokio::test]
+    async fn inventory_hold_assignment_requires_the_same_paths_and_trips_across_pages() {
+        for reverse in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.retire(w.location).await;
+            let mut files = separated_listings(1);
+            files.push(observation("b.mkv"));
+            if reverse {
+                files.reverse();
+            }
+            let first = w.start(ScanScope::Inventory).await;
+            w.record(first, files, false).await.unwrap();
+            w.finish(first).await;
+            // Allocate the ID above the initial mark. Its final address
+            // and later retirement are known, unlike its earlier visits.
+            let held = w.alias("z.mkv").await;
+            w.retire(held).await;
+            for (n, names) in [
+                vec!["film.mkv"],
+                vec!["b.mkv"],
+                vec!["b.mkv"],
+                vec!["film.mkv", "z.mkv"],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if n == 1 {
+                    let low = w.start(ScanScope::Inventory).await;
+                    w.interrupt(low).await;
+                }
+                // Each higher alias retires at its own full walk.
+                w.alias("high.mkv").await;
+                let members = names.into_iter().map(str::to_owned).collect::<Vec<_>>();
+                w.legacy(with_sidecars("primary.mkv", &members), false)
+                    .await;
+            }
+            sqlx::query(
+                "UPDATE inventory_entries SET withheld_location_id=?
+                WHERE provider_relative_locator IN ('film.mkv','b.mkv','z.mkv')",
+            )
+            .bind(held)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            sqlx::query("UPDATE file_locations SET epoch=4 WHERE id=?")
+                .bind(held)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            let id = w.start(ScanScope::Inventory).await;
+            // A must precede the empty start. The B walks cannot
+            // cover A, and C needs the only remaining offer for A.
+            w.prepare(id).await;
+            let mut wrong = w.completion_input(id).await;
+            wrong.observation_count += 1;
+            assert!(matches!(
+                w.repo.prepare_completion_in_tx(&mut w.tx, wrong).await,
+                Err(VoomError::Conflict(_))
+            ));
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!("UPDATE file_locations SET epoch=3 WHERE id={held}"),
+            )
+            .await;
+        }
+    }
+
     // Use a later location as the common ID. All of these starts are
     // empty, so returning after each intervening start costs one more
     // move than changing addresses directly.
@@ -6354,7 +6435,7 @@ mod inventory {
 
     #[tokio::test]
     async fn inventory_hold_assignment_keeps_earlier_and_later_affordable_pairs() {
-        for together in [2, 3] {
+        for (together, protected) in [(2, true), (3, true), (2, false), (3, false)] {
             let (pool, db) = fresh_pool().await;
             let mut w = Walks::from_database(pool.clone(), db).await;
             w.retire(w.location).await;
@@ -6364,7 +6445,8 @@ mod inventory {
                 .unwrap();
             w.finish(first).await;
             w.omit(ScanScope::Full).await;
-            let location = shared_omissions(&mut w, "away.mkv", 2).await;
+            let moves = if protected { 2 } else { 3 };
+            let location = shared_omissions(&mut w, "away.mkv", moves).await;
             w.retire(location).await;
 
             // There are three slots for two addresses. Only one adjacent
@@ -6373,6 +6455,13 @@ mod inventory {
             for slot in 2..=3 {
                 if slot == together {
                     w.alias("high.mkv").await;
+                    // Without protection this walk cannot acquire either
+                    // hold. The two empty starts then force an extra trip.
+                    if protected {
+                        w.legacy(with_sidecars("primary.mkv", &["z.mkv".to_owned()]), false)
+                            .await;
+                        continue;
+                    }
                 }
                 w.omit(ScanScope::Full).await;
             }
