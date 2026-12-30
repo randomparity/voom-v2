@@ -239,6 +239,12 @@ full sighting of the selected path requires a completed re-inventory.
 Otherwise the saved assignment stands until re-inventory, including
 when a stronger match has appeared on disk.
 
+Record one digest per completed inventory and primary on first
+selection. Every verification references that pair. The assignment
+survives a failed start or an attempt with no accepted batch.
+Index attempts by the same pair so selecting one movie never
+requires reading the other movies' attempts.
+
 Check the named group on the owner before hashing and again after
 probing, without directory enumeration. Recheck root and read access
 before sending evidence. Fence batch publication on the revision,

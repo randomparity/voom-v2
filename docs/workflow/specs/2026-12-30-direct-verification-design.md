@@ -52,6 +52,22 @@ including external audio, could not be replaced. Retain existing
 full-scan and audio publication rules. Successful batch publication remains durable
 if completion fails later. Only full scans retire absent locations.
 
+## One assignment across attempts
+
+The first verification request establishes the group digest for
+the completed inventory ID and primary locator in migration 0066.
+Every attempt refers to that pair. Keep its own session, ticket
+and any bound lease even when no batch arrives. The observation
+index alone misses those attempts. A digest mismatch or missing link
+is a database error. The entire admission transaction rolls back,
+including a newly created digest. Never replace a prior digest.
+
+Use the two-part key for both the group and the attempt index.
+Keep the latest published sighting check. Each primary in that
+inventory is independent. Only a fresh completed inventory can
+establish another assignment for the same movie. A historical
+start joins its own saved digest without current eligibility checks.
+
 ## Historical verification binding
 
 Read the verification binding by session ID before routing a fresh
