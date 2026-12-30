@@ -3528,6 +3528,57 @@ async fn webvtt_fixture(preflight: &voom_ffmpeg_worker::FfmpegPreflight, dir: &P
     input
 }
 
+/// Issue #1438: `FFmpeg` marks the first track of a type as default when none is marked.
+#[tokio::test]
+async fn a_video_conversion_leaves_the_default_marks_alone() {
+    let preflight = preflight_from_process_env().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cues = dir.path().join("cues.srt");
+    std::fs::write(&cues, "1\n00:00:00,100 --> 00:00:00,400\nText\n").unwrap();
+    // Video, two sound tracks and two subtitle tracks.
+    for marks in [["0"; 5], ["default", "0", "0", "0", "default"]] {
+        let name = marks.concat();
+        let input = dir.path().join(format!("{name}.mkv"));
+        let output = dir.path().join(format!("{name}-output.mkv"));
+        let mut command = tokio::process::Command::new(&preflight.ffmpeg_path);
+        command
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x64:rate=10:duration=0.5")
+            .args(["-f", "lavfi", "-i", "anullsrc=cl=mono:r=48000:d=0.5", "-i"])
+            .arg(&cues)
+            .args([
+                "-map", "0", "-map", "1", "-map", "1", "-map", "2", "-map", "2",
+            ])
+            .args(["-c:v", "libx264", "-c:a", "flac", "-c:s", "srt"]);
+        for (index, mark) in marks.iter().enumerate() {
+            command.args([&format!("-disposition:{index}"), *mark]);
+        }
+        flac_command(command.arg(&input)).await;
+        let profile = TranscodeVideoProfile::default_hevc();
+        let request = with_real_expected(
+            basic_request(&input, &output, dir.path(), "mkv", "hevc", profile),
+            &input,
+        )
+        .await;
+
+        handle_transcode_video(&request, &ffmpeg_config(&preflight))
+            .await
+            .unwrap();
+
+        let expected = marks.map(|mark| i64::from(mark == "default"));
+        for path in [&input, &output] {
+            let probe = flac_physical_probe(&preflight.ffprobe_path, path).await;
+            let found: Vec<_> = probe["streams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|stream| stream["disposition"]["default"].as_i64().unwrap())
+                .collect();
+            assert_eq!(found, expected, "{}", path.display());
+        }
+    }
+}
+
 /// Issue #1225: `FFmpeg` can neither copy nor decode a Matroska `WebVTT` track.
 #[tokio::test]
 async fn webvtt_subtitles_become_srt_with_their_cues_and_flags() {
