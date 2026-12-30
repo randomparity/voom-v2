@@ -196,8 +196,20 @@ used by a comparison even if a change ends inheritance.
   [#1391 review 10](https://github.com/randomparity/voom-v2/issues/1391#issuecomment-8220480376)
   identifies cumulative counts that contradict other sightings.
 
-#1450 owns publication of new groups, eligibility changes and
-compatibility. #1354 owns authenticated delivery.
+#1450 adds counted completion to the store. A bound inventory must
+declare the number of nonempty groups, including zero. Supply an
+empty list for each unstaged primary at completion. Install references,
+changed holds, omissions and success inside one savepoint. A caller
+can commit a rejection without exposing partial publication. A later
+inventory without a binding clears current references and supplies
+no groups. Earlier groups remain historical.
+
+Deploy the checked readers and writer together before enabling
+authenticated delivery in #1354. Until then, existing callers send
+no tally. Use `voom init` for the binary’s current schema. This writer
+uses the tables from 0060 and adds no migration. Stop grouped delivery
+before rolling back and restore the pre-rollout backup if returning
+to a writer that cannot maintain membership.
 
 ## Context
 
