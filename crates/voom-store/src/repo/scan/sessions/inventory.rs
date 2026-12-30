@@ -434,6 +434,8 @@ const COMPLETION_SOURCES: &str = "
     SELECT a.*, i.id AS incoming_ordinal, i.withheld_location_id,
            i.provider_relative_locator AS entry_locator, i.missing, i.verified_at,
            g.session_id AS group_source, g.sidecars_json AS group_members,
+           prior.id AS previous_inventory, prior.scoped_lease_id AS previous_binding,
+           binding.id AS previous_lease, sighting.scan_session_id AS previous_sighting,
            old.session_id AS previous_group, old.sidecars_json AS previous_members,
            CASE WHEN s.scoped_lease_id IS NOT NULL THEN (
                SELECT d.evidence_json FROM scan_observations d
@@ -441,7 +443,9 @@ const COMPLETION_SOURCES: &str = "
                WHERE d.provider_relative_locator=i.provider_relative_locator
                  AND d.scan_session_id<x.source_id AND direct.storage_root_id=?1
                  AND direct.scope IN ('full','verify')
-                 AND (old.session_id IS NULL OR d.scan_session_id>old.session_id)
+                 -- Seek both bounds. The lower walk is itself inventory,
+                 -- so it cannot satisfy the direct scope predicate.
+                 AND d.scan_session_id>=coalesce(old.session_id,-9223372036854775808)
                ORDER BY d.scan_session_id DESC LIMIT 1
            ) END AS direct_evidence,
            hr.id AS held_root,
@@ -471,11 +475,15 @@ const COMPLETION_SOURCES: &str = "
         AND a.provider_relative_locator=i.provider_relative_locator
     LEFT JOIN inventory_groups g ON g.session_id=x.source_id
         AND g.primary_locator=i.provider_relative_locator
-    LEFT JOIN inventory_groups old ON old.primary_locator=i.provider_relative_locator
-        AND old.session_id=CASE WHEN s.scoped_lease_id IS NOT NULL THEN (
+    LEFT JOIN scan_sessions prior ON prior.id=CASE WHEN s.scoped_lease_id IS NOT NULL THEN (
             SELECT id FROM scan_sessions WHERE storage_root_id=?1 AND scope='inventory'
             AND status='succeeded' AND id<x.source_id ORDER BY id DESC LIMIT 1
         ) END
+    LEFT JOIN leases binding ON binding.id=prior.scoped_lease_id
+    LEFT JOIN scan_observations sighting ON sighting.scan_session_id=prior.id
+        AND sighting.provider_relative_locator=i.provider_relative_locator
+    LEFT JOIN inventory_groups old ON old.session_id=prior.id
+        AND old.primary_locator=i.provider_relative_locator
     LEFT JOIN file_locations h ON h.id=i.withheld_location_id
         AND h.address_state='rooted' AND h.provider_relative_locator IS NOT NULL
         AND h.legacy_kind IS NULL AND h.legacy_locator IS NULL

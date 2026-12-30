@@ -212,7 +212,18 @@ pub(super) fn changed(
     } else {
         members(&string_column(row, "group_members")?, observed, staged)?
     };
-    let previous = if optional_scan_session_id(row, "previous_group")?.is_some() {
+    // Only a legacy walk or a real omission can lack a group. A lost
+    // group would otherwise look like a change and cut the hold chain.
+    let prior = optional_scan_session_id(row, "previous_inventory")?;
+    let binding = optional_u64_column(row, "previous_binding")?;
+    let sighting = optional_scan_session_id(row, "previous_sighting")?;
+    let group = optional_scan_session_id(row, "previous_group")?;
+    if binding != optional_u64_column(row, "previous_lease")?
+        || group != prior.filter(|_| binding.is_some() && sighting.is_some())
+    {
+        return Err(VoomError::database("invalid previous inventory group"));
+    }
+    let previous = if group.is_some() {
         members(&string_column(row, "previous_members")?, observed, false)?
     } else {
         Vec::new()

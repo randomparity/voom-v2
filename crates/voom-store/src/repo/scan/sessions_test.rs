@@ -3922,6 +3922,29 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn publication_lost_group_cannot_turn_an_inherited_hold_into_a_new_lookup() {
+        for damage in [
+            "DELETE FROM inventory_groups WHERE session_id=1",
+            "UPDATE scan_sessions SET scoped_lease_id=NULL WHERE id=1",
+            "UPDATE scan_sessions SET scoped_lease_id=99 WHERE id=1",
+            "DELETE FROM scan_observations WHERE scan_session_id=1",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            for _ in 0..2 {
+                let id = w.grouped(vec![film(1)]).await;
+                w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
+                w.publish(id, 1).await.unwrap();
+            }
+            assert_eq!(w.current().await, [Some(2)]);
+            let empty = w.grouped(vec![]).await;
+            // The hold at walk two is inherited. A damaged predecessor
+            // cannot supply a change that stops validation at walk two.
+            w.rejects_completion(&pool, empty, damage).await;
+        }
+    }
+
+    #[tokio::test]
     async fn publication_atomic_even_if_success_fails_after_installing_singletons() {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;
