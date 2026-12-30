@@ -70,7 +70,9 @@ association for an observed primary. Only a running walk being
 completed may propose a singleton from an unstaged primary. Interrupted
 pages cannot supply a revision. A successful grouped walk requires a
 group for every observed primary, including explicit empty lists.
-Use a bounded index range for direct proof after a saved group.
+Check overlap once for each completed revision used on either side
+before accepting its comparison. Use a bounded index range for
+direct proof after a saved group.
 
 A change forces a lookup
 in the completion statement, after the batches. An unchanged set keeps
