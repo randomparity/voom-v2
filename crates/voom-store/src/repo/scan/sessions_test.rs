@@ -4044,6 +4044,30 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_history_bundle_start_checks_interrupted_predecessor() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.add_bundle(None).await;
+        let first = w.grouped(vec![film(1)]).await;
+        w.stage(first, &[subtitled("film.mkv")]).await.unwrap();
+        w.interrupt(first).await;
+        // The first completed group ends inheritance. The primary index
+        // still uses the interrupted listing to date the active hold.
+        let next = w.grouped(vec![film(1)]).await;
+        w.stage(next, &[subtitled("film.mkv")]).await.unwrap();
+        w.revision(next).await;
+        w.hold_film().await;
+        let empty = w.start(ScanScope::Inventory).await;
+        w.prepare(empty).await;
+        w.rejects_completion(
+            &pool,
+            empty,
+            "UPDATE scan_sessions SET scoped_lease_id=NULL WHERE id=1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn inventory_history_mixed_depth() {
         async fn work(depth: usize, verified: bool) -> usize {
             let mut w = Walks::new().await;
@@ -4235,10 +4259,20 @@ mod inventory {
 
     #[tokio::test]
     async fn inventory_history_direct_observation() {
-        for scope in [
-            None,
-            Some(ScanScope::Full),
-            Some(ScanScope::Verify(film(1).provider_relative_locator)),
+        let verify = ScanScope::Verify(film(1).provider_relative_locator);
+        for (scope, damage) in [
+            (None, None),
+            (Some(ScanScope::Full), None),
+            (
+                Some(verify.clone()),
+                Some("UPDATE scan_observations SET evidence_json=NULL WHERE scan_session_id=1"),
+            ),
+            (
+                Some(verify),
+                Some(
+                    "UPDATE scan_observation_batches SET accepted_at='bad-time' WHERE scan_session_id=1",
+                ),
+            ),
         ] {
             let (pool, db) = fresh_pool().await;
             let mut w = Walks::from_database(pool.clone(), db).await;
@@ -4260,13 +4294,8 @@ mod inventory {
             w.revision(later).await;
             let empty = w.start(ScanScope::Inventory).await;
             w.prepare(empty).await;
-            if selected {
-                w.rejects_completion(
-                    &pool,
-                    empty,
-                    "UPDATE scan_observations SET evidence_json=NULL WHERE scan_session_id=1",
-                )
-                .await;
+            if let Some(damage) = damage {
+                w.rejects_completion(&pool, empty, damage).await;
             }
         }
     }

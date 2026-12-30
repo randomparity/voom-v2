@@ -726,6 +726,7 @@ async fn direct_evidence(
     for row in direct {
         let source = historical_session(&row, session)?;
         validate_prior_batch(&row, &source)?;
+        timestamp_column(&row, "accepted_at")?;
         let observed = super::decode_observation_row(&row)?;
         if !super::observation_matches_scope(
             &source.scope,
@@ -751,8 +752,10 @@ pub(super) async fn validate_completion(
 ) -> Result<(), VoomError> {
     let boundary = indexed_from(tx, session.storage_root_id).await?;
     let mut chronology = Watermarks::default();
+    let mut revisions = BTreeSet::new();
+    let primaries = Primaries::load(tx, session, &mut chronology, &mut revisions).await?;
     let mut history = History {
-        revisions: BTreeSet::new(),
+        revisions,
         boundary,
         oldest: session.id,
         batches: BTreeMap::new(),
@@ -764,7 +767,7 @@ pub(super) async fn validate_completion(
         immobile_live: BTreeSet::new(),
         marks: BTreeMap::new(),
         sidecars: BTreeSet::new(),
-        primaries: Primaries::load(tx, session, &mut chronology).await?,
+        primaries,
         chronology,
         holds: BTreeMap::new(),
         pending: BTreeMap::new(),
@@ -1845,6 +1848,7 @@ impl Starts {
         current: &ScanSession,
         scans: &mut BTreeMap<ScanSessionId, usize>,
         chronology: &mut Watermarks,
+        revisions: &mut BTreeSet<ScanSessionId>,
     ) -> Result<Self, VoomError> {
         let mut starts = Starts::default();
         let mut inventories = BTreeSet::new();
@@ -1874,10 +1878,13 @@ impl Starts {
                 if session.started_at.is_none() {
                     continue;
                 }
-                if session.status == super::ScanSessionStatus::Succeeded
-                    && session.scope == ScanScope::Inventory
-                {
-                    inventories.insert(session.id);
+                // An interrupted predecessor can date a hold even when
+                // a later membership change ends the inheritance search.
+                if session.scope == ScanScope::Inventory && session.id != current.id {
+                    revisions.insert(session.id);
+                    if session.status == super::ScanSessionStatus::Succeeded {
+                        inventories.insert(session.id);
+                    }
                 }
                 let pos = scans.len();
                 scans.insert(session.id, pos);
@@ -2204,6 +2211,7 @@ impl Primaries {
         tx: &mut StoreTx<'_>,
         current: &ScanSession,
         chronology: &mut Watermarks,
+        revisions: &mut BTreeSet<ScanSessionId>,
     ) -> Result<Self, VoomError> {
         let mut index = Self::default();
         let root = current.storage_root_id;
@@ -2215,7 +2223,7 @@ impl Primaries {
         {
             return Ok(index);
         }
-        let mut starts = Starts::load(tx, current, &mut index.scans, chronology).await?;
+        let mut starts = Starts::load(tx, current, &mut index.scans, chronology, revisions).await?;
         index.index_starts(&starts.ordered);
         for (&(id, entry), &(at, fresh)) in &starts.bound {
             if fresh {
