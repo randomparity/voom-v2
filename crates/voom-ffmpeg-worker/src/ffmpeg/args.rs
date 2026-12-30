@@ -519,7 +519,7 @@ pub(super) fn cpu_filters(
     let deinterlace = match profile.deinterlace {
         DeinterlaceMode::Off => None,
         DeinterlaceMode::Auto => Some(deinterlace_filter(source)),
-        DeinterlaceMode::Film => Some(film::filters(source, film::Start::First)),
+        DeinterlaceMode::Film => Some(film::filters(source)),
     };
     let filters: Vec<String> = profile
         .quality_target

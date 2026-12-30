@@ -659,6 +659,7 @@ replace `auto`:
   move less smoothly. A file that is mostly videotape keeps its original.
 - Scores, the check before an original is replaced, and the pictures of the quality report compare the
   new file with the rebuilt original.
+- A picture can start up to 21 ms earlier or later than in the original.
 - The decoders are limited as for `auto`. A worker whose FFmpeg lacks one of the filters `bwdif`,
   `decimate`, `fieldmatch`, `fps`, `setpts` or `signalstats` refuses the jobs and names the filter.
 

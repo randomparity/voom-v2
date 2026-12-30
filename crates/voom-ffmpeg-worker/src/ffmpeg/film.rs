@@ -28,10 +28,12 @@ const FILM_RATE: (u64, u64) = (24_000, 1001);
 /// Parts of a video can be stored with 24 frames per second and marks to repeat fields. This spreads
 /// all frames evenly, or removing one of five would shorten those parts.
 ///
-/// Rounded times are up to a millisecond too early or too late. Without the 8 ms, half of them would
-/// fall into the frame before, and frames would be lost and repeated.
-const SPREAD: &str = "setpts=PTS+0.008/TB,fps=30000/1001:round=down";
-const EARLY_US: i64 = 8000;
+/// The first frame gets the place of the picture of the film that is nearest to it, and all others are
+/// counted from there. Rounded times are up to a millisecond too early or too late. Without the 8 ms,
+/// or with places counted from time 0, some of them would fall into the frame before, and frames
+/// would be lost and repeated.
+const SPREAD: &str = "setpts='PTS-STARTPTS+(round(round(STARTPTS*TB*24000/1001)*1.25)*1001/30000\
+                      +0.008)/TB',fps=30000/1001:round=down";
 
 /// Finds the fields that belong together. Frames that stay combed are marked interlaced.
 const MATCH: &str = "fieldmatch=order=auto:combmatch=full";
@@ -39,24 +41,20 @@ const MATCH: &str = "fieldmatch=order=auto:combmatch=full";
 /// Deinterlaces the frames that stay combed, and removes the frame of five that repeats most.
 const FINISH: &str = "bwdif=mode=send_frame:parity=auto:deint=interlaced,decimate";
 
-/// Which frame of the video the filters start with.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum Start {
-    First,
-    /// The first one that is a multiple of five frames behind this one. After a seek, the groups of
-    /// five are the same as in the whole video.
-    InStepWith(i64),
+/// The filters for the pictures of the film.
+pub(super) fn filters(source: VideoTranscodeInput<'_>) -> String {
+    format!("{SPREAD},{},{FINISH}", field_match(source))
 }
 
-/// The filters for the pictures of the film.
-pub(super) fn filters(source: VideoTranscodeInput<'_>, start: Start) -> String {
-    let start = match start {
-        Start::First => String::new(),
-        Start::InStepWith(frame) => {
-            format!("select='if(isnan(prev_selected_pts),not(mod(pts-({frame}),5)),1)',")
-        }
-    };
-    format!("{SPREAD},{start}{},{FINISH}", field_match(source))
+/// The same for a video that is read from behind a seek, whose first frame is at `first_us`. The
+/// groups of five begin where they do in the whole video, and the pictures get their real times.
+pub(super) fn filters_after_seek(source: VideoTranscodeInput<'_>, first_us: i64) -> String {
+    format!(
+        "settb=1/1000000,setpts=PTS-({first_us})+8000,fps=30000/1001:round=down,\
+         select='if(isnan(prev_selected_pts),not(mod(pts,5)),1)',{},{FINISH},\
+         settb=1/1000000,setpts=PTS+({first_us})",
+        field_match(source)
+    )
 }
 
 /// The filter takes a frame without a field order for one with the top field first.
@@ -65,19 +63,6 @@ fn field_match(source: VideoTranscodeInput<'_>) -> String {
         || MATCH.to_owned(),
         |order| format!("setfield={order},{MATCH}"),
     )
-}
-
-/// The number of the evenly spread frame that shows the picture at `time_us`.
-pub(super) fn frame_at(time_us: i64) -> i64 {
-    time_us
-        .saturating_add(EARLY_US)
-        .saturating_mul(3)
-        .div_euclid(100_100)
-}
-
-/// When that frame is shown, in microseconds.
-pub(super) fn time_of(frame: i64) -> i64 {
-    frame.saturating_mul(100_100) / 3
 }
 
 /// How many pictures the filters made, by the messages of `FFmpeg`.
@@ -98,6 +83,8 @@ pub(crate) fn rebuilt(input: &InputProbe) -> InputProbe {
     InputProbe {
         frame_rate: Some(FILM_RATE),
         encoder_frame_rate: Some(FILM_RATE),
+        // One tick per picture. The unit of the source can be a frame of 29.97 per second.
+        time_base: None,
         ..input.clone()
     }
 }

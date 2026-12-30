@@ -219,7 +219,7 @@ work.
   - `auto`: FFmpeg's `bwdif=mode=send_frame:parity=auto:deint=interlaced`.
   - `film`: the pictures of a film were rebuilt, so the converted video has four frames for every five
     of the original. VOOM uses these filters, one after the other:
-    `setpts=PTS+0.008/TB,fps=30000/1001:round=down`, `fieldmatch=order=auto:combmatch=full`,
+    `setpts=PTS-STARTPTS+0.008/TB,fps=30000/1001:round=down`, `fieldmatch=order=auto:combmatch=full`,
     `bwdif=mode=send_frame:parity=auto:deint=interlaced`, `decimate`. If the original is interlaced
     HEVC, AV1, VP8 or VP9, put `setfield=tff` before `fieldmatch`, or `setfield=bff` if ffprobe states
     the `field_order` `bb` or `bt`.

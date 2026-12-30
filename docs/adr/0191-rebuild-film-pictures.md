@@ -29,6 +29,8 @@ progressive.
 5. The filters spread all frames evenly over 29.97 frames per second, match the fields, deinterlace what
    stays combed, and remove one frame of five. The first step matters for files that store some parts
    with 24 frames per second: without it these parts would become shorter than their sound.
+   Counting starts at the first frame of the video, not at time 0. A video that starts between two
+   places of the 23.976 grid would otherwise lose and repeat pictures.
 6. Whatever compares the result with its original compares it with the rebuilt original: the search for
    a quality target, scorers, the check of a finished file, and the pictures of a report. The payload
    for scorers therefore says which way of deinterlacing was used, and the check says whether a film was
@@ -38,6 +40,7 @@ progressive.
 ## Consequences
 
 - The result has 23.976 frames per second and the length of the original.
+- The first picture moves to the nearest place of the 23.976 grid, at most 21 ms.
 - Parts recorded on videotape inside such a file lose one frame of five.
 - FFmpeg's `fieldmatch` knows only 8 bits, so video with more bits is refused. The result can have 10.
 - A finished 29.97 file that is not marked interlaced counts as done. Without that rule, every run would

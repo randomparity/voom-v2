@@ -86,7 +86,7 @@ pub(crate) async fn score_files(
             &old,
             &new,
             &request.changes,
-            film::Start::First,
+            film::filters((&old).into()),
         )?,
         film: request.changes.deinterlace.is_film(),
         new_path,
@@ -189,7 +189,7 @@ pub(super) fn original_filters(
     old: &InputProbe,
     new: &InputProbe,
     changes: &PictureChanges,
-    film_start: film::Start,
+    film_filters: String,
 ) -> Result<String, FfmpegError> {
     let refused = |message: String| Err(FfmpegError::UnsupportedInput(message));
     if old.is_hdr || new.is_hdr {
@@ -217,7 +217,7 @@ pub(super) fn original_filters(
                     missing.join("`, `")
                 ));
             }
-            filters.push(film::filters(old.into(), film_start));
+            filters.push(film_filters);
         }
     }
     if let Some(size) = changes.new_size {

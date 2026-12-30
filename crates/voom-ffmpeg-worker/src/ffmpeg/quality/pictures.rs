@@ -55,18 +55,9 @@ pub(crate) async fn take_pictures(
     let offset = offset_us(request.at_ms, new.frame_rate.or(old.frame_rate));
     let jumps = time_jumps(new.duration_ms, old.duration_ms);
     let first = first_pictures(config, folder.path(), &paths, jumps).await?;
-    let film_start = film::frame_at(first[1]);
-    let old_filters = original_filters(
-        config,
-        &old,
-        &new,
-        &request.changes,
-        film::Start::InStepWith(film_start),
-    )?;
-    let mut wanted = first.map(|time| time + offset);
-    if request.changes.deinterlace.is_film() {
-        wanted[1] = film::time_of(film_start) + offset;
-    }
+    let film_filters = film::filters_after_seek((&old).into(), first[1]);
+    let old_filters = original_filters(config, &old, &new, &request.changes, film_filters)?;
+    let wanted = first.map(|time| time + offset);
     let old_filters = format!("{old_filters},");
     let filters = ["", old_filters.as_str()];
     // A seek in a transport stream can end up behind the picture. Reading all of the file takes long,

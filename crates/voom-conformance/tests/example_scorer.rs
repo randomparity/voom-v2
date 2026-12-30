@@ -193,7 +193,7 @@ async fn example_compares_a_rebuilt_film_with_its_own_pictures() {
         &["-f", "lavfi", "-i", film, "-pix_fmt", "yuv420p"],
         "old.mkv",
     );
-    let filter = "setpts=PTS+0.008/TB,fps=30000/1001:round=down,\
+    let filter = "setpts=PTS-STARTPTS+0.008/TB,fps=30000/1001:round=down,\
                   fieldmatch=order=auto:combmatch=full,\
                   bwdif=mode=send_frame:parity=auto:deint=interlaced,decimate";
     bench.ffmpeg(&["-i", "old.mkv", "-vf", filter], "new.mkv");

@@ -64,21 +64,6 @@ fn the_messages_of_ffmpeg_tell_how_many_pictures_the_film_has() {
 }
 
 #[test]
-fn a_rounded_time_belongs_to_its_own_frame() {
-    // Matroska rounds to milliseconds.
-    for (time_us, frame) in [
-        (0, 0),
-        (33_000, 1),
-        (67_000, 2),
-        (1_001_000, 30),
-        (-33_000, -1),
-    ] {
-        assert_eq!(frame_at(time_us), frame, "{time_us}");
-    }
-    assert_eq!(time_of(30), 1_001_000);
-}
-
-#[test]
 fn a_rebuilt_file_needs_the_pictures_of_the_film() {
     let stream = |kind, frames| StreamContent {
         kind,

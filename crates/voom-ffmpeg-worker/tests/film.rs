@@ -256,6 +256,74 @@ async fn a_rebuilt_film_is_compared_with_the_rebuilt_original() {
     assert!(error.contains("compared by their position"), "{error}");
 }
 
+/// Every picture must be there once, wherever the video starts and however the file counts time.
+#[tokio::test]
+async fn no_picture_is_lost_or_repeated() {
+    let bench = bench();
+    bench.source(COUNTED, "film.mkv");
+    for start_ms in [0, 8, 17, 25, 59, 700] {
+        let start = format!("{start_ms}ms");
+        let late = ["-itsoffset", &start, "-i", "film.mkv", "-i", "film.mkv"];
+        let maps = ["-map", "0:v", "-map", "1:a", "-c", "copy", "old.mkv"];
+        bench.ffmpeg(&[&late[..], &maps].concat());
+        assert_every_picture(&bench, f64::from(start_ms)).await;
+    }
+    // AVI counts time in frames. The worker goes by the content of the file.
+    let avi = [
+        "-i",
+        "film.mkv",
+        "-map",
+        "0:v",
+        "-c:v",
+        "mpeg2video",
+        "-q:v",
+        "2",
+        "-bf",
+        "0",
+    ];
+    let interlaced = ["-flags", "+ildct+ilme", "-f", "avi", "old.mkv"];
+    bench.ffmpeg(&[&avi[..], &interlaced].concat());
+    // FFmpeg decodes MPEG-2 in AVI one frame late.
+    assert_every_picture(&bench, 33.4).await;
+}
+
+async fn assert_every_picture(bench: &Bench, start_ms: f64) {
+    let result = bench.convert(None).await.unwrap();
+    assert!(matches!(result, TranscodeVideoResult::Transcoded(_)));
+    assert_eq!(bench.problems(true).await, [""; 0], "{start_ms}");
+    let times = bench.times("new.mkv");
+    assert!(
+        (times[0] - start_ms).abs() < 22.0,
+        "{start_ms}: {}",
+        times[0]
+    );
+    for pair in times.windows(2) {
+        assert!(
+            (pair[1] - pair[0] - 41.7).abs() < 1.5,
+            "{start_ms}: {pair:?}"
+        );
+    }
+    let brightness = "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-";
+    let output = Command::new(&bench.config.ffmpeg_path)
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(bench.path("new.mkv"))
+        .args(["-vf", brightness, "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let printed = String::from_utf8(output.stdout).unwrap();
+    let found = printed.lines().filter_map(|line| line.split_once("YAVG="));
+    let found: Vec<f64> = found.map(|(_, value)| value.parse().unwrap()).collect();
+    assert!(found.len().abs_diff(576) <= 1, "{}", found.len());
+    for (number, found) in (0u32..).zip(found) {
+        let expected = f64::from(16 + number * 9 % 200);
+        assert!(
+            (found - expected).abs() < 3.0,
+            "{start_ms}: picture {number} has {found} instead of {expected}"
+        );
+    }
+    std::fs::remove_file(bench.path("new.mkv")).unwrap();
+}
+
 /// A part that is stored with 24 frames per second must not become shorter.
 #[tokio::test]
 async fn film_that_is_partly_stored_as_24_frames_keeps_its_length() {

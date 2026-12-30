@@ -100,7 +100,7 @@ def graph(changes):
         filters.append("bwdif=mode=send_frame:deint=interlaced")
     if changes["deinterlace"] == "film":
         # Five frames of the original have four pictures of the film. See docs/quality-scorers.md.
-        filters.append("setpts=PTS+0.008/TB,fps=30000/1001:round=down")
+        filters.append("setpts=PTS-STARTPTS+0.008/TB,fps=30000/1001:round=down")
         filters.append("fieldmatch=order=auto:combmatch=full")
         filters.append("bwdif=mode=send_frame:deint=interlaced,decimate")
     if changes["new_size"]:
