@@ -4136,6 +4136,108 @@ mod inventory {
         assert!(large < small * 7, "thousands of steps: {small} -> {large}");
     }
 
+    // Totals 3,2,3,6,7 make sequence 2 locally plausible after sequence 1,
+    // but leave only two predecessors when sequence 0 already had three.
+    const OVERLAPPING_BATCHES: &str = "UPDATE scan_observation_batches
+         SET cumulative_observation_count=cumulative_observation_count-2
+         WHERE scan_session_id=1 AND sequence IN (1,2)";
+
+    fn changed_group(path: &str) -> InventoryGroup {
+        InventoryGroup {
+            primary: member(path, None),
+            sidecars: vec![member(&format!("{path}.srt"), Some("external_subtitle"))],
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_history_batch_gap_direct() {
+        for (first, last) in [("a", "e"), ("e", "a")] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            // Pre-index full observations have no entries or proof, but
+            // still supply the direct observations for the two changes.
+            let source = w.start(ScanScope::Full).await;
+            for (sequence, paths) in [(0, "abc"), (1, "d"), (2, "e"), (3, "f"), (4, "g")] {
+                let files = paths.chars().map(|c| observation(&c.to_string())).collect();
+                w.repo
+                    .accepted_batch_in_tx(&mut w.tx, batch(source, sequence, 'a', files))
+                    .await
+                    .unwrap();
+            }
+            w.finish(source).await;
+
+            // The endpoints arrive on different pages in either order.
+            let mut files = vec![observation(first)];
+            files.extend(
+                (1..super::super::COMPLETION_LEDGER_PAGE_SIZE)
+                    .map(|i| observation(&format!("gap-{i}"))),
+            );
+            let id = w.grouped(files).await;
+            w.record(id, vec![observation(last)], false).await.unwrap();
+            w.stage(id, &[changed_group(first), changed_group(last)])
+                .await
+                .unwrap();
+            w.revision(id).await;
+            let empty = w.start(ScanScope::Inventory).await;
+            w.prepare(empty).await;
+            w.rejects_completion(&pool, empty, OVERLAPPING_BATCHES)
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_history_batch_gap_staged() {
+        for damage in [
+            "UPDATE scan_observation_batches SET observation_count=2 WHERE scan_session_id=1 AND sequence=1",
+            "UPDATE scan_observation_batches SET accepted_at='bad' WHERE scan_session_id=1 AND sequence=1",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let source = w.grouped(vec![observation("other.mkv")]).await;
+            w.record(source, vec![film(1)], false).await.unwrap();
+            w.record(source, vec![observation("last.mkv")], false)
+                .await
+                .unwrap();
+            w.stage(source, &[subtitled("film.mkv")]).await.unwrap();
+            w.interrupt(source).await;
+            // Only the stage still refers to the middle batch.
+            w.selected().await;
+            let empty = w.start(ScanScope::Inventory).await;
+            w.prepare(empty).await;
+            w.rejects_completion(&pool, empty, damage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_history_batch_gap_mixed() {
+        for (first, third) in [("film.mkv", "other"), ("other", "film.mkv")] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let source = w
+                .grouped(vec![observation(first), observation("b"), observation("c")])
+                .await;
+            for path in ["d", third, "f", "g"] {
+                w.record(source, vec![observation(path)], false)
+                    .await
+                    .unwrap();
+            }
+            w.stage(source, &[subtitled("film.mkv")]).await.unwrap();
+            w.interrupt(source).await;
+            w.selected().await;
+
+            // Stop inheritance for all other paths. Only comparing the
+            // staged film with the ordinary source for "other" reveals the gap.
+            let replaced = ["b", "c", "d", "f", "g"];
+            let id = w.grouped(replaced.map(observation).to_vec()).await;
+            w.stage(id, &replaced.map(changed_group)).await.unwrap();
+            w.revision(id).await;
+            let empty = w.start(ScanScope::Inventory).await;
+            w.prepare(empty).await;
+            w.rejects_completion(&pool, empty, OVERLAPPING_BATCHES)
+                .await;
+        }
+    }
+
     #[tokio::test]
     async fn inventory_history_interrupted_sibling() {
         for damage in [

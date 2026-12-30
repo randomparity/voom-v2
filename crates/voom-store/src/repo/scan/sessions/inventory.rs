@@ -387,7 +387,7 @@ async fn unchanged_inventory_paths(
 
 // The projections supply only fixed SQL. Keep the batch position
 // check shared and count each referenced batch once per page.
-fn proof_sql(projection: &str) -> String {
+pub(super) fn proof_sql(projection: &str) -> String {
     format!(
         "WITH prior AS MATERIALIZED ({projection}
          ), positions AS MATERIALIZED (
@@ -773,6 +773,7 @@ async fn direct_evidence(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
     keys: &[(InventoryEntryId, ScanSessionId)],
+    batches: &mut CheckedBatches,
 ) -> Result<BTreeMap<InventoryEntryId, voom_core::ScanObservationEvidence>, VoomError> {
     let mut evidence = BTreeMap::new();
     if keys.is_empty() {
@@ -796,7 +797,7 @@ async fn direct_evidence(
     }
     for row in direct {
         let source = historical_session(&row, session)?;
-        validate_prior_batch(&row, &source)?;
+        batches.include(&row, &source)?;
         timestamp_column(&row, "accepted_at")?;
         let observed = super::decode_observation_row(&row)?;
         if !super::observation_matches_scope(
@@ -829,7 +830,7 @@ pub(super) async fn validate_completion(
         revisions,
         boundary,
         oldest: session.id,
-        batches: BTreeMap::new(),
+        batches: CheckedBatches::default(),
         full: BTreeSet::new(),
         inventories: BTreeSet::new(),
         retirements: BTreeSet::new(),
@@ -897,7 +898,7 @@ pub(super) async fn validate_completion(
         }
         history.include_walks(tx, session, &rows).await?;
         let keys = direct_history.sources(tx, &rows).await?;
-        let mut direct = direct_evidence(tx, session, &keys).await?;
+        let mut direct = direct_evidence(tx, session, &keys, &mut history.batches).await?;
         let mut next = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             let entry = InventoryEntryId(checked_u64(row, "incoming_ordinal")?);
@@ -920,7 +921,7 @@ pub(super) async fn validate_completion(
         }
         comparisons = next;
     }
-    super::membership::check_previous(tx, session, history.revisions).await
+    super::membership::check_previous(tx, session, history.revisions, &mut history.batches).await
 }
 
 // A successful inventory cannot skip unread paths. A full walk can,
@@ -929,7 +930,7 @@ struct History {
     revisions: BTreeSet<ScanSessionId>,
     boundary: (ScanSessionId, u64),
     oldest: ScanSessionId,
-    batches: BTreeMap<(ScanSessionId, u64), super::ScanBatchOutcome>,
+    batches: CheckedBatches,
     full: BTreeSet<ScanSessionId>,
     inventories: BTreeSet<ScanSessionId>,
     retirements: BTreeSet<(InventoryEntryId, ScanSessionId)>,
@@ -944,17 +945,25 @@ struct History {
     pending: BTreeMap<BatchPosition, Vec<Comparison>>,
 }
 
-impl History {
-    // Entry order can reverse batch order across pages. Check both
-    // neighbors as soon as a new reference closes a gap, before any
-    // trial can treat this history as merely infeasible.
-    fn include_batch(&mut self, batch: super::ScanBatchOutcome) -> Result<(), VoomError> {
+// Ordinary sightings, direct evidence and interrupted groups may each
+// supply just one endpoint of a gap, in either order and on separate pages.
+#[derive(Default)]
+pub(super) struct CheckedBatches(BTreeMap<BatchPosition, super::ScanBatchOutcome>);
+
+impl CheckedBatches {
+    pub(super) fn include(
+        &mut self,
+        row: &sqlx::sqlite::SqliteRow,
+        source: &ScanSession,
+    ) -> Result<(), VoomError> {
+        // Check every observation, even when its batch is already known.
+        let batch = validate_prior_batch(row, source)?;
         let key = (batch.scan_session_id, batch.sequence);
-        if self.batches.contains_key(&key) {
+        if self.0.contains_key(&key) {
             return Ok(());
         }
-        let before = self.batches.range(..key).next_back();
-        let after = self.batches.range(key..).next();
+        let before = self.0.range(..key).next_back();
+        let after = self.0.range(key..).next();
         for (prior, later) in [
             before.map(|(_, b)| (b, &batch)),
             after.map(|(_, b)| (&batch, b)),
@@ -975,10 +984,12 @@ impl History {
                 ));
             }
         }
-        self.batches.insert(key, batch);
+        self.0.insert(key, batch);
         Ok(())
     }
+}
 
+impl History {
     // Fetch once for the root, not once per locator. Include every walk
     // between sightings: even the second unread walk constrains epochs.
     async fn include_walks(
@@ -4327,7 +4338,7 @@ impl History {
             return Ok(session.clone());
         }
         let earlier = prior_session(row, session)?;
-        self.include_batch(validate_prior_batch(row, &earlier)?)?;
+        self.batches.include(row, &earlier)?;
         Ok(earlier)
     }
 }

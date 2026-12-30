@@ -353,6 +353,7 @@ pub(super) async fn check_previous(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
     mut revisions: BTreeSet<ScanSessionId>,
+    batches: &mut super::inventory::CheckedBatches,
 ) -> Result<(), VoomError> {
     let root = i64_from_u64(session.storage_root_id.0, "inventory root")?;
     let row = sqlx::query(
@@ -392,7 +393,7 @@ pub(super) async fn check_previous(
             }
             continue;
         }
-        check_groups(tx, &prior).await?;
+        check_groups(tx, &prior, batches).await?;
         if prior.status != ScanSessionStatus::Succeeded {
             continue;
         }
@@ -436,7 +437,11 @@ async fn check_references(
     Ok(())
 }
 
-async fn check_groups(tx: &mut StoreTx<'_>, prior: &ScanSession) -> Result<(), VoomError> {
+async fn check_groups(
+    tx: &mut StoreTx<'_>,
+    prior: &ScanSession,
+    batches: &mut super::inventory::CheckedBatches,
+) -> Result<(), VoomError> {
     let completed = prior.status == ScanSessionStatus::Succeeded;
     let count = group_count(tx, prior.id).await?;
     if completed {
@@ -448,45 +453,43 @@ async fn check_groups(tx: &mut StoreTx<'_>, prior: &ScanSession) -> Result<(), V
     }
     // Drive from groups so even an interrupted walk may omit a page,
     // but every row it did stage needs a matching primary.
+    let page = "SELECT o.*, g.sidecars_json, g.primary_locator AS incoming_ordinal
+         FROM inventory_groups g
+         LEFT JOIN scan_observations o ON o.scan_session_id=g.session_id
+            AND o.provider_relative_locator=g.primary_locator
+         WHERE g.session_id=? AND g.primary_locator>?
+         ORDER BY g.primary_locator LIMIT ?";
+    // Completed ledgers were checked in full above. An interrupted
+    // group can be the sole remaining reference to its accepted batch.
+    let sql = if completed {
+        page.to_owned()
+    } else {
+        super::inventory::proof_sql(page)
+    };
     let mut decoded = 0;
     let mut after = String::new();
     while decoded < count {
-        let rows = sqlx::query(
-            "SELECT o.*, g.sidecars_json, b.observation_count AS batch_observation_count,
-                    b.published_at_acceptance
-             FROM inventory_groups g
-             LEFT JOIN scan_observations o ON o.scan_session_id=g.session_id
-                AND o.provider_relative_locator=g.primary_locator
-             LEFT JOIN scan_observation_batches b ON b.scan_session_id=o.scan_session_id
-                AND b.sequence=o.batch_sequence
-             WHERE g.session_id=? AND g.primary_locator>?
-             ORDER BY g.primary_locator LIMIT ?",
-        )
-        .bind(i64_from_u64(prior.id.0, "inventory session")?)
-        .bind(&after)
-        .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
-        .fetch_all(tx.raw_conn())
-        .await
-        .map_err(|e| VoomError::database_context("historical inventory groups", e))?;
+        let rows = sqlx::query(&sql)
+            .bind(i64_from_u64(prior.id.0, "inventory session")?)
+            .bind(&after)
+            .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
+            .fetch_all(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("historical inventory groups", e))?;
         let Some(last) = rows.last() else {
             return Err(VoomError::database("missing inventory group"));
         };
         after = string_column(last, "provider_relative_locator")?;
         for row in rows {
             let observed = super::decode_observation_row(&row)?;
-            // An interrupted sibling can be the only remaining reference
-            // to its batch. It must occupy an accepted inventory position.
             if !completed {
-                let size = checked_u64(&row, "batch_observation_count")?;
-                if !(1..=1000).contains(&size)
-                    || checked_u64(&row, "ordinal")? >= size
-                    || checked_u64(&row, "batch_sequence")? >= prior.batch_count
-                    || !super::observation_matches_scope(
-                        &prior.scope,
-                        &observed,
-                        super::published_at_acceptance(&row)?,
-                    )
-                {
+                batches.include(&row, prior)?;
+                super::timestamp_column(&row, "accepted_at")?;
+                if !super::observation_matches_scope(
+                    &prior.scope,
+                    &observed,
+                    super::published_at_acceptance(&row)?,
+                ) {
                     return Err(VoomError::database("invalid staged inventory sighting"));
                 }
             }
