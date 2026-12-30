@@ -4,13 +4,16 @@
 
 use voom_core::{EncoderDescriptor, OnConflict, QualityDomain, QualityMetric, QualityTarget};
 use voom_worker_protocol::{
-    EstimateOverSizeLimit, MissedTarget, OriginalKeptReason, OverSizeLimit, QualityScores,
-    QualityTry, Score, TargetOutOfReach, TranscodeVideoProfile,
+    EstimateOverSizeLimit, MissedTarget, OriginalKeptReason, OverSizeLimit, QualityEncode,
+    QualityScores, QualityTry, Score, TargetOutOfReach, TranscodeVideoProfile,
 };
 
 const MAX_TRIES: usize = 8;
 /// The largest distance between two tries while the target is not yet between two of them.
 const MAX_STEP: f64 = 12.0;
+/// How far the third encode may go beyond the second one. Two results that hardly differ would
+/// otherwise lead to a setting that is far away.
+const MAX_THIRD_STEP: u8 = 4;
 /// How far the average of the whole file may be below the target, in hundredths. Samples differ
 /// from the whole file by up to this much in 95 % of cases.
 const TOLERATED_MISS: u32 = 50;
@@ -39,7 +42,6 @@ pub(super) enum Step {
 pub(super) struct Encoded {
     pub(super) setting: u8,
     pub(super) size_bytes: u64,
-    pub(super) is_second: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +98,11 @@ impl Plan {
 
     fn wanted_average(&self) -> u32 {
         u32::from(self.target.average) * 100
+    }
+
+    /// Zero if the target has no limit for the worst scenes.
+    fn wanted_worst_scenes(&self) -> u32 {
+        u32::from(self.target.worst_scenes.unwrap_or(0)) * 100
     }
 
     /// The limit in percent, unless quality goes before size.
@@ -238,20 +245,32 @@ impl Plan {
         Boundary::Try(next)
     }
 
-    /// Decides on the size of a finished encode, before it is scored.
-    pub(super) fn judge_size(&self, tries: &[QualityTry], encoded: Encoded) -> Verdict {
+    /// Decides on the size of a finished encode, before it is scored. `earlier` has the encodes of
+    /// the whole file that were discarded.
+    pub(super) fn judge_size(
+        &self,
+        tries: &[QualityTry],
+        earlier: &[QualityEncode],
+        encoded: Encoded,
+    ) -> Verdict {
         let Some(max_size_percent) = self
             .binding_percent()
             .filter(|percent| self.is_over(encoded.size_bytes, *percent))
         else {
             return Verdict::Accept;
         };
-        if self.target.on_conflict == OnConflict::FavorSize && !encoded.is_second {
-            // Aim below the limit by as much as this encode went over it.
-            let goal = 2.0 * self.log_limit(max_size_percent) - log_size(encoded.size_bytes);
-            if let Some(setting) = self.smaller(tries, encoded.setting, goal) {
-                return Verdict::Again(setting);
+        let limit = self.log_limit(max_size_percent);
+        let next = match earlier {
+            [] if self.target.on_conflict == OnConflict::FavorSize => {
+                // Aim below the limit by as much as this encode went over it.
+                let goal = 2.0 * limit - log_size(encoded.size_bytes);
+                self.smaller(tries, encoded.setting, goal)
             }
+            [first] => self.third_smaller(first, encoded, limit),
+            _ => None,
+        };
+        if let Some(setting) = next {
+            return Verdict::Again(setting);
         }
         Verdict::Keep(OriginalKeptReason::OverSizeLimit(OverSizeLimit {
             source_bytes: self.source_bytes,
@@ -264,22 +283,28 @@ impl Plan {
     pub(super) fn judge_scores(
         &self,
         tries: &[QualityTry],
+        earlier: &[QualityEncode],
         encoded: Encoded,
         scores: QualityScores,
     ) -> Verdict {
         let average_miss = self.wanted_average().saturating_sub(scores.average.0);
-        let worst_miss = self.target.worst_scenes.map_or(0, |wanted| {
-            (u32::from(wanted) * 100).saturating_sub(scores.worst_scenes.0)
-        });
+        let worst_miss = self
+            .wanted_worst_scenes()
+            .saturating_sub(scores.worst_scenes.0);
         let missed = average_miss > TOLERATED_MISS || worst_miss > 0;
         if !missed || self.target.on_conflict == OnConflict::FavorSize {
             return Verdict::Accept;
         }
-        if !encoded.is_second {
-            let goal = f64::from(self.wanted_average() + average_miss.max(worst_miss));
-            if let Some(setting) = self.better(tries, encoded.setting, goal) {
-                return Verdict::Again(setting);
+        let next = match earlier {
+            [] => {
+                let goal = f64::from(self.wanted_average() + average_miss.max(worst_miss));
+                self.better(tries, encoded.setting, goal)
             }
+            [first] => self.third_better(first, encoded, scores),
+            _ => None,
+        };
+        if let Some(setting) = next {
+            return Verdict::Again(setting);
         }
         Verdict::Keep(OriginalKeptReason::MissedTarget(MissedTarget {
             average: scores.average,
@@ -319,6 +344,74 @@ impl Plan {
                 (untried > current).then_some(untried)
             })
     }
+
+    /// The highest setting below the second encode that should reach every wanted score, judged by
+    /// the line through both encodes, unless it should be over the size limit.
+    fn third_better(
+        &self,
+        first: &QualityEncode,
+        second: Encoded,
+        scores: QualityScores,
+    ) -> Option<u8> {
+        let first_scores = first.scores?;
+        let wanted = [
+            (
+                self.wanted_average().saturating_sub(TOLERATED_MISS),
+                first_scores.average,
+                scores.average,
+            ),
+            (
+                self.wanted_worst_scenes(),
+                first_scores.worst_scenes,
+                scores.worst_scenes,
+            ),
+        ];
+        let reaches = |setting| {
+            wanted.iter().all(|(goal, from, to)| {
+                to.0 >= *goal
+                    || on_line(
+                        (first.setting, f64::from(from.0)),
+                        (second.setting, f64::from(to.0)),
+                        setting,
+                    ) >= f64::from(*goal)
+            })
+        };
+        let nearest = second.setting.saturating_sub(MAX_THIRD_STEP);
+        let setting = (self.lowest.max(nearest)..second.setting)
+            .rev()
+            .find(|setting| reaches(*setting))?;
+        let fits = self
+            .binding_percent()
+            .is_none_or(|percent| size_on_line(first, second, setting) <= self.log_limit(percent));
+        fits.then_some(setting)
+    }
+
+    /// The lowest setting above the second encode that should be within the limit, judged by the
+    /// line through both encodes. A first encode that scored too low is not reached again.
+    fn third_smaller(&self, first: &QualityEncode, second: Encoded, limit: f64) -> Option<u8> {
+        let end = if first.setting > second.setting {
+            first.setting - 1
+        } else {
+            self.highest
+                .min(second.setting.saturating_add(MAX_THIRD_STEP))
+        };
+        (second.setting.saturating_add(1)..=end)
+            .find(|setting| size_on_line(first, second, *setting) <= limit)
+    }
+}
+
+fn size_on_line(first: &QualityEncode, second: Encoded, setting: u8) -> f64 {
+    on_line(
+        (first.setting, log_size(first.size_bytes)),
+        (second.setting, log_size(second.size_bytes)),
+        setting,
+    )
+}
+
+/// The value at `setting` on the line through two measurements at different settings.
+fn on_line(from: (u8, f64), to: (u8, f64), setting: u8) -> f64 {
+    let share = (f64::from(setting) - f64::from(from.0)) / (f64::from(to.0) - f64::from(from.0));
+    from.1 + share * (to.1 - from.1)
 }
 
 /// The distance from the outermost try to the goal, by the slope between it and its neighbour.

@@ -84,3 +84,35 @@ scores with 4 threads, and one job runs up to 160 of them. libvmaf 3.1.0 has the
 - **Score with one thread.** verified: it did not crash in 4,576 scores, but a score of 100 full HD
   pictures took 6.4 instead of 2.3 seconds with four scores at once (libvmaf 3.0.0, Linux).
 - **Require libvmaf 3.1.0.** judgment: it excludes the FFmpeg of current distributions.
+
+## Later decision (2026-12-29, #1442)
+
+A file is encoded at most three times, not twice. The second setting is chosen as before. If the
+second file does not fit either, the third setting comes from the line through the scores and sizes of
+the first two files:
+
+- Both scored too low: the highest setting that should reach every wanted score. If the line shows
+  that this file would be over the size limit, there is no third encode.
+- The first scored too low and the second is over the limit: the best setting between them that should
+  be within the limit. Without a setting between them there is no third encode. The score of the
+  second file is not measured, so nothing says whether the third one can reach the target.
+- Both are over the limit with `favor_size`: the best setting that should be within it.
+
+A third setting that is not between the first two is at most four settings beyond the second. If the
+line reaches the goal only further away, there is no third encode: the first two results hardly
+differ, or the goal is far.
+
+After the third encode the conflict rule decides.
+
+In a run over 20 episodes with old, grainy film, nine files missed only the target after two encodes.
+The second encode was one setting better in eight of them. The line shows the target one or two
+settings further for all nine. A third encode costs time only for files that would keep their original
+otherwise.
+
+- **Choose a better second setting instead.** judgment: a miss of the worst scenes says little about
+  the distance before a second file shows how fast they rise, and a setting that goes too far costs
+  size.
+- **Encode until the target is met.** judgment: a film can take hours for each encode.
+
+An original that was kept before this change is not tried again by itself while the file and the video
+settings are the same. `--retest` does it.
