@@ -650,8 +650,13 @@ replace `auto`:
   than three quarters of the moving parts repeat a frame as film does, or when too little moves to
   tell. The result says "the video is not clearly film" with the numbers. Later runs leave the file
   alone unless you add `--retest`.
-- The worker looks at every video with 29.97 frames per second, because the interlaced mark of such
-  files is often wrong.
+- The worker looks at every video with 29.97 frames per second that needs an encode, because the
+  interlaced mark of such files is often wrong. A file that already has the wanted codec and container
+  and is not marked interlaced counts as done, so nothing looks at it.
+- The rate is the average of the whole file. An MP4 file with parts stored at 24 frames per second can
+  have a lower average. It then counts as a file with another frame rate.
+- Film whose bottom field comes first is recognized only if the file is marked that way. Otherwise the
+  original stays as "not clearly film".
 - An interlaced file with another frame rate is skipped, and the plan says why. A progressive file with
   another frame rate is handled as without the setting.
 - Only 8-bit 4:2:0 video works. The result can still have 10 bits (`pixel_format: yuv420p10le`).
