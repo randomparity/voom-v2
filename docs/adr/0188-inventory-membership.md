@@ -109,13 +109,23 @@ Keep compatible histories when undated visits can wait.
 primary ID proves intervening allocations at lookup. Test a paid
 arrival after an undated displacement when the budget allows it.
 Retain a choice on a different asset after excluding the lookup
-address. #1435 checks subsequent destination occupancy, allocation,
-release order, deadlines and competing renames.
+address.
 
 - **Count distinct assets without addresses.** verified: the live
   rooted address index in migration 0001 forbids two occupants at the
   same lookup. The prior asset count in `Primaries::protects` at
   `8b823e87` did not exclude that address.
+
+#1435 checks allocation, release and arrival deadlines at both
+destinations, including addresses outside inventory. Preserve both
+visit orders and earlier releases by higher IDs. A selected primary
+proves lower IDs were allocated. Check when those occupants release
+before relying on the primary's own arrival. #1437 handles pinned
+waiting addresses and the order of the moves between sites.
+
+- **Use only start marks to infer allocation.** verified: the
+  [allocation test](https://github.com/randomparity/voom-v2/blob/8e638beed746afcf30f7b1bd3eb9c61a0ba44b09/crates/voom-store/src/repo/scan/sessions_test.rs#L9236-L9286)
+  shows primary 3 implies occupant 2 even when the mark is 1.
 
 #1422 combines eligible statements
 with the shared movement budget. #1423 reconciles conditional
