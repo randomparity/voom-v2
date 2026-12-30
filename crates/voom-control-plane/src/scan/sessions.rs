@@ -228,6 +228,16 @@ impl ControlPlane {
             .reserve_scan_replay_in_tx(&mut tx, &input.replay(ROUTE_SCAN_START), now)
             .await?;
         if let Some(replay) = replay {
+            // Rejected starts can predate the session. Keep the normal replay
+            // path for those and for undecodable responses.
+            if let RemoteMutationReplay::Ok { data } = &replay
+                && let Ok(outcome) = RemoteScanStartOutcome::deserialize(data)
+            {
+                self.check_start_replay(&mut tx, &input, lease, &outcome)
+                    .await?;
+                commit_tx(tx).await?;
+                return Ok(outcome);
+            }
             return self
                 .finish_scan_replay(tx, &input.replay(ROUTE_SCAN_START), replay, "scan start")
                 .await;
@@ -289,6 +299,44 @@ impl ControlPlane {
             .await?;
         commit_tx(tx).await?;
         Ok(outcome)
+    }
+
+    async fn check_start_replay(
+        &self,
+        tx: &mut StoreTx<'_>,
+        input: &RemoteScanStartInput,
+        lease: Option<voom_core::LeaseId>,
+        outcome: &RemoteScanStartOutcome,
+    ) -> Result<(), VoomError> {
+        let invalid = || VoomError::database("scan start replay contradicts historical binding");
+        let session = self
+            .scan_session_repo()
+            .get_in_tx(tx, input.scan_session_id)
+            .await?
+            .ok_or_else(invalid)?;
+        let pin = SqliteScanSessionRepo::verification_pin_in_tx(tx, &session).await?;
+        if outcome.scan_session_id != session.id
+            || session.owner_node_id != input.node_id
+            || session.owner_incarnation_id != Some(input.incarnation_id)
+            || outcome.owner_incarnation_id != input.incarnation_id
+            || outcome.status != ScanSessionStatus::Running
+            || outcome.location_high_watermark_id != session.location_high_watermark_id
+        {
+            return Err(invalid());
+        }
+        match (pin, &session.scope, &outcome.membership) {
+            (Some(pin), ScanScope::Verify(path), Some(group))
+                if pin.lease_id == lease
+                    && lease.is_some()
+                    && &group.primary.provider_relative_locator == path
+                    && super::run::group_digest(pin.inventory_session_id, group)? == pin.digest =>
+            {
+                Ok(())
+            }
+            (None, ScanScope::Verify(_), None) if lease.is_some() => Err(invalid()),
+            (None, _, None) => Ok(()),
+            _ => Err(invalid()),
+        }
     }
 
     /// Accept one ordered observation batch or return its exact accepted replay.

@@ -4897,6 +4897,96 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn verification_binding_cannot_authorize_root_reconciliation() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        let other = seed_rooted_location(cp, fixture.root_id, "other.mkv").await;
+        publish_inventory(&fixture, &["a"], vec![keyed_group()]).await;
+        let (id, _) = select_group(&fixture).await;
+        cp.accept_scan_observation_batch(batch_of(
+            &fixture,
+            id,
+            0,
+            "one",
+            vec![with_sidecar(
+                keyed("a.mkv", 'a', Some("film")),
+                "a.srt",
+                '5',
+            )],
+        ))
+        .await
+        .unwrap();
+        let before = reconciliation_pointer(cp, fixture.root_id).await;
+        let done = complete_input(&fixture, id, "one-done", Some(0), 1);
+        for scope in ["full", "inventory"] {
+            sqlx::query("UPDATE scan_sessions SET scope=?,target_locator=NULL WHERE id=?")
+                .bind(scope)
+                .bind(i64::try_from(id.0).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            let result = cp.complete_scan_session(done.clone()).await;
+            assert!(location_retirement(cp, other).await.0.is_none());
+            assert_eq!(reconciliation_pointer(cp, fixture.root_id).await, before);
+            assert!(matches!(result, Err(voom_core::VoomError::Database { .. })));
+            assert_eq!(replay_rows_for_key(cp, "one-done").await, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_binding_checks_historical_start_membership() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        publish_inventory(&fixture, &["a"], vec![keyed_group()]).await;
+        let (id, lease) = select_group(&fixture).await;
+        let start = start_input(&fixture, id, &format!("verify-{id}"));
+        let original = cp
+            .start_scoped_scan_session(start.clone(), Some(lease.id))
+            .await
+            .unwrap();
+        cp.fail_scan_session(fail_input(&fixture, id, "end"))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), cp.clock().now())
+            .await
+            .unwrap();
+        publish_inventory(&fixture, &["a"], vec![]).await;
+        fixture.clock.advance(Duration::seconds(6));
+        let retry = || cp.start_scoped_scan_session(start.clone(), Some(lease.id));
+        assert_eq!(retry().await.unwrap(), original);
+        let mut changed = original.clone();
+        changed.membership.as_mut().unwrap().sidecars[0].provider_relative_locator =
+            ProviderRelativeLocator::new("B/a.srt".to_owned()).unwrap();
+        changed.membership.as_ref().unwrap().validate().unwrap();
+        let mut stripped = original.clone();
+        stripped.membership = None;
+        for saved in [changed, stripped, original.clone()] {
+            let data = serde_json::to_value(&saved).unwrap();
+            let stored = serde_json::to_string(&RemoteMutationReplay::Ok { data }).unwrap();
+            sqlx::query(
+                "UPDATE remote_idempotency_keys SET response_json=? WHERE idempotency_key LIKE ?",
+            )
+            .bind(&stored)
+            .bind(format!("%:verify-{id}"))
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+            if saved == original {
+                assert_eq!(retry().await.unwrap(), original);
+            } else {
+                assert!(matches!(
+                    retry().await,
+                    Err(voom_core::VoomError::Database { .. })
+                ));
+                let after: String = sqlx::query_scalar(
+                    "SELECT response_json FROM remote_idempotency_keys WHERE idempotency_key LIKE ?",
+                ).bind(format!("%:verify-{id}")).fetch_one(cp.pool_for_test()).await.unwrap();
+                assert_eq!(after, stored);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn legacy_verification_cannot_restore_membership_after_a_full_sighting() {
         let fixture = fixture().await;
         let cp = &fixture.cp;

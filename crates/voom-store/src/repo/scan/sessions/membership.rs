@@ -724,10 +724,11 @@ impl SqliteScanSessionRepo {
         Ok(())
     }
 
+    /// Read historical linkage independently of eligibility and lease liveness.
     pub async fn verification_pin_in_tx(
         tx: &mut StoreTx<'_>,
         session: &ScanSession,
-    ) -> Result<VerificationPin, VoomError> {
+    ) -> Result<Option<VerificationPin>, VoomError> {
         let row = sqlx::query(
             "SELECT p.*, t.id AS linked_ticket, l.ticket_id AS lease_ticket
             FROM verification_membership p LEFT JOIN tickets t ON t.id=p.ticket_id
@@ -736,8 +737,15 @@ impl SqliteScanSessionRepo {
         .bind(i64_from_u64(session.id.0, "verification session")?)
         .fetch_optional(tx.raw_conn())
         .await
-        .map_err(|e| VoomError::database_context("read verification pin", e))?
-        .ok_or_else(superseded)?;
+        .map_err(|e| VoomError::database_context("read verification pin", e))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if !matches!(session.scope, ScanScope::Verify(_)) {
+            return Err(VoomError::database(
+                "verification binding contradicts scan scope",
+            ));
+        }
         let ticket_id = TicketId(checked_u64(&row, "ticket_id")?);
         let lease_id = optional_u64_column(&row, "lease_id")?.map(LeaseId);
         let digest: Vec<u8> = row
@@ -752,14 +760,14 @@ impl SqliteScanSessionRepo {
                 "invalid verification ticket or lease link",
             ));
         }
-        Ok(VerificationPin {
+        Ok(Some(VerificationPin {
             inventory_session_id: ScanSessionId(checked_u64(&row, "inventory_session_id")?),
             ticket_id,
             lease_id,
             digest: digest
                 .try_into()
                 .map_err(|_| VoomError::database("invalid verification digest"))?,
-        })
+        }))
     }
 
     pub async fn bind_verification_lease_in_tx(

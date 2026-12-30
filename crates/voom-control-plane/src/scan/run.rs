@@ -136,6 +136,7 @@ impl ControlPlane {
         starting: Option<voom_core::LeaseId>,
         now: time::OffsetDateTime,
     ) -> Result<Option<voom_core::InventoryGroup>, VoomError> {
+        let pin = SqliteScanSessionRepo::verification_pin_in_tx(tx, session).await?;
         if session.scope == ScanScope::Full {
             return if starting.is_some() {
                 Err(VoomError::Conflict(
@@ -147,11 +148,11 @@ impl ControlPlane {
         }
         let conflict = || VoomError::Conflict("scan requires its active owner lease".to_owned());
         let repo = self.scan_session_repo();
-        let pin = if matches!(session.scope, ScanScope::Verify(_)) {
-            Some(SqliteScanSessionRepo::verification_pin_in_tx(tx, session).await?)
-        } else {
-            None
-        };
+        if matches!(session.scope, ScanScope::Verify(_)) && pin.is_none() {
+            return Err(VoomError::Conflict(
+                "verification requires a completed inventory binding".to_owned(),
+            ));
+        }
         let bound = match &pin {
             Some(pin) => pin.lease_id,
             None => repo.inventory_lease_in_tx(tx, session).await?,
@@ -404,7 +405,7 @@ impl RootBlockReason {
 
 // Sidecar observations carry digests but omit object identity and mtime.
 // Bind the ordered, typed facts delivered at start to the admitted revision.
-fn group_digest(
+pub(super) fn group_digest(
     revision: ScanSessionId,
     group: &voom_core::InventoryGroup,
 ) -> Result<[u8; 32], VoomError> {
