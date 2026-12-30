@@ -164,6 +164,21 @@ fn prior_session(
     row: &sqlx::sqlite::SqliteRow,
     current: &ScanSession,
 ) -> Result<ScanSession, VoomError> {
+    let prior = historical_session(row, current)?;
+    if checked_u64(row, "superseded")? != 0 {
+        return Err(VoomError::database(
+            "invalid or superseded inventory observation source",
+        ));
+    }
+    Ok(prior)
+}
+
+// A direct observation used for its sidecars may have been superseded
+// by an inventory listing. It still needs a valid owner and ended walk.
+fn historical_session(
+    row: &sqlx::sqlite::SqliteRow,
+    current: &ScanSession,
+) -> Result<ScanSession, VoomError> {
     let prior = super::row_to_mutation_session(row)?;
     if prior.id.0 >= current.id.0
         || prior.storage_root_id != current.storage_root_id
@@ -171,7 +186,6 @@ fn prior_session(
         || prior.root_epoch > current.root_epoch
         || !super::has_start_bindings(&prior)
         || prior.terminal_at.is_none()
-        || checked_u64(row, "superseded")? != 0
     {
         return Err(VoomError::database(
             "invalid or superseded inventory observation source",
@@ -289,7 +303,7 @@ fn supports_discovery(
     Ok(modified_at == prior.modified_at && proof.size_bytes == prior.size_bytes)
 }
 
-pub(super) fn validate_evidence_metadata(
+fn validate_evidence_metadata(
     proof: &voom_core::ScanObservationEvidence,
 ) -> Result<OffsetDateTime, VoomError> {
     let modified_at = parse_iso8601(&proof.modified_at)?;
@@ -371,7 +385,7 @@ async fn unchanged_inventory_paths(
     Ok(paths)
 }
 
-// The two projections supply only fixed SQL. Keep the batch position
+// The projections supply only fixed SQL. Keep the batch position
 // check shared and count each referenced batch once per page.
 fn proof_sql(projection: &str) -> String {
     format!(
@@ -437,8 +451,8 @@ const COMPLETION_SOURCES: &str = "
            prior.id AS previous_inventory, prior.scoped_lease_id AS previous_binding,
            binding.id AS previous_lease, sighting.scan_session_id AS previous_sighting,
            old.session_id AS previous_group, old.sidecars_json AS previous_members,
-           CASE WHEN s.scoped_lease_id IS NOT NULL THEN (
-               SELECT d.evidence_json FROM scan_observations d
+           CASE WHEN s.scoped_lease_id IS NOT NULL AND s.status='succeeded' THEN (
+               SELECT d.scan_session_id FROM scan_observations d
                CROSS JOIN scan_sessions direct ON direct.id=d.scan_session_id
                WHERE d.provider_relative_locator=i.provider_relative_locator
                  AND d.scan_session_id<x.source_id AND direct.storage_root_id=?1
@@ -447,7 +461,7 @@ const COMPLETION_SOURCES: &str = "
                  -- so it cannot satisfy the direct scope predicate.
                  AND d.scan_session_id>=coalesce(old.session_id,-9223372036854775808)
                ORDER BY d.scan_session_id DESC LIMIT 1
-           ) END AS direct_evidence,
+           ) END AS direct_id,
            hr.id AS held_root,
            h.provider_relative_locator AS held_locator, h.epoch AS held_epoch,
            h.retired_at AS held_retired, hv.size_bytes AS held_size,
@@ -476,7 +490,7 @@ const COMPLETION_SOURCES: &str = "
     LEFT JOIN leases lease ON lease.id=s.scoped_lease_id
     LEFT JOIN inventory_groups g ON g.session_id=x.source_id
         AND g.primary_locator=i.provider_relative_locator
-    LEFT JOIN scan_sessions prior ON prior.id=CASE WHEN s.scoped_lease_id IS NOT NULL THEN (
+    LEFT JOIN scan_sessions prior ON prior.id=CASE WHEN s.scoped_lease_id IS NOT NULL AND s.status='succeeded' THEN (
             SELECT id FROM scan_sessions WHERE storage_root_id=?1 AND scope='inventory'
             AND status='succeeded' AND id<x.source_id ORDER BY id DESC LIMIT 1
         ) END
@@ -601,15 +615,67 @@ async fn indexed_from(
     ))
 }
 
+async fn direct_evidence(
+    tx: &mut StoreTx<'_>,
+    session: &ScanSession,
+    rows: &[sqlx::sqlite::SqliteRow],
+) -> Result<BTreeMap<InventoryEntryId, voom_core::ScanObservationEvidence>, VoomError> {
+    let mut keys = Vec::new();
+    for row in rows {
+        if let Some(id) = super::optional_scan_session_id(row, "direct_id")? {
+            keys.push((InventoryEntryId(checked_u64(row, "incoming_ordinal")?), id));
+        }
+    }
+    let mut evidence = BTreeMap::new();
+    if keys.is_empty() {
+        return Ok(evidence);
+    }
+    // Load the selected rows as a page. A NULL proof is valid on a full
+    // scan, but cannot stand in for a verification of the selected path.
+    let sql = proof_sql(
+        "SELECT d.*, i.id AS incoming_ordinal FROM json_each(?) k
+         CROSS JOIN inventory_entries i ON i.id=json_extract(k.value,'$[0]')
+         CROSS JOIN scan_observations d ON d.scan_session_id=json_extract(k.value,'$[1]')
+            AND d.provider_relative_locator=i.provider_relative_locator",
+    );
+    let direct = sqlx::query(&sql)
+        .bind(super::serialize_json(&keys, "inventory direct sources")?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("inventory direct sources", e))?;
+    if direct.len() != keys.len() {
+        return Err(VoomError::database("missing inventory direct observation"));
+    }
+    for row in direct {
+        let source = historical_session(&row, session)?;
+        validate_prior_batch(&row, &source)?;
+        let observed = super::decode_observation_row(&row)?;
+        if !super::observation_matches_scope(
+            &source.scope,
+            &observed,
+            super::published_at_acceptance(&row)?,
+        ) {
+            return Err(VoomError::database("invalid inventory direct observation"));
+        }
+        if let Some(proof) = observed.evidence {
+            validate_evidence_metadata(&proof)?;
+            evidence.insert(
+                InventoryEntryId(checked_u64(&row, "incoming_ordinal")?),
+                proof,
+            );
+        }
+    }
+    Ok(evidence)
+}
+
 pub(super) async fn validate_completion(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
-) -> Result<Vec<InventoryEntryId>, VoomError> {
+) -> Result<(), VoomError> {
     let boundary = indexed_from(tx, session.storage_root_id).await?;
     let mut chronology = Watermarks::default();
     let mut history = History {
         revisions: BTreeSet::new(),
-        changed: Vec::new(),
         boundary,
         oldest: session.id,
         batches: BTreeMap::new(),
@@ -674,6 +740,7 @@ pub(super) async fn validate_completion(
             continue;
         }
         history.include_walks(tx, session, &rows).await?;
+        let mut direct = direct_evidence(tx, session, &rows).await?;
         let mut next = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             let entry = InventoryEntryId(checked_u64(row, "incoming_ordinal")?);
@@ -683,23 +750,26 @@ pub(super) async fn validate_completion(
                     seen += 1;
                 }
             }
-            if let Some(comparison) =
-                validate_source(row, entry, session, comparisons.get(index), &mut history)?
-            {
+            if let Some(comparison) = validate_source(
+                row,
+                entry,
+                session,
+                comparisons.get(index),
+                direct.remove(&entry),
+                &mut history,
+            )? {
                 next.push(comparison);
             }
         }
         comparisons = next;
     }
-    super::membership::check_previous(tx, session, history.revisions).await?;
-    Ok(history.changed)
+    super::membership::check_previous(tx, session, history.revisions).await
 }
 
 // A successful inventory cannot skip unread paths. A full walk can,
 // unless a location at this address was actually retired by the walk.
 struct History {
     revisions: BTreeSet<ScanSessionId>,
-    changed: Vec<InventoryEntryId>,
     boundary: (ScanSessionId, u64),
     oldest: ScanSessionId,
     batches: BTreeMap<(ScanSessionId, u64), super::ScanBatchOutcome>,
@@ -1036,7 +1106,7 @@ impl History {
     }
 
     fn gap(
-        &self,
+        &mut self,
         row: &sqlx::sqlite::SqliteRow,
         entry: InventoryEntryId,
         sightings: (ScanSessionId, ScanSessionId),
@@ -1055,6 +1125,7 @@ impl History {
         let gap = (Excluded(source), Excluded(newer));
         let at_address = (Excluded((entry, source)), Excluded((entry, newer)));
         let inventory = self.inventories.range(gap).next().copied();
+        self.revisions.extend(inventory);
         let retirement = self.retirements.range(at_address).next().map(|&(_, id)| id);
         let deadline = inventory.into_iter().chain(retirement).min();
         let live = if let Some(id) = super::optional_file_location_id(row, "live_id")?
@@ -4101,6 +4172,7 @@ fn validate_source(
     entry: InventoryEntryId,
     session: &ScanSession,
     next: Option<&Comparison>,
+    proof: Option<voom_core::ScanObservationEvidence>,
     history: &mut History,
 ) -> Result<Option<Comparison>, VoomError> {
     let path = ProviderRelativeLocator::parse_database(
@@ -4112,11 +4184,8 @@ fn validate_source(
     let source = &history.source_session(row, session, missing)?;
     let id = source.id;
     let observed = super::decode_observation_row(row)?;
-    let changed = super::membership::changed(row, source, &observed, &mut history.revisions)?;
-    if changed && id == session.id {
-        history.changed.push(entry);
-    }
-    let replaced = changed && id != session.id;
+    let replaced =
+        super::membership::changed(row, source, &observed, proof, &mut history.revisions)?;
     let position = (id, checked_u64(row, "batch_sequence")?);
     let verified = verified_at.is_some();
     let unchanged = next

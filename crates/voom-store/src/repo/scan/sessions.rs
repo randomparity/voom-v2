@@ -580,18 +580,14 @@ impl SqliteScanSessionRepo {
         validate_completion_high_watermark_in_tx(tx, &session).await?;
         validate_completion_authority_binding(&session, &input)?;
         let unpublished = validate_completion_ledger_in_tx(tx, &session).await?;
-        let revision = if session.scope == ScanScope::Inventory {
-            let changed = inventory::validate_completion(tx, &session).await?;
-            membership::prepare(tx, &session, changed).await?
-        } else {
-            None
-        };
+        if session.scope == ScanScope::Inventory {
+            inventory::validate_completion(tx, &session).await?;
+        }
         validate_completion_request_watermark(&session, &input)?;
         Ok(PreparedScanCompletion {
             session,
             input,
             unpublished,
-            revision,
         })
     }
 
@@ -601,48 +597,7 @@ impl SqliteScanSessionRepo {
         tx: &mut StoreTx<'_>,
         prepared: PreparedScanCompletion,
     ) -> Result<ScanCompletionRecord, VoomError> {
-        self.complete_scoped_in_tx(tx, prepared, None).await
-    }
-
-    /// Complete in the preparing transaction. A lease-bound inventory must
-    /// report the number of nonempty associations, including explicit zero.
-    pub async fn complete_scoped_in_tx(
-        &self,
-        tx: &mut StoreTx<'_>,
-        prepared: PreparedScanCompletion,
-        nonempty_groups: Option<u64>,
-    ) -> Result<ScanCompletionRecord, VoomError> {
-        let PreparedScanCompletion {
-            session,
-            input,
-            revision,
-            ..
-        } = prepared;
-        if revision.is_some() != nonempty_groups.is_some() {
-            return Err(VoomError::Conflict(
-                "inventory tally does not match scan mode".to_owned(),
-            ));
-        }
-        if session.scope == ScanScope::Inventory {
-            if !input.unread.is_empty() || session.status != ScanSessionStatus::Running {
-                return Err(VoomError::Conflict(
-                    "expected a complete running inventory".to_owned(),
-                ));
-            }
-            // The replay owner may commit a rejection, including a failure
-            // of the final optimistic session update after recording absence.
-            let mut save = crate::tx::begin_savepoint(tx, "inventory completion").await?;
-            membership::publish(&mut save, &session, revision, nonempty_groups).await?;
-            inventory::finish_in_tx(&mut save, &session, &input.unread).await?;
-            let session = mark_completion_succeeded_in_tx(&mut save, &session, &input, 0).await?;
-            save.commit()
-                .await
-                .map_err(|e| VoomError::database_context("inventory completion", e))?;
-            return Ok(ScanCompletionRecord {
-                session,
-                retired_location_ids: Vec::new(),
-            });
-        }
+        let PreparedScanCompletion { session, input, .. } = prepared;
         if session.scope != ScanScope::Full {
             if !input.unread.is_empty() {
                 return Err(VoomError::Conflict("incomplete scoped walk".to_owned()));
@@ -995,7 +950,6 @@ pub struct PreparedScanCompletion {
     session: ScanSession,
     input: CompleteScanSessionInput,
     unpublished: Vec<ScanObservation>,
-    revision: Option<membership::Revision>,
 }
 
 impl PreparedScanCompletion {

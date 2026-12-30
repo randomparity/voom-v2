@@ -4,11 +4,11 @@ use super::{
     optional_scan_session_id, optional_u64_column, parse_iso8601, serialize_json, string_column,
 };
 use crate::StoreTx;
-use sqlx::{Row, sqlite::SqliteRow};
+use sqlx::sqlite::SqliteRow;
 use std::collections::BTreeSet;
 use voom_core::{
-    InventoryEntryId, InventoryGroup, InventoryMember, ProviderRelativeLocator,
-    ScanObservationEvidence, ScanScope, ScanSessionId, ScanSessionStatus, VoomError,
+    InventoryGroup, InventoryMember, ProviderRelativeLocator, ScanObservationEvidence, ScanScope,
+    ScanSessionId, ScanSessionStatus, VoomError,
 };
 
 impl SqliteScanSessionRepo {
@@ -193,12 +193,6 @@ fn members(
     Ok(group.sidecars)
 }
 
-#[derive(Debug)]
-pub(super) struct Revision {
-    staged: u64,
-    changed: Vec<InventoryEntryId>,
-}
-
 #[derive(Clone, Copy)]
 enum Walk<'a> {
     Source(&'a ScanSession),
@@ -208,7 +202,7 @@ enum Walk<'a> {
 enum Membership {
     Legacy,
     Absent,
-    Staged(Vec<InventoryMember>),
+    Staged,
     Completed(Vec<InventoryMember>),
 }
 
@@ -263,34 +257,34 @@ fn membership(
     if sighting.is_none() {
         return Ok(Membership::Absent);
     }
-    let sidecars = if group.is_some() {
-        members(&string_column(row, json)?, observed, !complete)?
-    } else {
-        members("[]", observed, false)?
-    };
-    Ok(if complete {
-        Membership::Completed(sidecars)
-    } else {
-        Membership::Staged(sidecars)
-    })
+    if !complete {
+        if group.is_some() {
+            members(&string_column(row, json)?, observed, true)?;
+        }
+        return Ok(Membership::Staged);
+    }
+    Ok(Membership::Completed(members(
+        &string_column(row, json)?,
+        observed,
+        false,
+    )?))
 }
 
 pub(super) fn changed(
     row: &SqliteRow,
     source: &ScanSession,
     observed: &super::ScanObservation,
+    proof: Option<ScanObservationEvidence>,
     revisions: &mut BTreeSet<ScanSessionId>,
 ) -> Result<bool, VoomError> {
-    let next = match membership(row, observed, Walk::Source(source), revisions)? {
-        Membership::Completed(next) => next,
-        // Only a running completion can propose a singleton from absent staging.
-        Membership::Staged(next) if source.status == ScanSessionStatus::Running => next,
-        _ => return Ok(false),
+    let Membership::Completed(next) = membership(row, observed, Walk::Source(source), revisions)?
+    else {
+        return Ok(false);
     };
     let previous = match membership(row, observed, Walk::Previous, revisions)? {
         Membership::Completed(old) => old,
         Membership::Legacy | Membership::Absent => Vec::new(),
-        Membership::Staged(_) => return Err(VoomError::database("unfinished previous inventory")),
+        Membership::Staged => return Err(VoomError::database("unfinished previous inventory")),
     };
     let mut differs = next.len() != previous.len();
     for (a, b) in next.iter().zip(&previous) {
@@ -302,13 +296,7 @@ pub(super) fn changed(
     }
     // Direct scans can publish after the last inventory. They carry
     // digest, role and size, but no sidecar object identity or mtime.
-    let proof: Option<String> = row
-        .try_get("direct_evidence")
-        .map_err(|e| VoomError::database_context("inventory direct evidence", e))?;
-    if let Some(json) = proof {
-        let mut proof = ScanObservationEvidence::parse_database(&json)
-            .map_err(|e| VoomError::database_context("inventory direct evidence", e))?;
-        super::inventory::validate_evidence_metadata(&proof)?;
+    if let Some(mut proof) = proof {
         // Direct evidence can arrive in discovery order. Compare one to
         // one so a repeated locator cannot stand in for a missing member.
         proof.sidecars.sort_unstable_by(|a, b| {
@@ -478,94 +466,5 @@ async fn check_coverage(tx: &mut StoreTx<'_>, prior: &ScanSession) -> Result<(),
             )?;
         }
     }
-    Ok(())
-}
-
-pub(super) async fn prepare(
-    tx: &mut StoreTx<'_>,
-    session: &ScanSession,
-    changed: Vec<InventoryEntryId>,
-) -> Result<Option<Revision>, VoomError> {
-    let staged = group_count(tx, session.id).await?;
-    if !grouped(tx, session).await? {
-        if staged != 0 {
-            return Err(VoomError::database(
-                "inventory associations without binding",
-            ));
-        }
-        return Ok(None);
-    }
-    let row = sqlx::query(
-        "SELECT count(*) AS total FROM inventory_groups g
-         JOIN scan_observations o ON o.scan_session_id=g.session_id
-            AND o.provider_relative_locator=g.primary_locator
-         WHERE g.session_id=?",
-    )
-    .bind(i64_from_u64(session.id.0, "inventory session")?)
-    .fetch_one(tx.raw_conn())
-    .await
-    .map_err(|e| VoomError::database_context("inventory association coverage", e))?;
-    if checked_u64(&row, "total")? != staged {
-        return Err(VoomError::database("orphaned inventory association"));
-    }
-    if overlaps(tx, session.id).await? {
-        return Err(VoomError::Conflict(
-            "overlapping inventory assignments".to_owned(),
-        ));
-    }
-    Ok(Some(Revision { staged, changed }))
-}
-
-pub(super) async fn publish(
-    tx: &mut StoreTx<'_>,
-    session: &ScanSession,
-    revision: Option<Revision>,
-    count: Option<u64>,
-) -> Result<(), VoomError> {
-    let id = i64_from_u64(session.id.0, "inventory session")?;
-    let root = i64_from_u64(session.storage_root_id.0, "inventory root")?;
-    if let Some(revision) = revision {
-        if count != Some(revision.staged) || group_count(tx, session.id).await? != revision.staged {
-            return Err(VoomError::Conflict(
-                "inventory group count mismatch".to_owned(),
-            ));
-        }
-        sqlx::query(
-            "INSERT INTO inventory_groups(session_id,primary_locator,sidecars_json)
-             SELECT scan_session_id,provider_relative_locator,'[]' FROM scan_observations
-             WHERE scan_session_id=? ON CONFLICT DO NOTHING",
-        )
-        .bind(id)
-        .execute(tx.raw_conn())
-        .await
-        .map_err(|e| VoomError::database_context("inventory singletons", e))?;
-        let result = sqlx::query(
-            "WITH changes(id) AS MATERIALIZED (SELECT value FROM json_each(?2))
-             UPDATE inventory_entries SET membership_session_id=?1,
-              verified_at=CASE WHEN id NOT IN changes THEN verified_at END,
-              withheld_location_id=CASE WHEN id IN changes THEN (
-                SELECT id FROM file_locations WHERE storage_root_id=inventory_entries.storage_root_id
-                AND provider_relative_locator=inventory_entries.provider_relative_locator
-                AND address_state='rooted' AND retired_at IS NULL)
-                ELSE withheld_location_id END
-             WHERE last_session_id=?1 AND storage_root_id=?3",
-        )
-        .bind(id).bind(serialize_json(&revision.changed, "changed inventory groups")?)
-        .bind(root).execute(tx.raw_conn()).await
-        .map_err(|e| VoomError::database_context("publish inventory groups",e))?;
-        if result.rows_affected() != session.observation_count {
-            return Err(VoomError::database("incomplete inventory publication"));
-        }
-    }
-    // Omitted and legacy entries no longer describe the completed inventory.
-    sqlx::query(
-        "UPDATE inventory_entries SET membership_session_id=NULL
-         WHERE storage_root_id=? AND membership_session_id<>?",
-    )
-    .bind(root)
-    .bind(id)
-    .execute(tx.raw_conn())
-    .await
-    .map_err(|e| VoomError::database_context("clear former inventory references", e))?;
     Ok(())
 }
