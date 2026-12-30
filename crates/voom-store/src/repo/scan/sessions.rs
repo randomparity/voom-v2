@@ -1136,8 +1136,7 @@ const COMPLETION_LEDGER_PAGE_SIZE: i64 = 256;
 const COMPLETION_BATCH_PAGE_SQL: &str = "SELECT sequence, request_hash, observation_count, \
      previous_sequence, accepted_at, cumulative_observation_count, published_at_acceptance \
      FROM scan_observation_batches \
-     WHERE scan_session_id = ? AND (? IS NULL OR sequence > ?) \
-     ORDER BY sequence ASC LIMIT ?";
+     WHERE scan_session_id = ";
 const COMPLETION_OBSERVATION_PAGE_SQL: &str = "SELECT observation.batch_sequence, \
      observation.ordinal, observation.provider_relative_locator, \
      observation.provider_object_identity, observation.size_bytes, observation.modified_at, \
@@ -1147,9 +1146,7 @@ const COMPLETION_OBSERVATION_PAGE_SQL: &str = "SELECT observation.batch_sequence
      LEFT JOIN scan_observation_batches AS batch \
        ON batch.scan_session_id = observation.scan_session_id \
       AND batch.sequence = observation.batch_sequence \
-     WHERE observation.scan_session_id = ? AND (? IS NULL OR observation.batch_sequence > ? \
-       OR (observation.batch_sequence = ? AND observation.ordinal > ?)) \
-     ORDER BY observation.batch_sequence ASC, observation.ordinal ASC LIMIT ?";
+     WHERE observation.scan_session_id = ";
 const COMPLETION_OBSERVATION_DISTRIBUTION_SQL: &str = "SELECT (EXISTS( \
      SELECT 1 FROM scan_observation_batches AS batch \
      LEFT JOIN scan_observations AS observation \
@@ -1267,11 +1264,17 @@ async fn validate_completion_batches_in_tx(
         observation_count: 0,
     };
     loop {
-        let rows = sqlx::query(COMPLETION_BATCH_PAGE_SQL)
-            .bind(session_id)
-            .bind(after_sequence)
-            .bind(after_sequence)
-            .bind(COMPLETION_LEDGER_PAGE_SIZE)
+        // Read the first page without a lower bound so corrupt negative
+        // positions are decoded. Later pages seek past the checked prefix.
+        let mut page = QueryBuilder::<Sqlite>::new(COMPLETION_BATCH_PAGE_SQL);
+        page.push_bind(session_id);
+        if let Some(sequence) = after_sequence {
+            page.push(" AND sequence > ").push_bind(sequence);
+        }
+        let rows = page
+            .push(" ORDER BY sequence ASC LIMIT ")
+            .push_bind(COMPLETION_LEDGER_PAGE_SIZE)
+            .build()
             .fetch_all(tx.raw_conn())
             .await
             .map_err(|error| VoomError::database_context("scan completion batch ledger", error))?;
@@ -1392,18 +1395,23 @@ async fn validate_completion_observations_in_tx(
     session: &ScanSession,
 ) -> Result<(u64, Vec<ScanObservation>), VoomError> {
     let session_id = i64_from_u64(session.id.0, "scan completion session ID")?;
-    let mut after_sequence = None;
-    let mut after_ordinal = None;
+    let mut after = None;
     let mut actual = 0_u64;
     let mut unpublished = Vec::new();
     loop {
-        let rows = sqlx::query(COMPLETION_OBSERVATION_PAGE_SQL)
-            .bind(session_id)
-            .bind(after_sequence)
-            .bind(after_sequence)
-            .bind(after_sequence)
-            .bind(after_ordinal)
-            .bind(COMPLETION_LEDGER_PAGE_SIZE)
+        let mut page = QueryBuilder::<Sqlite>::new(COMPLETION_OBSERVATION_PAGE_SQL);
+        page.push_bind(session_id);
+        if let Some((sequence, ordinal)) = after {
+            page.push(" AND (observation.batch_sequence, observation.ordinal) > (")
+                .push_bind(sequence)
+                .push(", ")
+                .push_bind(ordinal)
+                .push(")");
+        }
+        let rows = page
+            .push(" ORDER BY observation.batch_sequence ASC, observation.ordinal ASC LIMIT ")
+            .push_bind(COMPLETION_LEDGER_PAGE_SIZE)
+            .build()
             .fetch_all(tx.raw_conn())
             .await
             .map_err(|error| {
@@ -1426,8 +1434,10 @@ async fn validate_completion_observations_in_tx(
             }
             let sequence = checked_u64(row, "batch_sequence")?;
             let ordinal = checked_u64(row, "ordinal")?;
-            after_sequence = Some(i64_from_u64(sequence, "scan observation batch sequence")?);
-            after_ordinal = Some(i64_from_u64(ordinal, "scan observation ordinal")?);
+            after = Some((
+                i64_from_u64(sequence, "scan observation batch sequence")?,
+                i64_from_u64(ordinal, "scan observation ordinal")?,
+            ));
             actual = actual.checked_add(1).ok_or_else(|| {
                 invalid_completion_ledger(session, "actual observation count overflow")
             })?;

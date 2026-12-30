@@ -3998,7 +3998,7 @@ mod inventory {
     }
 
     impl Walks {
-        async fn preparation_work(&mut self, empty: ScanSessionId) -> usize {
+        async fn count_steps(&mut self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
             use std::sync::{
                 Arc,
                 atomic::{AtomicUsize, Ordering},
@@ -4015,9 +4015,125 @@ mod inventory {
                     counter.fetch_add(1, Ordering::Relaxed);
                     true
                 });
-            self.prepare(empty).await;
-            calls.load(Ordering::Relaxed)
+            calls
         }
+
+        async fn preparation_work(&mut self, empty: ScanSessionId) -> usize {
+            let calls = self.count_steps().await;
+            self.prepare(empty).await;
+            calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_ledger_first_pages_decode_even_the_lowest_positions() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let id = w.start(ScanScope::Inventory).await;
+        let session = w.repo.get_in_tx(&mut w.tx, id).await.unwrap().unwrap();
+        w.tx.commit().await.unwrap();
+        remove_batch_parent_frontier_guard(&pool).await;
+        // A sentinel lower bound can hide both rows on an apparently
+        // empty walk. Exercise each reader before the distribution check.
+        with_check_constraints_disabled(&pool, move |conn| {
+            Box::pin(async move {
+                sqlx::query(
+                    "INSERT INTO scan_observation_batches
+                       (scan_session_id,sequence,request_hash,observation_count,accepted_at,
+                        cumulative_observation_count,published_at_acceptance)
+                     VALUES (?, ?, printf('%064x',0), 1, '1970-01-01T00:00:00Z', 1, 1)",
+                )
+                .bind(i64::try_from(id.0).unwrap())
+                .bind(i64::MIN)
+                .execute(&mut *conn)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO scan_observations
+                       (scan_session_id,batch_sequence,ordinal,provider_relative_locator,
+                        provider_object_identity,size_bytes,modified_at,stability_started_at,
+                        stability_confirmed_at)
+                     SELECT scan_session_id,sequence,?,'film.mkv','id',1,
+                            accepted_at,accepted_at,accepted_at
+                     FROM scan_observation_batches",
+                )
+                .bind(i64::MIN)
+                .execute(conn)
+                .await
+            })
+        })
+        .await
+        .unwrap();
+
+        let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
+        assert!(matches!(
+            super::super::validate_completion_batches_in_tx(&mut tx, &session).await,
+            Err(VoomError::Database { .. })
+        ));
+        assert!(matches!(
+            super::super::validate_completion_observations_in_tx(&mut tx, &session).await,
+            Err(VoomError::Database { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn inventory_history_wide_ledger_seeks_past_validated_pages() {
+        async fn work(count: i64) -> usize {
+            let (pool, db) = fresh_pool().await;
+            remove_batch_parent_frontier_guard(&pool).await;
+            let mut w = Walks::from_database(pool, db).await;
+            let id = w.start(ScanScope::Inventory).await;
+            let key = i64::try_from(id.0).unwrap();
+            // One accepted observation per batch exercises both cursors.
+            sqlx::query(
+                "WITH RECURSIVE batches(n) AS (
+                     SELECT 0 UNION ALL SELECT n+1 FROM batches WHERE n+1<?
+                 )
+                 INSERT INTO scan_observation_batches
+                    (scan_session_id,sequence,previous_sequence,request_hash,observation_count,
+                     accepted_at,cumulative_observation_count,published_at_acceptance)
+                 SELECT ?,n,nullif(n,0)-1,printf('%064x',n),1,'1970-01-01T00:00:00Z',n+1,1
+                 FROM batches ORDER BY n",
+            )
+            .bind(count)
+            .bind(key)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO scan_observations
+                     (scan_session_id,batch_sequence,ordinal,provider_relative_locator,
+                      provider_object_identity,size_bytes,modified_at,stability_started_at,
+                      stability_confirmed_at)
+                 SELECT scan_session_id,sequence,0,sequence || '.mkv','id',1,
+                        accepted_at,accepted_at,accepted_at
+                 FROM scan_observation_batches WHERE scan_session_id=?",
+            )
+            .bind(key)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE scan_sessions SET batch_count=?1,next_sequence=?1,observation_count=?1
+                 WHERE id=?2",
+            )
+            .bind(count)
+            .bind(key)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            let session = w.repo.get_in_tx(&mut w.tx, id).await.unwrap().unwrap();
+            let calls = w.count_steps().await;
+            super::super::validate_completion_ledger_in_tx(&mut w.tx, &session)
+                .await
+                .unwrap();
+            calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        // Rewalking every earlier page while holding the writer grows
+        // quadratically, even when each grouped ledger is read only once.
+        let small = work(8192).await;
+        let large = work(32768).await;
+        assert!(large < small * 7, "thousands of steps: {small} -> {large}");
     }
 
     #[tokio::test]
