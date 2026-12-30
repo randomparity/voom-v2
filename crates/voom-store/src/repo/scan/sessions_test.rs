@@ -4262,6 +4262,33 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_history_seeks_past_interrupted_walks_once_per_shared_source() {
+        async fn work(count: usize) -> usize {
+            let mut w = Walks::new().await;
+            for _ in 0..count {
+                let interrupted = w.start(ScanScope::Inventory).await;
+                w.interrupt(interrupted).await;
+            }
+            let grouped = w.grouped(vec![]).await;
+            let files: Vec<_> = (0..count)
+                .map(|n| observation(&format!("{n}.mkv")))
+                .collect();
+            for page in files.chunks(1000) {
+                w.record(grouped, page.to_vec(), false).await.unwrap();
+            }
+            w.revision(grouped).await;
+            let empty = w.start(ScanScope::Inventory).await;
+            w.preparation_work(empty).await
+        }
+
+        // A first successful listing has no predecessor. Rediscovering
+        // that absence for each primary multiplies history depth by width.
+        let small = work(512).await;
+        let large = work(2048).await;
+        assert!(large < small * 7, "thousands of steps: {small} -> {large}");
+    }
+
+    #[tokio::test]
     async fn inventory_history_checks_each_shared_revision_once() {
         async fn work(count: usize, legacy_first: bool) -> usize {
             let mut w = Walks::new().await;

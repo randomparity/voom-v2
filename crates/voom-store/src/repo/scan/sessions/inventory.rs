@@ -431,19 +431,98 @@ fn proof_sql(projection: &str) -> String {
     )
 }
 
-// Page by entry ID, including an invalid first locator. Never let a
-// dangling observation join hide an entry that finish_in_tx will touch.
+// A predecessor depends on the grouped walk, not the primary. Resolve
+// each distinct source once across pages, including deferred comparisons.
+// Only the ID is shared. Each path still checks both sightings and groups.
+#[derive(Serialize)]
+struct CompletionSource {
+    entry: InventoryEntryId,
+    source: ScanSessionId,
+    previous: Option<ScanSessionId>,
+}
+
+async fn completion_sources(
+    tx: &mut StoreTx<'_>,
+    root: StorageRootId,
+    first: Option<i64>,
+    comparisons: &[Comparison],
+    predecessors: &mut BTreeMap<ScanSessionId, Option<ScanSessionId>>,
+) -> Result<Vec<CompletionSource>, VoomError> {
+    let root = i64_from_u64(root.0, "inventory root")?;
+    let mut keys = Vec::new();
+    if comparisons.is_empty() {
+        // Page by entry ID, including an invalid first locator. Never let
+        // a dangling observation hide an entry that finish_in_tx will touch.
+        let rows = sqlx::query(
+            "SELECT id, last_session_id FROM inventory_entries
+             WHERE storage_root_id=? AND id>=? ORDER BY id LIMIT ?",
+        )
+        .bind(root)
+        .bind(first)
+        .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("inventory source page", e))?;
+        for row in &rows {
+            keys.push((
+                InventoryEntryId(checked_u64(row, "id")?),
+                ScanSessionId(checked_u64(row, "last_session_id")?),
+            ));
+        }
+    } else {
+        keys.extend(comparisons.iter().map(|c| (c.entry, c.source)));
+    }
+    let missing: BTreeSet<_> = keys
+        .iter()
+        .map(|&(_, source)| source)
+        .filter(|source| !predecessors.contains_key(source))
+        .collect();
+    if !missing.is_empty() {
+        let rows = sqlx::query(
+            "SELECT k.value AS source_id,
+                    CASE WHEN s.scoped_lease_id IS NOT NULL AND s.status='succeeded' THEN (
+                        SELECT id FROM scan_sessions WHERE storage_root_id=?1 AND scope='inventory'
+                        AND status='succeeded' AND id<k.value ORDER BY id DESC LIMIT 1
+                    ) END AS previous_inventory
+             FROM json_each(?2) k LEFT JOIN scan_sessions s ON s.id=k.value ORDER BY k.key",
+        )
+        .bind(root)
+        .bind(super::serialize_json(&missing, "inventory sources")?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("inventory predecessors", e))?;
+        if rows.len() != missing.len() {
+            return Err(VoomError::database("missing inventory predecessor lookup"));
+        }
+        for (row, source) in rows.iter().zip(missing) {
+            let previous = super::optional_scan_session_id(row, "previous_inventory")?;
+            if ScanSessionId(checked_u64(row, "source_id")?) != source
+                || previous.is_some_and(|id| id >= source)
+            {
+                return Err(VoomError::database("invalid inventory predecessor lookup"));
+            }
+            predecessors.insert(source, previous);
+        }
+    }
+    keys.into_iter()
+        .map(|(entry, source)| {
+            let previous = *predecessors
+                .get(&source)
+                .ok_or_else(|| VoomError::database("missing inventory predecessor lookup"))?;
+            Ok(CompletionSource {
+                entry,
+                source,
+                previous,
+            })
+        })
+        .collect()
+}
+
 const COMPLETION_SOURCES: &str = "
-    WITH page AS (
-        SELECT id, last_session_id AS source_id
-        FROM inventory_entries
-        WHERE ?5 IS NULL AND storage_root_id=?1 AND id>=?3
-        ORDER BY id LIMIT ?4
-    ), sources AS MATERIALIZED (
-        SELECT * FROM page
-        UNION ALL
-        SELECT json_extract(value,'$.entry'), json_extract(value,'$.source')
-        FROM json_each(?5)
+    WITH sources AS MATERIALIZED (
+        SELECT json_extract(value,'$.entry') AS id, json_extract(value,'$.source') AS source_id,
+               json_extract(value,'$.previous') AS previous_inventory
+        FROM json_each(?3)
     )
     SELECT a.*, i.id AS incoming_ordinal, i.withheld_location_id,
            i.provider_relative_locator AS entry_locator, i.missing, i.verified_at,
@@ -481,10 +560,7 @@ const COMPLETION_SOURCES: &str = "
     LEFT JOIN leases lease ON lease.id=s.scoped_lease_id
     LEFT JOIN inventory_groups g ON g.session_id=x.source_id
         AND g.primary_locator=i.provider_relative_locator
-    LEFT JOIN scan_sessions prior ON prior.id=CASE WHEN s.scoped_lease_id IS NOT NULL AND s.status='succeeded' THEN (
-            SELECT id FROM scan_sessions WHERE storage_root_id=?1 AND scope='inventory'
-            AND status='succeeded' AND id<x.source_id ORDER BY id DESC LIMIT 1
-        ) END
+    LEFT JOIN scan_sessions prior ON prior.id=x.previous_inventory
     LEFT JOIN leases binding ON binding.id=prior.scoped_lease_id
     LEFT JOIN scan_observations sighting ON sighting.scan_session_id=prior.id
         AND sighting.provider_relative_locator=i.provider_relative_locator
@@ -507,19 +583,14 @@ enum Origin {
     Listing(u64),
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Clone)]
 struct Comparison {
     entry: InventoryEntryId,
     source: ScanSessionId,
-    #[serde(skip)]
     newer: ScanSessionId,
-    #[serde(skip)]
     epoch: u64,
-    #[serde(skip)]
     listing: super::ScanObservation,
-    #[serde(skip)]
     origin: Origin,
-    #[serde(skip)]
     cleared: bool,
 }
 
@@ -775,6 +846,7 @@ pub(super) async fn validate_completion(
     history.chronology.starts.insert(session.id);
     let sql = proof_sql(COMPLETION_SOURCES);
     let mut direct_history = DirectHistory::default();
+    let mut predecessors = BTreeMap::new();
     let mut first = Some(i64::MIN);
     let mut seen = 0;
     let mut comparisons: Vec<Comparison> = Vec::new();
@@ -801,24 +873,27 @@ pub(super) async fn validate_completion(
             comparisons.sort_by_key(|c: &Comparison| c.entry);
         }
         let entries = comparisons.is_empty();
-        let requested = (!entries)
-            .then(|| super::serialize_json(&comparisons, "inventory comparisons"))
-            .transpose()?;
+        let sources = completion_sources(
+            tx,
+            session.storage_root_id,
+            first,
+            &comparisons,
+            &mut predecessors,
+        )
+        .await?;
+        if sources.is_empty() {
+            first = None;
+            continue;
+        }
         let rows = sqlx::query(&sql)
             .bind(i64_from_u64(session.storage_root_id.0, "inventory root")?)
             .bind(i64_from_u64(session.id.0, "inventory session")?)
-            .bind(first)
-            .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
-            .bind(requested)
+            .bind(super::serialize_json(&sources, "inventory comparisons")?)
             .fetch_all(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("check inventory entries", e))?;
-        if !entries && rows.len() != comparisons.len() {
+        if rows.len() != sources.len() {
             return Err(VoomError::database("missing inventory comparison"));
-        }
-        if rows.is_empty() {
-            first = None;
-            continue;
         }
         history.include_walks(tx, session, &rows).await?;
         let keys = direct_history.sources(tx, &rows).await?;
