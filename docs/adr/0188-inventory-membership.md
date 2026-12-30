@@ -167,15 +167,15 @@ to the evidence remains a database error before count conflicts.
   [the shared batch in #1407](https://github.com/randomparity/voom-v2/issues/1407#issuecomment-8165206571)
   shows how one entry proves a hold on the other.
 
-#1391 checks completed membership used to explain historical holds.
-Check lease links, accepted observations, group coverage, current
-references and overlap before request counts. A legacy inventory
-has no groups. Check this across paths even after interruption.
-An interrupted page cannot supply a completion lookup.
-A change in sidecar facts can explain a live address lookup after
-the batches. Check earlier direct observations by identity. A full
-scan can lack evidence while selected verification requires it.
+#1391 checks completed inventories before request counts. Check lease
+links, authority, accepted observations, group coverage and overlap
+once per revision. Start with the successful inventory before the
+earliest local start used by the history checks, if one exists.
+The latest successful inventory determines current references.
+A completed legacy inventory has no groups.
 
+#1451 owns interpretation of membership changes across mixed walks,
+including direct evidence, interrupted staging and shared batch checks.
 #1450 owns publication of new groups, eligibility changes and
 compatibility. #1354 owns authenticated delivery.
 
