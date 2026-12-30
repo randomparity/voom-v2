@@ -4873,10 +4873,16 @@ mod batch_publication {
             .await
             .unwrap()
             .remove(0);
-        let ScanRunOutcome::Requested(run) = cp
-            .request_inventory_verification(entry.id, 30)
-            .await
-            .unwrap()
+        select_entry(fixture, entry.id).await
+    }
+
+    async fn select_entry(
+        fixture: &Fixture,
+        entry: voom_core::InventoryEntryId,
+    ) -> (ScanSessionId, Lease) {
+        let cp = &fixture.cp;
+        let ScanRunOutcome::Requested(run) =
+            cp.request_inventory_verification(entry, 30).await.unwrap()
         else {
             unreachable!()
         };
@@ -4894,6 +4900,151 @@ mod batch_publication {
                 .unwrap()
         );
         (id, lease)
+    }
+
+    #[tokio::test]
+    async fn verification_selection_rejects_a_link_to_another_primary() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        let revision = publish_inventory(&fixture, &["a", "b"], vec![keyed_group()]).await;
+        let entries = cp.inventory_page(fixture.root_id, None, 2).await.unwrap();
+        let (other, lease) = select_entry(&fixture, entries[1].id).await;
+        cp.fail_scan_session(fail_input(&fixture, other, "stop-other"))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), cp.clock().now())
+            .await
+            .unwrap();
+        let (id, lease) = select_group(&fixture).await;
+        cp.accept_scan_observation_batch(batch_of(
+            &fixture,
+            id,
+            0,
+            "film",
+            vec![with_sidecar(
+                keyed("a.mkv", 'a', Some("film")),
+                "a.srt",
+                '5',
+            )],
+        ))
+        .await
+        .unwrap();
+
+        // Either movie satisfies the foreign key. Only a.mkv matches the session.
+        let start = start_input(&fixture, id, &format!("verify-{id}"));
+        for path in ["b.mkv", "a.mkv"] {
+            sqlx::query("UPDATE verification_membership SET primary_locator=? WHERE session_id=?")
+                .bind(path)
+                .bind(i64::try_from(id.0).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            let listed = cp.inventory_page(fixture.root_id, None, 2).await;
+            let replay = cp
+                .start_scoped_scan_session(start.clone(), Some(lease.id))
+                .await;
+            if path == "b.mkv" {
+                assert!(matches!(listed, Err(voom_core::VoomError::Database { .. })));
+                assert!(matches!(replay, Err(voom_core::VoomError::Database { .. })));
+            } else {
+                assert_eq!(listed.unwrap()[0].membership_session_id, Some(revision));
+                assert!(replay.unwrap().membership.is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_selection_survives_failure_before_the_first_batch() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        let revision = publish_inventory(&fixture, &["a", "b"], vec![keyed_group()]).await;
+        let entries = cp.inventory_page(fixture.root_id, None, 2).await.unwrap();
+        let (id, lease) = select_group(&fixture).await;
+        cp.fail_scan_session(fail_input(&fixture, id, "before-batch"))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), cp.clock().now())
+            .await
+            .unwrap();
+        assert_eq!(
+            cp.inventory_page(fixture.root_id, None, 1).await.unwrap()[0].last_session_id,
+            revision
+        );
+
+        // The failed attempt still records the original assignment for a.mkv.
+        sqlx::query("UPDATE inventory_groups SET sidecars_json='[]' WHERE primary_locator='a.mkv'")
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let before = lifecycle_snapshot(&fixture, id).await;
+        let sessions = session_count(cp).await;
+        assert!(matches!(
+            cp.request_inventory_verification(entries[0].id, 30).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert_eq!(session_count(cp).await, sessions);
+        assert_lifecycle_unchanged(&fixture, id, &before).await;
+
+        // Another primary has its own assignment even under the same inventory.
+        let (other, lease) = select_entry(&fixture, entries[1].id).await;
+        cp.fail_scan_session(fail_input(&fixture, other, "other"))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), cp.clock().now())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE inventory_groups SET sidecars_json=? WHERE primary_locator='a.mkv'")
+            .bind(serde_json::to_string(&keyed_group().sidecars).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let (retry, lease) = select_group(&fixture).await;
+        cp.fail_scan_session(fail_input(&fixture, retry, "retry"))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), cp.clock().now())
+            .await
+            .unwrap();
+
+        let next = publish_inventory(&fixture, &["a", "b"], vec![]).await;
+        assert_ne!(revision, next);
+        select_group(&fixture).await;
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM verification_groups), count(*) FROM verification_membership"
+        ).fetch_one(cp.pool_for_test()).await.unwrap();
+        assert_eq!(counts, (3, 4));
+    }
+
+    #[tokio::test]
+    async fn verification_selection_rolls_back_with_its_first_ticket() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        let id = publish_inventory(&fixture, &["a"], vec![keyed_group()]).await;
+        let entry = cp
+            .inventory_page(fixture.root_id, None, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        let before = lifecycle_snapshot(&fixture, id).await;
+        let sessions = session_count(cp).await;
+        sqlx::query(
+            "CREATE TRIGGER stop_attempt BEFORE INSERT ON verification_membership
+            BEGIN SELECT RAISE(ABORT, 'stop after group insert'); END",
+        )
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+        assert!(matches!(
+            cp.request_inventory_verification(entry.id, 30).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert_eq!(session_count(cp).await, sessions);
+        assert_lifecycle_unchanged(&fixture, id, &before).await;
+        let groups: i64 = sqlx::query_scalar("SELECT count(*) FROM verification_groups")
+            .fetch_one(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert_eq!(groups, 0);
     }
 
     #[tokio::test]

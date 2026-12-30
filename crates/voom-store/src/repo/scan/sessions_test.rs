@@ -2415,6 +2415,29 @@ async fn reconciliation_rejects_limits_outside_one_through_one_hundred() {
 }
 
 #[tokio::test]
+async fn verification_selection_uses_both_keys_even_for_a_miss() {
+    let (pool, _tmp) = fresh_pool().await;
+    let sql = format!(
+        "EXPLAIN QUERY PLAN {}",
+        super::membership::VERIFICATION_GROUP_SQL
+    );
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&sql)
+        .bind(1_i64)
+        .bind("a.mkv")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    for table in ["verification_groups", "verification_membership"] {
+        assert!(
+            plan.iter()
+                .any(|(_, _, _, step)| step.contains(&format!("SEARCH {table} "))
+                    && step.contains("inventory_session_id=? AND primary_locator=?")),
+            "{plan:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn reconciliation_page_sql_is_indexed_bounded_and_set_based() {
     let (pool, _tmp) = fresh_pool().await;
     assert!(super::RECONCILIATION_PAGE_AFTER_SQL.contains("l.id > ?"));

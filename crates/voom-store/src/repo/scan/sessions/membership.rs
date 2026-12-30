@@ -633,6 +633,12 @@ impl Revision {
     }
 }
 
+// Both lookups must stay local to one movie, including a miss after other attempts.
+pub(super) const VERIFICATION_GROUP_SQL: &str = "SELECT (SELECT digest FROM verification_groups
+             WHERE inventory_session_id=?1 AND primary_locator=?2) AS digest,
+            EXISTS(SELECT 1 FROM verification_membership
+                   WHERE inventory_session_id=?1 AND primary_locator=?2) AS attempted";
+
 /// The request pins a ticket and group. Only an authorized start can add a lease.
 #[derive(Debug)]
 pub struct VerificationPin {
@@ -734,14 +740,47 @@ impl SqliteScanSessionRepo {
                 return Err(invalid());
             }
         }
+        let ScanScope::Verify(path) = &session.scope else {
+            return Err(VoomError::database("cannot pin a non-verification scan"));
+        };
+        let revision = i64_from_u64(revision.0, "verification revision")?;
+        let saved = sqlx::query(VERIFICATION_GROUP_SQL)
+            .bind(revision)
+            .bind(path.as_str())
+            .fetch_one(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("read verification group", e))?;
+        let recorded: Option<Vec<u8>> = saved
+            .try_get("digest")
+            .map_err(|e| VoomError::database_context("verification group digest", e))?;
+        match (recorded, checked_u64(&saved, "attempted")?) {
+            (Some(previous), 1) if previous.as_slice() == digest => {}
+            (None, 0) => {
+                sqlx::query(
+                    "INSERT INTO verification_groups(inventory_session_id,primary_locator,digest)
+                    VALUES(?,?,?)",
+                )
+                .bind(revision)
+                .bind(path.as_str())
+                .bind(digest.as_slice())
+                .execute(tx.raw_conn())
+                .await
+                .map_err(|e| VoomError::database_context("save verification group", e))?;
+            }
+            _ => {
+                return Err(VoomError::database(
+                    "verification group contradicts prior attempts",
+                ));
+            }
+        }
         sqlx::query(
-            "INSERT INTO verification_membership(session_id,inventory_session_id,ticket_id,digest)
+            "INSERT INTO verification_membership(session_id,inventory_session_id,primary_locator,ticket_id)
              VALUES(?,?,?,?)",
         )
         .bind(i64_from_u64(session.id.0, "verification session")?)
-        .bind(i64_from_u64(revision.0, "verification revision")?)
+        .bind(revision)
+        .bind(path.as_str())
         .bind(i64_from_u64(ticket.0, "verification ticket")?)
-        .bind(digest.as_slice())
         .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("pin verification membership", e))?;
@@ -754,8 +793,10 @@ impl SqliteScanSessionRepo {
         session: &ScanSession,
     ) -> Result<Option<VerificationPin>, VoomError> {
         let row = sqlx::query(
-            "SELECT p.*, t.id AS linked_ticket, l.ticket_id AS lease_ticket
-            FROM verification_membership p LEFT JOIN tickets t ON t.id=p.ticket_id
+            "SELECT p.*, g.digest, t.id AS linked_ticket, l.ticket_id AS lease_ticket
+            FROM verification_membership p LEFT JOIN verification_groups g
+              ON g.inventory_session_id=p.inventory_session_id AND g.primary_locator=p.primary_locator
+            LEFT JOIN tickets t ON t.id=p.ticket_id
             LEFT JOIN leases l ON l.id=p.lease_id WHERE p.session_id=?",
         )
         .bind(i64_from_u64(session.id.0, "verification session")?)
@@ -765,7 +806,8 @@ impl SqliteScanSessionRepo {
         let Some(row) = row else {
             return Ok(None);
         };
-        if !matches!(session.scope, ScanScope::Verify(_)) {
+        let primary = string_column(&row, "primary_locator")?;
+        if !matches!(&session.scope, ScanScope::Verify(path) if path.as_str() == primary) {
             return Err(VoomError::database(
                 "verification binding contradicts scan scope",
             ));

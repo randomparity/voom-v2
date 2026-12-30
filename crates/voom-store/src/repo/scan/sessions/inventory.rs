@@ -124,7 +124,10 @@ const SELECT_ENTRY: &str =
     LEFT JOIN inventory_groups g ON g.session_id=source.id
         AND g.primary_locator=i.provider_relative_locator
     LEFT JOIN verification_membership v ON v.session_id=i.last_session_id
+    LEFT JOIN verification_groups chosen ON chosen.inventory_session_id=v.inventory_session_id
+        AND chosen.primary_locator=v.primary_locator AND chosen.primary_locator=i.provider_relative_locator
     LEFT JOIN leases l ON l.id=v.lease_id AND l.ticket_id=v.ticket_id
+        AND chosen.inventory_session_id IS NOT NULL
     LEFT JOIN scan_observations o ON o.scan_session_id = i.last_session_id
     AND o.provider_relative_locator = i.provider_relative_locator";
 
