@@ -433,6 +433,17 @@ const COMPLETION_SOURCES: &str = "
     )
     SELECT a.*, i.id AS incoming_ordinal, i.withheld_location_id,
            i.provider_relative_locator AS entry_locator, i.missing, i.verified_at,
+           g.session_id AS group_source, g.sidecars_json AS group_members,
+           old.session_id AS previous_group, old.sidecars_json AS previous_members,
+           CASE WHEN s.scoped_lease_id IS NOT NULL THEN (
+               SELECT d.evidence_json FROM scan_observations d
+               CROSS JOIN scan_sessions direct ON direct.id=d.scan_session_id
+               WHERE d.provider_relative_locator=i.provider_relative_locator
+                 AND d.scan_session_id<x.source_id AND direct.storage_root_id=?1
+                 AND direct.scope IN ('full','verify')
+                 AND (old.session_id IS NULL OR d.scan_session_id>old.session_id)
+               ORDER BY d.scan_session_id DESC LIMIT 1
+           ) END AS direct_evidence,
            hr.id AS held_root,
            h.provider_relative_locator AS held_locator, h.epoch AS held_epoch,
            h.retired_at AS held_retired, hv.size_bytes AS held_size,
@@ -458,6 +469,13 @@ const COMPLETION_SOURCES: &str = "
     LEFT JOIN scan_sessions s ON s.id=x.source_id
     LEFT JOIN scan_observations a ON a.scan_session_id=x.source_id
         AND a.provider_relative_locator=i.provider_relative_locator
+    LEFT JOIN inventory_groups g ON g.session_id=x.source_id
+        AND g.primary_locator=i.provider_relative_locator
+    LEFT JOIN inventory_groups old ON old.primary_locator=i.provider_relative_locator
+        AND old.session_id=CASE WHEN s.scoped_lease_id IS NOT NULL THEN (
+            SELECT id FROM scan_sessions WHERE storage_root_id=?1 AND scope='inventory'
+            AND status='succeeded' AND id<x.source_id ORDER BY id DESC LIMIT 1
+        ) END
     LEFT JOIN file_locations h ON h.id=i.withheld_location_id
         AND h.address_state='rooted' AND h.provider_relative_locator IS NOT NULL
         AND h.legacy_kind IS NULL AND h.legacy_locator IS NULL
@@ -577,10 +595,11 @@ async fn indexed_from(
 pub(super) async fn validate_completion(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
-) -> Result<(), VoomError> {
+) -> Result<Vec<InventoryEntryId>, VoomError> {
     let boundary = indexed_from(tx, session.storage_root_id).await?;
     let mut chronology = Watermarks::default();
     let mut history = History {
+        changed: Vec::new(),
         boundary,
         oldest: session.id,
         batches: BTreeMap::new(),
@@ -662,12 +681,13 @@ pub(super) async fn validate_completion(
         }
         comparisons = next;
     }
-    Ok(())
+    Ok(history.changed)
 }
 
 // A successful inventory cannot skip unread paths. A full walk can,
 // unless a location at this address was actually retired by the walk.
 struct History {
+    changed: Vec<InventoryEntryId>,
     boundary: (ScanSessionId, u64),
     oldest: ScanSessionId,
     batches: BTreeMap<(ScanSessionId, u64), super::ScanBatchOutcome>,
@@ -4041,6 +4061,29 @@ fn indexed_source(
     Ok((matches, evidence))
 }
 
+impl History {
+    // Current progress has already passed the ledger check. Earlier
+    // sightings have to establish their own source and batch position.
+    fn source_session(
+        &mut self,
+        row: &sqlx::sqlite::SqliteRow,
+        session: &ScanSession,
+        missing: bool,
+    ) -> Result<ScanSession, VoomError> {
+        if ScanSessionId(checked_u64(row, "scan_session_id")?) == session.id {
+            if missing {
+                return Err(VoomError::database(
+                    "current inventory entry marked missing",
+                ));
+            }
+            return Ok(session.clone());
+        }
+        let earlier = prior_session(row, session)?;
+        self.include_batch(validate_prior_batch(row, &earlier)?)?;
+        Ok(earlier)
+    }
+}
+
 fn validate_source(
     row: &sqlx::sqlite::SqliteRow,
     entry: InventoryEntryId,
@@ -4054,21 +4097,14 @@ fn validate_source(
     )?;
     let (missing, verified_at) = entry_state(row)?;
     let held = held_location(row, verified_at)?;
-    let id = ScanSessionId(checked_u64(row, "scan_session_id")?);
-    let earlier;
-    let source = if id == session.id {
-        if missing {
-            return Err(VoomError::database(
-                "current inventory entry marked missing",
-            ));
-        }
-        session
-    } else {
-        earlier = prior_session(row, session)?;
-        history.include_batch(validate_prior_batch(row, &earlier)?)?;
-        &earlier
-    };
+    let source = &history.source_session(row, session, missing)?;
+    let id = source.id;
     let observed = super::decode_observation_row(row)?;
+    let changed = super::membership::changed(row, source, &observed)?;
+    if changed && id == session.id {
+        history.changed.push(entry);
+    }
+    let replaced = changed && id != session.id;
     let position = (id, checked_u64(row, "batch_sequence")?);
     let verified = verified_at.is_some();
     let unchanged = next
@@ -4116,6 +4152,11 @@ fn validate_source(
     history.chronology.starts.insert(source.id);
     history.marks.insert(id, source.location_high_watermark_id);
     let origin = if verified {
+        if replaced {
+            return Err(VoomError::database(
+                "verification survived changed inventory membership",
+            ));
+        }
         if source.scope != ScanScope::Inventory {
             return Ok(None);
         }
@@ -4129,8 +4170,13 @@ fn validate_source(
         } else {
             true
         };
+        if follow && replaced {
+            // Changed groups acquire the live address in the completion
+            // writer, after the batch lookups and alongside omissions.
+            holds.lookups.push((source.id, Visit::Omission));
+        }
         history.holds.insert(entry, holds);
-        if !follow {
+        if !follow || replaced {
             return Ok(None);
         }
         if source.scope == ScanScope::Inventory {
