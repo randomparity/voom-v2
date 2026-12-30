@@ -48,8 +48,8 @@ owner, incarnation and start watermark, including the retirement of
 that mark. Compute retirement totals once per referenced walk.
 
 #1409 assigns missing holds on a location to distinct omission
-statements within its move budget. Process successful walks in order,
-retaining only the best remaining budget per assignment state.
+statements within its move budget. See #1422 for the assignment
+when eligibility differs by path.
 
 #1416 checks ordered omission bounds and whether a location could
 survive the full walk that supposedly acquired its hold. An unread
@@ -141,8 +141,18 @@ that writer precludes another arrival by then.
   cannot satisfy the unique live rooted address index in migration
   0001. Neither location can leave first with one move each.
 
-#1422 combines eligible statements
-with the shared movement budget. #1423 reconciles conditional
+#1422 requires one matching of paths to eligible omission statements
+within the shared movement budget. Visits between excluding starts
+can share a trip. Count the return if the destination cannot be
+visited last. Try groups of statements together when sharing a trip
+could change the outcome. Matching avoids permutations of paths,
+though competing groups can still require a search over subsets.
+
+- **Check eligibility and movement separately.** verified:
+  [#1416 finding 3.1](https://github.com/randomparity/voom-v2/issues/1416#issuecomment-8176008510)
+  shows two walks eligible only for B paying for both A and B.
+
+#1423 reconciles conditional
 indexing and carried holds across earlier batches.
 
 #1391 publishes groups, checks overlap and
