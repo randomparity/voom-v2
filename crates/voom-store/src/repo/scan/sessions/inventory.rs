@@ -872,6 +872,16 @@ pub(super) async fn validate_completion(
         }
         history.include_walks(tx, session, &rows).await?;
         let keys = direct_history.sources(tx, &rows).await?;
+        // A change can end inheritance before either comparison source
+        // is visited. Their starts still constrain epoch and watermark order.
+        history
+            .chronology
+            .starts
+            .extend(sources.iter().filter_map(|s| s.previous));
+        history
+            .chronology
+            .starts
+            .extend(keys.iter().map(|&(_, id)| id));
         let mut direct = direct_evidence(tx, session, &keys, &mut history.batches).await?;
         let mut next = Vec::new();
         for (index, row) in rows.iter().enumerate() {

@@ -4621,6 +4621,35 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_history_changed_membership_cannot_hide_an_epoch_reversal() {
+        for earlier in [ScanScope::Inventory, ScanScope::Full] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            // A change ends inheritance at walk two. The start of the
+            // direct sighting or baseline still predates that listing.
+            if earlier == ScanScope::Full {
+                w.legacy(with_subtitle(), true).await;
+            } else {
+                let first = w.grouped(vec![film(1)]).await;
+                w.stage(first, &[subtitled("film.mkv")]).await.unwrap();
+                w.revision(first).await;
+                w.hold_film().await;
+            }
+            let id = w.grouped(vec![film(1)]).await;
+            w.revision(id).await;
+            w.hold_film().await;
+            let empty = w.start(ScanScope::Inventory).await;
+            w.prepare(empty).await;
+            w.rejects_completion(
+                &pool,
+                empty,
+                "UPDATE scan_sessions SET root_epoch=0 WHERE id=2",
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_history_damage_in_direct_sidecars_is_not_a_membership_change() {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;
