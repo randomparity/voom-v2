@@ -682,6 +682,19 @@ replace `auto`:
 
 See [ADR 0191](../adr/0191-rebuild-film-pictures.md).
 
+To find videos in a library that show film at a video frame rate, run the survey script. It needs only
+Python and FFmpeg, not VOOM, and it only reads the videos:
+
+```
+python3 scripts/film-judder.py /path/to/library --out /path/to/report
+```
+
+`report.csv` lists a verdict for every video with about 30 or 60 frames per second. `repeated` is film
+with repeated pictures, and `interlaced` is a video whose frames still have comb lines. A second run with
+the same report folder tests only new and changed files. MPEG-2 files are left out unless you add
+`--mpeg2`. `--help` explains all verdicts. A verdict is a hint: look at a few pictures before you act on
+it.
+
 #### Encoder settings
 
 These settings mean the same on every encoder that has them. They go next to `preset` and `crf`, or
