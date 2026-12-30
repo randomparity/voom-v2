@@ -2204,6 +2204,59 @@ async fn leased_inventory_target() -> (PumpFixture, voom_core::ScanSessionId) {
 }
 
 #[tokio::test]
+async fn verification_rechecks_original_root_alias_even_if_old_storage_is_readable() {
+    let (mut fixture, session) = leased_inventory_target().await;
+    let aliases = tempfile::tempdir().unwrap();
+    let current = aliases.path().join("current");
+    std::fs::create_dir(aliases.path().join("other")).unwrap();
+    std::os::unix::fs::symlink(fixture.root_directory.path(), &current).unwrap();
+    let mut context = fixture.context();
+    context
+        .storage_roots
+        .insert(fixture.root_id.0, current.clone());
+    fixture.dispatch.dispatch_payload["rendered_payload"]["provider_locator"] = json!(current);
+    let frames = vec![
+        ScanFrame::Candidates(vec![candidate("a.mkv")]),
+        ScanFrame::Result(1, 0),
+    ];
+    let mut recheck = frames.clone();
+    recheck.insert(0, ScanFrame::ReplaceRoot(current.clone(), Some("other")));
+    let probe = ScriptedSingleFileWorker::new(OperationKind::ProbeFile, SingleFileBehavior::Agree);
+    let scan = Arc::new(ScriptedScanWorker {
+        frames,
+        keys: tokio::sync::Mutex::default(),
+        recheck: Some((probe.clone(), recheck)),
+    });
+    let registry = registry_with(
+        scan.clone(),
+        ScriptedSingleFileWorker::new(OperationKind::HashFile, SingleFileBehavior::Agree),
+        probe,
+    );
+    let outcome = pump_scan_session(
+        &fixture.dispatch,
+        scan,
+        &credentials(),
+        &registry,
+        &fixture.client,
+        &context,
+    )
+    .await;
+    assert!(current.is_dir() && fixture.root_directory.path().is_dir());
+    assert_ne!(
+        current.canonicalize().unwrap(),
+        fixture.root_directory.path().canonicalize().unwrap()
+    );
+    assert!(
+        matches!(
+            outcome,
+            LeaseOutcome::Failure(FailureClass::ExternalSystemUnavailable, _, _)
+        ),
+        "{outcome:?}"
+    );
+    assert_failed_without_publication(&fixture, session).await;
+}
+
+#[tokio::test]
 async fn inventory_direct_rechecks_member_and_root_before_publication() {
     for lock_root in [false, true] {
         let (fixture, session) = leased_inventory_target().await;

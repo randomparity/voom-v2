@@ -341,7 +341,8 @@ async fn run_pump(
 ) -> Result<LeaseOutcome, PumpFailure> {
     let (session, mut request) = parse_scan_ticket(&dispatch.dispatch_payload)
         .map_err(|message| PumpFailure::new(FailureClass::MalformedWorkerResult, message))?;
-    request.provider_locator = validate_scan_access(dispatch, context, &request.provider_locator)
+    let requested_root = request.provider_locator;
+    request.provider_locator = validate_scan_access(dispatch, context, &requested_root)
         .await
         .map_err(|message| PumpFailure::new(FailureClass::MalformedWorkerResult, message))?;
 
@@ -406,7 +407,13 @@ async fn run_pump(
     }
     // Files on storage that went away look the same as deleted files.
     let root_after = root_device(provider_locator, direct).await;
-    if root_before.as_ref().ok() != root_after.as_ref().ok() || root_after.is_err() {
+    let rebound = direct
+        && validate_scan_access(dispatch, context, &requested_root)
+            .await
+            .as_ref()
+            .ok()
+            != Some(provider_locator);
+    if rebound || root_before.as_ref().ok() != root_after.as_ref().ok() || root_after.is_err() {
         return Err(PumpFailure::for_session(
             session,
             FailureClass::ExternalSystemUnavailable,
