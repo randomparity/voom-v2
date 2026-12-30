@@ -955,7 +955,7 @@ fn inventory_hold_assignment_counts_overlapping_trips() {
             ],
         })
         .collect();
-    for (name, graph, minimum) in [
+    for (name, mut graph, minimum) in [
         ("overlap", runs, 9),
         ("forced", forced, 10),
         ("narrow", narrow, 11),
@@ -966,12 +966,51 @@ fn inventory_hold_assignment_counts_overlapping_trips() {
             ASSIGNMENT_GROUPS.set(0);
             ASSIGNMENT_EDGES.set(0);
             ASSIGNMENT_BUDGET.set(Some(limit));
-            assert_eq!(affordable(&graph, 20, budget), expected, "{name} {budget}");
+            assert_eq!(
+                affordable(&mut graph, 20, budget),
+                expected,
+                "{name} {budget}"
+            );
             let used = limit - ASSIGNMENT_BUDGET.replace(None).unwrap();
             let groups = ASSIGNMENT_GROUPS.get();
             let edges = ASSIGNMENT_EDGES.get();
             assert_eq!(groups + edges, used);
             assert!(groups > 0 && edges > 0);
         }
+    }
+}
+
+#[test]
+fn inventory_hold_assignment_shares_permuted_trips() {
+    use super::super::tests::{ASSIGNMENT_BUDGET, ASSIGNMENT_EDGES, ASSIGNMENT_GROUPS};
+
+    // Sixty orders of the same five statements. Twelve trips would
+    // need twelve different paths on the narrow slot, but it only
+    // offers eleven. A thirteenth trip allows an extra wide slot.
+    let mut runs: Vec<_> = (0..60)
+        .map(|mut order| {
+            let mut widths = vec![11, 60, 59, 58, 57];
+            let mut slots = Vec::new();
+            while !widths.is_empty() {
+                let next = order % widths.len();
+                order /= widths.len();
+                slots.push((0..widths.remove(next)).collect());
+            }
+            Run {
+                early: true,
+                required: false,
+                slots,
+            }
+        })
+        .collect();
+
+    for (budget, expected) in [(11, false), (12, true)] {
+        ASSIGNMENT_GROUPS.set(0);
+        ASSIGNMENT_EDGES.set(0);
+        ASSIGNMENT_BUDGET.set(Some(9 * 61 * 301));
+        assert_eq!(affordable(&mut runs, 60, budget), expected);
+        ASSIGNMENT_BUDGET.set(None);
+        // One branch per number of trips paid for, plus backtracking.
+        assert!(ASSIGNMENT_GROUPS.get() <= 2 * (usize::try_from(budget).unwrap() + 1) + 1);
     }
 }

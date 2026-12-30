@@ -3367,13 +3367,13 @@ impl Movement {
                 }
             }
         }
-        if affordable(&runs, self.paths, budget) {
+        if affordable(&mut runs, self.paths, budget) {
             return true;
         }
         if let Some((index, count)) = after_witness {
             runs[index].required = false;
             runs[index].slots.drain(..count);
-            return affordable(&runs[index..], self.paths, budget);
+            return affordable(&mut runs[index..], self.paths, budget);
         }
         false
     }
@@ -3447,18 +3447,14 @@ fn shared_capacity(runs: &[Run], groups: &[usize]) -> Vec<usize> {
     let mut capacity = vec![0; groups.len() + 1];
     for (index, &group) in groups.iter().enumerate().rev() {
         let slots = &runs[group].slots;
-        let widest = slots.iter().enumerate().max_by_key(|(_, slot)| slot.len());
-        for (i, slot) in slots.iter().enumerate() {
-            if widest.is_some_and(|(skip, _)| skip != i) {
-                shared.extend(slot);
-            }
-        }
+        // Optional groups have at least two slots, widest last.
+        shared.extend(slots[..slots.len() - 1].iter().flatten());
         capacity[index] = shared.len();
     }
     capacity
 }
 
-fn affordable(runs: &[Run], paths: usize, budget: u64) -> bool {
+fn affordable(runs: &mut [Run], paths: usize, budget: u64) -> bool {
     let budget = usize::try_from(budget).unwrap_or(usize::MAX);
     let mut paid = required_runs(runs, paths);
     let mandatory = paid.iter().filter(|&&v| v).count();
@@ -3468,6 +3464,14 @@ fn affordable(runs: &[Run], paths: usize, budget: u64) -> bool {
         .filter(|(i, run)| !paid[*i] && run.slots.len() > 1)
         .map(|(i, _)| i)
         .collect();
+    // Within a trip, the order of eligible statements no longer
+    // matters after filtering by destination. Only sort optional
+    // runs: the witness run still needs its prefix for the retry.
+    for &index in &groups {
+        runs[index]
+            .slots
+            .sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    }
     groups.sort_unstable_by_key(|&i| {
         let run = &runs[i];
         (std::cmp::Reverse(run.slots.len()), run.early, &run.slots)
