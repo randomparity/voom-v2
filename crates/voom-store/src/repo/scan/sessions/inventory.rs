@@ -4386,20 +4386,31 @@ impl History {
         self.batches.include(row, &earlier)?;
         Ok(earlier)
     }
-}
 
-// Unlike historical size inference, acquiring a hold requires a readable
-// version at the address now, including after a move.
-fn validate_new_hold(row: &sqlx::sqlite::SqliteRow) -> Result<(), VoomError> {
-    if let Some(id) = super::optional_file_location_id(row, "live_id")? {
-        if checked_u64(row, "live_complete")? != 1 {
-            return Err(VoomError::database(format!(
-                "invalid inventory hold address {id}"
-            )));
+    // Both changed groups and newly omitted entries acquire holds at
+    // completion. Even a moved location must have a readable version.
+    fn prepare_hold(
+        &mut self,
+        row: &sqlx::sqlite::SqliteRow,
+        entry: InventoryEntryId,
+        changed: bool,
+        omitted: bool,
+    ) -> Result<(), VoomError> {
+        if (changed || omitted)
+            && let Some(id) = super::optional_file_location_id(row, "live_id")?
+        {
+            if checked_u64(row, "live_complete")? != 1 {
+                return Err(VoomError::database(format!(
+                    "invalid inventory hold address {id}"
+                )));
+            }
+            required_version_size(row, "live_size")?;
         }
-        required_version_size(row, "live_size")?;
+        if changed {
+            self.changed.push(entry);
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn validate_source(
@@ -4421,10 +4432,9 @@ fn validate_source(
     let observed = super::decode_observation_row(row)?;
     let current = id == session.id;
     let changed = super::membership::changed(row, &observed, proof, current)?;
-    if current && changed {
-        validate_new_hold(row)?;
-        history.changed.push(entry);
-    }
+    // Only the latest sighting can be omitted by finish_in_tx.
+    let omitted = next.is_none() && !current && !missing;
+    history.prepare_hold(row, entry, current && changed, omitted)?;
     // Only a historical change can explain an existing hold. The
     // current one will replace the hold after this validation.
     let replaced = changed && !current;

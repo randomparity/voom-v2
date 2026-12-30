@@ -3963,19 +3963,33 @@ mod inventory {
 
     #[tokio::test]
     async fn publication_checks_the_prospective_hold_even_after_a_move() {
-        for damage in [
-            MISSING_VERSION,
-            "UPDATE file_locations SET legacy_kind='historical'",
-            "UPDATE file_locations SET legacy_locator='legacy'",
-            "UPDATE file_locations SET retired_by_scan_session_id=999999",
+        for (omit, damage) in [
+            (true, MISSING_VERSION),
+            (false, MISSING_VERSION),
+            (false, "UPDATE file_locations SET legacy_kind='historical'"),
+            (false, "UPDATE file_locations SET legacy_locator='legacy'"),
+            (
+                false,
+                "UPDATE file_locations SET retired_by_scan_session_id=999999",
+            ),
         ] {
             let (pool, db) = fresh_pool().await;
             let mut w = Walks::from_database(pool.clone(), db).await;
+            if omit {
+                let prior = w.grouped(vec![film(1)]).await;
+                w.publish(prior, 0).await.unwrap();
+                assert_eq!(w.current().await, [Some(revision_id(prior))]);
+            }
             w.move_film("away.mkv").await;
             w.move_film("film.mkv").await;
-            let id = w.grouped(vec![film(1)]).await;
-            w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
-            // Only the membership change would acquire this location.
+            let id = if omit {
+                w.grouped(vec![]).await
+            } else {
+                let id = w.grouped(vec![film(1)]).await;
+                w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
+                id
+            };
+            // Both omission and changed membership acquire the hold at completion.
             assert_eq!(w.proof().await, (None, None));
             w.prepare(id).await;
             w.tx.commit().await.unwrap();
