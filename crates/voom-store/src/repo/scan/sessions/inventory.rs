@@ -451,17 +451,8 @@ const COMPLETION_SOURCES: &str = "
            prior.id AS previous_inventory, prior.scoped_lease_id AS previous_binding,
            binding.id AS previous_lease, sighting.scan_session_id AS previous_sighting,
            old.session_id AS previous_group, old.sidecars_json AS previous_members,
-           CASE WHEN s.scoped_lease_id IS NOT NULL AND s.status='succeeded' THEN (
-               SELECT d.scan_session_id FROM scan_observations d
-               CROSS JOIN scan_sessions direct ON direct.id=d.scan_session_id
-               WHERE d.provider_relative_locator=i.provider_relative_locator
-                 AND d.scan_session_id<x.source_id AND direct.storage_root_id=?1
-                 AND direct.scope IN ('full','verify')
-                 -- Seek both bounds. The lower walk is itself inventory,
-                 -- so it cannot satisfy the direct scope predicate.
-                 AND d.scan_session_id>=coalesce(old.session_id,-9223372036854775808)
-               ORDER BY d.scan_session_id DESC LIMIT 1
-           ) END AS direct_id,
+           CASE WHEN s.scoped_lease_id IS NOT NULL AND s.status='succeeded'
+                THEN s.id END AS grouped_source,
            hr.id AS held_root,
            h.provider_relative_locator AS held_locator, h.epoch AS held_epoch,
            h.retired_at AS held_retired, hv.size_bytes AS held_size,
@@ -615,17 +606,103 @@ async fn indexed_from(
     ))
 }
 
+#[derive(Clone, Copy, Serialize)]
+struct DirectRange {
+    entry: InventoryEntryId,
+    first: Option<ScanSessionId>,
+    before: ScanSessionId,
+}
+
+// Retain one interval per entry within the caller's snapshot. A full
+// observation without proof is still a hit, distinct from no direct scan.
+#[derive(Default)]
+struct DirectHistory(BTreeMap<InventoryEntryId, (DirectRange, Option<ScanSessionId>)>);
+
+const DIRECT_SOURCES: &str = "
+    SELECT i.id AS entry_id, (
+        SELECT d.scan_session_id FROM scan_observations d
+        CROSS JOIN scan_sessions direct ON direct.id=d.scan_session_id
+        WHERE d.provider_relative_locator=i.provider_relative_locator
+          AND d.scan_session_id<json_extract(k.value,'$.before')
+          AND direct.storage_root_id=i.storage_root_id
+          AND direct.scope IN ('full','verify')
+          AND d.scan_session_id>=coalesce(json_extract(k.value,'$.first'),-9223372036854775808)
+        ORDER BY d.scan_session_id DESC LIMIT 1
+    ) AS direct_id
+    FROM json_each(?) k CROSS JOIN inventory_entries i ON i.id=json_extract(k.value,'$.entry')
+    ORDER BY k.key";
+
+impl DirectHistory {
+    async fn sources(
+        &mut self,
+        tx: &mut StoreTx<'_>,
+        rows: &[sqlx::sqlite::SqliteRow],
+    ) -> Result<Vec<(InventoryEntryId, ScanSessionId)>, VoomError> {
+        let mut keys = Vec::new();
+        let mut seeks = Vec::new();
+        for row in rows {
+            let Some(before) = super::optional_scan_session_id(row, "grouped_source")? else {
+                continue;
+            };
+            let entry = InventoryEntryId(checked_u64(row, "incoming_ordinal")?);
+            let first = super::optional_scan_session_id(row, "previous_group")?;
+            // A deferred comparison can repeat the same request. A lower
+            // upper bound can hide a hit and expose an older one, but
+            // raising only the lower bound can at most exclude the hit.
+            if let Some(&(prior, hit)) = self.0.get(&entry)
+                && prior.first <= first
+                && before <= prior.before
+                && hit.is_none_or(|id| id < before)
+            {
+                if let Some(id) = hit
+                    && Some(id) >= first
+                {
+                    keys.push((entry, id));
+                }
+            } else {
+                seeks.push(DirectRange {
+                    entry,
+                    first,
+                    before,
+                });
+            }
+        }
+        if seeks.is_empty() {
+            return Ok(keys);
+        }
+        let found = sqlx::query(DIRECT_SOURCES)
+            .bind(super::serialize_json(
+                &seeks,
+                "direct observation intervals",
+            )?)
+            .fetch_all(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("direct observation intervals", e))?;
+        if found.len() != seeks.len() {
+            return Err(VoomError::database("missing direct observation interval"));
+        }
+        for (row, range) in found.iter().zip(seeks) {
+            let entry = InventoryEntryId(checked_u64(row, "entry_id")?);
+            let hit = super::optional_scan_session_id(row, "direct_id")?;
+            if entry != range.entry
+                || hit.is_some_and(|id| id >= range.before || Some(id) < range.first)
+            {
+                return Err(VoomError::database("invalid direct observation interval"));
+            }
+            self.0.insert(entry, (range, hit));
+            if let Some(id) = hit {
+                keys.push((entry, id));
+            }
+        }
+        Ok(keys)
+    }
+}
+
 async fn direct_evidence(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
-    rows: &[sqlx::sqlite::SqliteRow],
+    keys: &[(InventoryEntryId, ScanSessionId)],
 ) -> Result<BTreeMap<InventoryEntryId, voom_core::ScanObservationEvidence>, VoomError> {
-    let mut keys = Vec::new();
-    for row in rows {
-        if let Some(id) = super::optional_scan_session_id(row, "direct_id")? {
-            keys.push((InventoryEntryId(checked_u64(row, "incoming_ordinal")?), id));
-        }
-    }
     let mut evidence = BTreeMap::new();
     if keys.is_empty() {
         return Ok(evidence);
@@ -694,6 +771,7 @@ pub(super) async fn validate_completion(
     };
     history.chronology.starts.insert(session.id);
     let sql = proof_sql(COMPLETION_SOURCES);
+    let mut direct_history = DirectHistory::default();
     let mut first = Some(i64::MIN);
     let mut seen = 0;
     let mut comparisons: Vec<Comparison> = Vec::new();
@@ -740,7 +818,8 @@ pub(super) async fn validate_completion(
             continue;
         }
         history.include_walks(tx, session, &rows).await?;
-        let mut direct = direct_evidence(tx, session, &rows).await?;
+        let keys = direct_history.sources(tx, &rows).await?;
+        let mut direct = direct_evidence(tx, session, &keys).await?;
         let mut next = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             let entry = InventoryEntryId(checked_u64(row, "incoming_ordinal")?);
@@ -890,6 +969,9 @@ impl History {
                         .insert((InventoryEntryId(entry), walk.id), id);
                     self.witness_sizes
                         .insert(id, required_version_size(row, "witness_size")?);
+                }
+                if walk.scope == ScanScope::Inventory && walk.id != current.id {
+                    self.revisions.insert(walk.id);
                 }
                 // A failed walk still witnessed a start. Only successful
                 // inventory and full completions could omit a location.

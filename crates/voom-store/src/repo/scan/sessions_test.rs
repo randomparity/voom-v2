@@ -3997,13 +3997,132 @@ mod inventory {
         .await;
     }
 
+    impl Walks {
+        async fn preparation_work(&mut self, empty: ScanSessionId) -> usize {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            };
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = calls.clone();
+            self.tx
+                .raw_conn()
+                .lock_handle()
+                .await
+                .unwrap()
+                .set_progress_handler(1000, move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    true
+                });
+            self.prepare(empty).await;
+            calls.load(Ordering::Relaxed)
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_history_interrupted_sibling() {
+        for damage in [
+            "UPDATE scan_sessions SET scoped_lease_id=NULL WHERE id=1",
+            "UPDATE inventory_groups SET sidecars_json='[]' WHERE session_id=1",
+            "UPDATE inventory_groups SET primary_locator='orphan.mkv' WHERE session_id=1",
+            "UPDATE scan_observations SET batch_sequence=2 WHERE scan_session_id=1 AND provider_relative_locator='film.mkv'",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let first = w.grouped(vec![observation("other.mkv")]).await;
+            w.record(first, vec![film(1)], false).await.unwrap();
+            w.stage(first, &[subtitled("film.mkv")]).await.unwrap();
+            w.interrupt(first).await;
+            // Only other.mkv still consults the interrupted walk. Its
+            // missing group is legitimate, but the film's stage must be sound.
+            w.selected().await;
+            let empty = w.start(ScanScope::Inventory).await;
+            w.prepare(empty).await;
+            w.rejects_completion(&pool, empty, damage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_history_mixed_depth() {
+        async fn work(depth: usize, verified: bool) -> usize {
+            let mut w = Walks::new().await;
+            if verified {
+                w.selected().await;
+            }
+            for step in 0..depth {
+                if step % 2 == 0 {
+                    let id = w.start(ScanScope::Inventory).await;
+                    w.record(id, vec![film(1)], false).await.unwrap();
+                    w.clear_references().await;
+                } else {
+                    let id = w.grouped(vec![film(1)]).await;
+                    sqlx::query("INSERT INTO inventory_groups VALUES(?,'film.mkv','[]')")
+                        .bind(i64::try_from(id.0).unwrap())
+                        .execute(w.tx.raw_conn())
+                        .await
+                        .unwrap();
+                    sqlx::query(
+                        "UPDATE inventory_entries SET membership_session_id=last_session_id",
+                    )
+                    .execute(w.tx.raw_conn())
+                    .await
+                    .unwrap();
+                }
+                // Seed success without validating every prefix during setup.
+                sqlx::query("UPDATE scan_sessions SET status='succeeded',terminal_at=started_at WHERE status='running'")
+                    .execute(w.tx.raw_conn()).await.unwrap();
+            }
+            let empty = w.start(ScanScope::Inventory).await;
+            w.preparation_work(empty).await
+        }
+
+        // Legacy predecessors leave the direct search open at the lower
+        // end. Neither absence nor the same direct hit needs a rescan.
+        for verified in [false, true] {
+            let small = work(384, verified).await;
+            let large = work(1536, verified).await;
+            assert!(large < small * 7, "thousands of steps: {small} -> {large}");
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_history_direct_members_are_one_to_one_in_any_order() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let mut group = subtitled("film.mkv");
+        group
+            .sidecars
+            .push(member("B/film.fr.srt", Some("external_subtitle")));
+        let first = w.grouped(vec![film(1)]).await;
+        w.stage(first, std::slice::from_ref(&group)).await.unwrap();
+        w.revision(first).await;
+        w.hold_film().await;
+
+        let mut direct = with_subtitle();
+        let members = &mut direct.evidence.as_mut().unwrap().sidecars;
+        let mut second = members[0].clone();
+        second.provider_relative_locator = "B/film.fr.srt".to_owned();
+        members.insert(0, second);
+        w.legacy(direct, true).await;
+        let same = w.grouped(vec![film(1)]).await;
+        w.stage(same, &[group]).await.unwrap();
+        w.revision(same).await;
+        assert!(w.proof().await.0.is_some());
+        let empty = w.start(ScanScope::Inventory).await;
+        w.prepare(empty).await;
+        // Substituting the English subtitle twice leaves no proof for French.
+        w.rejects_completion(
+            &pool,
+            empty,
+            "UPDATE scan_observations SET evidence_json=json_set(evidence_json,
+              '$.sidecars[0].provider_relative_locator','B/film.en.srt') WHERE scan_session_id=2",
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn inventory_history_checks_each_shared_revision_once() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-
         async fn work(count: usize, legacy_first: bool) -> usize {
             let mut w = Walks::new().await;
             for legacy in [legacy_first, false] {
@@ -4020,18 +4139,7 @@ mod inventory {
                 }
             }
             let empty = w.grouped(vec![]).await;
-            let calls = Arc::new(AtomicUsize::new(0));
-            let counter = calls.clone();
-            w.tx.raw_conn()
-                .lock_handle()
-                .await
-                .unwrap()
-                .set_progress_handler(1000, move || {
-                    counter.fetch_add(1, Ordering::Relaxed);
-                    true
-                });
-            w.prepare(empty).await;
-            calls.load(Ordering::Relaxed)
+            w.preparation_work(empty).await
         }
 
         // Four times as many primaries share the same pair of walks.
@@ -4146,6 +4254,10 @@ mod inventory {
             w.legacy(film(2), false).await;
             let id = w.grouped(vec![film(3)]).await;
             w.revision(id).await;
+            // There is no direct observation after this revision. Reaching
+            // the revision itself must search the earlier interval afresh.
+            let later = w.grouped(vec![film(3)]).await;
+            w.revision(later).await;
             let empty = w.start(ScanScope::Inventory).await;
             w.prepare(empty).await;
             if selected {
