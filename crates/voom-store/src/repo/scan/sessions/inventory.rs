@@ -1082,6 +1082,9 @@ struct Primaries {
     scans: BTreeMap<ScanSessionId, usize>,
     assets: BTreeMap<FileLocationId, FileAssetId>,
     nodes: Vec<WriterNode>,
+    fresh: BTreeMap<FileLocationId, Vec<(usize, InventoryEntryId)>>,
+    waiting: BTreeMap<Site, Waiting>,
+    pinned: BTreeSet<FileLocationId>,
     sites: BTreeMap<FileLocationId, Site>,
     immobile: BTreeMap<(Site, FileLocationId), usize>,
     stationary: BTreeMap<(Site, Endpoint), FileLocationId>,
@@ -1104,6 +1107,7 @@ struct Choice {
     id: FileLocationId,
     asset: FileAssetId,
     site: Option<Site>,
+    pinned: bool,
 }
 
 // An offer can use a different address at lookup if it can reach
@@ -1119,13 +1123,20 @@ enum Arrival {
 #[derive(Default)]
 struct WriterNode {
     offers: Vec<Choice>,
+    backups: Vec<Choice>,
     shared: BTreeMap<Site, Competition>,
 }
 
 impl WriterNode {
-    fn unrelated(&self, q: PrimaryLookup, destination: Option<Site>) -> bool {
-        self.offers.iter().any(|&v| {
-            q.allows(v)
+    fn unrelated(
+        &self,
+        q: PrimaryLookup,
+        destination: Option<Site>,
+        blocked: Option<FileLocationId>,
+    ) -> bool {
+        self.offers.iter().chain(&self.backups).any(|&v| {
+            Some(v.id) != blocked
+                && q.allows(v)
                 && v.site != Some(Site::Listed(q.entry))
                 && (destination.is_none() || v.site != destination)
         })
@@ -1137,10 +1148,10 @@ impl WriterNode {
     fn finish(&mut self) {
         let mut offers = std::mem::take(&mut self.offers);
         offers.sort_unstable_by_key(|v| v.id);
-        let keep = |kept: &mut Vec<Choice>, skip| {
+        let keep = |kept: &mut Vec<Choice>, skip, omit| {
             let mut sites = Vec::new();
             for &v in &offers {
-                if Some(v.asset) != skip && !sites.contains(&v.site) {
+                if Some(v.asset) != skip && Some(v.id) != omit && !sites.contains(&v.site) {
                     kept.push(v);
                     sites.push(v.site);
                     if sites.len() == 3 {
@@ -1149,10 +1160,22 @@ impl WriterNode {
                 }
             }
         };
-        keep(&mut self.offers, None);
-        for i in 0..self.offers.len() {
-            let asset = self.offers[i].asset;
-            keep(&mut self.offers, Some(asset));
+        // Repeat for each potentially pinned first answer. The
+        // summary for a different omitted ID is already sufficient.
+        let select = |out: &mut Vec<Choice>, omit| {
+            keep(out, None, omit);
+            for i in 0..out.len() {
+                let asset = out[i].asset;
+                keep(out, Some(asset), omit);
+            }
+        };
+        select(&mut self.offers, None);
+        for first in &self.offers {
+            if first.pinned {
+                let mut fallback = Vec::new();
+                select(&mut fallback, Some(first.id));
+                self.backups.extend(fallback);
+            }
         }
         for competing in self.shared.values_mut() {
             competing.early.finish();
@@ -1174,8 +1197,15 @@ struct Competition {
 }
 
 impl Competition {
-    fn can_arrive_after(&self, index: &Primaries, q: PrimaryLookup, end: Endpoint) -> bool {
-        self.late.allows(|by| by.0 > end, |v| q.allows(v))
+    fn can_arrive_after(
+        &self,
+        index: &Primaries,
+        q: PrimaryLookup,
+        end: Endpoint,
+        blocked: Option<FileLocationId>,
+    ) -> bool {
+        self.late
+            .allows(|by| by.0 > end, |v| Some(v.id) != blocked && q.allows(v))
             || self
                 .rename
                 .iter()
@@ -1183,8 +1213,9 @@ impl Competition {
     }
 }
 
-// Only one asset is excluded. A lower ID meets any allocation
-// limit or waiting interval met by a higher ID at this threshold.
+// Keep the first two IDs for each of the first three assets.
+// Removing the film's asset and one pinned ID still leaves the
+// lowest eligible ID, if any, at each timing threshold.
 struct Prefix<T>(Vec<(T, Vec<Choice>)>);
 
 impl<T: Ord + Copy> Prefix<T> {
@@ -1196,7 +1227,22 @@ impl<T: Ord + Copy> Prefix<T> {
         self.0.sort_unstable_by_key(|item| item.0);
         let mut best = Vec::new();
         for (_, choices) in &mut self.0 {
-            keep_two(&mut best, choices[0]);
+            if !choices[0].pinned && !best.iter().any(|v: &Choice| v.pinned) {
+                keep_two(&mut best, choices[0]);
+                choices.clone_from(&best);
+                continue;
+            }
+            best.push(choices[0]);
+            best.sort_unstable_by_key(|v| v.id);
+            let mut assets = BTreeMap::new();
+            best.retain(|v| {
+                if assets.len() == 3 && !assets.contains_key(&v.asset) {
+                    return false;
+                }
+                let count = assets.entry(v.asset).or_insert(0);
+                *count += 1;
+                *count <= 2
+            });
             choices.clone_from(&best);
         }
     }
@@ -1301,6 +1347,18 @@ struct Stay {
     through: Endpoint,
 }
 
+impl Stay {
+    // An ordinary arrival costs one move. A late round trip costs
+    // two and cannot also pay to yield before the last witness.
+    fn latest_with_two_moves(self, n: usize, can_keep: impl FnOnce(Endpoint) -> bool) -> Endpoint {
+        if can_keep(self.through) {
+            Endpoint(n, Phase::Start)
+        } else {
+            self.by
+        }
+    }
+}
+
 struct HeldVisit {
     range: std::ops::Range<usize>,
     address: HeldAddress,
@@ -1317,6 +1375,7 @@ struct InitialStay {
 
 enum HeldAddress {
     Later(Stay),
+    Trip(Stay, Endpoint),
     TwoMoves(Stay),
     Free,
     Stay(Endpoint),
@@ -1327,7 +1386,7 @@ enum HeldAddress {
 enum VisitAddress {
     Free,
     TwoMoves,
-    Return(Stay),
+    Return(Stay, Option<Endpoint>),
     Retire(Endpoint, usize),
     Rename,
     Fixed,
@@ -1344,7 +1403,7 @@ impl VisitAddress {
     ) -> bool {
         match self {
             // Skip only our own attributed retirement, if present.
-            Self::Return(stay) => {
+            Self::Return(stay, _) => {
                 occupied
                     .range(stay.by..)
                     .find(|(_, (_, owner))| *owner != id)
@@ -1434,6 +1493,7 @@ impl Candidate {
         n: usize,
     ) -> HeldAddress {
         match kind {
+            VisitAddress::Return(stay, Some(until)) => HeldAddress::Trip(*stay, *until),
             VisitAddress::Final | VisitAddress::Fixed => HeldAddress::Fixed(entry, self.last),
             VisitAddress::Rename => HeldAddress::Rename(entry, self.last, Arc::clone(address)),
             // An undated retiree can wait past an excluding
@@ -1461,7 +1521,7 @@ impl Candidate {
 
     fn arrival(&self, kind: &VisitAddress, n: usize) -> Stay {
         match kind {
-            VisitAddress::Return(stay) => *stay,
+            VisitAddress::Return(stay, _) => *stay,
             VisitAddress::Retire(through, after) => Stay {
                 by: Endpoint(*after, Phase::Start),
                 through: *through,
@@ -1488,10 +1548,11 @@ impl Candidate {
         range: std::ops::Range<usize>,
         left: u64,
         returned: Stay,
+        until: Option<Endpoint>,
         deadline: Option<usize>,
     ) {
         self.visit(range, left, |spare| match (spare, deadline) {
-            (0, _) => VisitAddress::Return(returned),
+            (0, _) => VisitAddress::Return(returned, until),
             (1, Some(after)) => VisitAddress::Retire(returned.through, after),
             _ => VisitAddress::Free,
         });
@@ -1773,7 +1834,7 @@ impl Starts {
                 };
                 remaining = left;
                 stay = pair[1];
-                trips.push((away, back));
+                trips.push((away, back, Endpoint(pair[0], Phase::Start)));
             }
         }
         let before = prior(first + 1);
@@ -1804,13 +1865,13 @@ impl Starts {
         // After an exclusion, also pay to reach the early visit.
         for (start, end, cost) in [(0, excluded, 2), (excluded, departed, 3), (departed, n, 4)] {
             if let Some(left) = remaining.checked_sub(cost) {
-                candidate.offer_trip(start..from.min(end), left, returned, deadline);
+                candidate.offer_trip(start..from.min(end), left, returned, None, deadline);
             }
         }
-        for (away, back) in trips {
-            candidate.offer_trip(from..away, spare, returned, deadline);
+        for (away, back, until) in trips {
+            candidate.offer_trip(from..away, spare, returned, Some(until), deadline);
             if let Some(left) = spare.checked_sub(2) {
-                candidate.offer_trip(away..back, left, returned, deadline);
+                candidate.offer_trip(away..back, left, returned, None, deadline);
             }
             from = back;
         }
@@ -1849,6 +1910,14 @@ impl Primaries {
         }
         let mut starts = Starts::load(tx, current, &mut index.scans, chronology).await?;
         index.index_starts(&starts.ordered);
+        for (&(id, entry), &(at, fresh)) in &starts.bound {
+            if fresh {
+                index.fresh.entry(id).or_default().push((at, entry));
+            }
+        }
+        for visits in index.fresh.values_mut() {
+            visits.sort_unstable();
+        }
         let mut addresses: HashMap<ProviderRelativeLocator, Address> = HashMap::new();
         let mut first = Some(i64::MIN);
         while let Some(cursor) = first.take() {
@@ -2009,6 +2078,7 @@ impl Primaries {
             id,
             asset: self.assets[&id],
             site,
+            pinned: self.pinned.contains(&id),
         };
         // Even at a third destination the primary proves a lower
         // stationary ID was allocated. It must release by arrival.
@@ -2047,6 +2117,7 @@ impl Primaries {
             id,
             asset: self.assets[&id],
             site: Some(site),
+            pinned: false,
         };
         let end = candidate.last.unwrap_or(Endpoint(0, Phase::Start));
         self.for_writers(range, |node| {
@@ -2130,19 +2201,158 @@ impl Primaries {
         true
     }
 
+    fn waiting_site(
+        &self,
+        candidate: &Candidate,
+        visit: &HeldVisit,
+        destination: Option<InventoryEntryId>,
+    ) -> Option<PinnedVisit> {
+        let movement = WaitingMove::from_address(&visit.address)?;
+        let range = &visit.range;
+        let lookups = self.fresh.get(&candidate.id)?;
+        let i = lookups.partition_point(|&(at, _)| at < range.start);
+        let &(seen, entry) = lookups.get(i)?;
+        if seen >= range.end || Some(entry) == destination {
+            return None;
+        }
+        let paid = visit.initial.as_ref().filter(|v| seen < v.until).map(|v| {
+            (
+                v.allocated.min(seen),
+                v.delayed.as_ref().and_then(WaitingMove::from_address),
+            )
+        });
+        Some(PinnedVisit {
+            id: candidate.id,
+            range: range.clone(),
+            entry,
+            seen,
+            last: candidate.last,
+            retirement: candidate.required.map(|stay| stay.through),
+            movement,
+            paid,
+        })
+    }
+
+    // Price ordinary arrival separately from a late return. A
+    // successor can force displacement before the chosen writer
+    // even when the last recorded witness came before it.
+    fn optional_return(&mut self, pin: &PinnedVisit, stay: Stay, by: usize) {
+        let divide = by.min(pin.range.end);
+        let latest = stay.latest_with_two_moves(self.scans.len(), |end| end.0 < by);
+        self.offer(
+            pin.range.start..divide,
+            pin.id,
+            Arrival::By(latest),
+            Some(stay.through),
+        );
+        if divide < pin.range.end {
+            self.offer(
+                divide..pin.range.end,
+                pin.id,
+                Arrival::By(stay.by),
+                Some(stay.through),
+            );
+        }
+    }
+
+    fn pin(&mut self, mut pin: PinnedVisit) {
+        let from = Site::Listed(pin.entry);
+        let seen = Endpoint(pin.seen, Phase::Writer);
+        // The retirement writer excludes this lookup, yet still allows
+        // a rename after its own start. Keep the phase for that deadline.
+        let mut by = pin
+            .retirement
+            .filter(|end| end.0 == pin.range.end)
+            .unwrap_or(Endpoint(pin.range.end, Phase::Start));
+        let address = self.addresses.get(&from);
+        if let Some(address) = address {
+            by = by.min(address.conflict(seen, self.scans.len()));
+        }
+        if let Some((at, paid)) = pin.paid {
+            // A higher mark can prove an undated alias was allocated
+            // even if no exact start gives it a compulsory stay.
+            let successor = self.next_immobile(from, pin.id).map(|(_, start)| start);
+            let displaced = successor.is_some_and(|start| start <= pin.seen)
+                || address.is_some_and(|a| {
+                    a.until_conflict(Endpoint(at, Phase::Start), pin.seen + 1) <= pin.seen
+                });
+            if displaced {
+                let Some(movement) = paid else {
+                    return;
+                };
+                pin.movement = movement;
+            } else if let Some(start) = successor {
+                by = by.min(Endpoint(start, Phase::Start));
+            }
+        }
+        if by <= seen {
+            return;
+        }
+        let last = pin.last.unwrap_or(seen).max(seen);
+        let round_trip = matches!(pin.movement, WaitingMove::Return | WaitingMove::Trip(..));
+        let (release, arrival) = match pin.movement {
+            WaitingMove::Either(stay) => return self.optional_return(&pin, stay, by.0),
+            WaitingMove::Free(stay) => {
+                self.offer(pin.range, pin.id, Arrival::By(stay.by), Some(stay.through));
+                return;
+            }
+            WaitingMove::Trip(stay, until) => {
+                // Both moves are committed by a later sighting. The
+                // last pre-departure witness still needs this site.
+                pin.range.end = by.0;
+                (seen.max(until), stay.by)
+            }
+            WaitingMove::Return => {
+                pin.range.end = by.0;
+                (last, Endpoint(self.scans.len(), Phase::Start))
+            }
+            WaitingMove::Rename => {
+                let destination = self.addresses.get(&self.sites[&pin.id]);
+                // An undated rename forced before lookup has to
+                // survive at its destination through that writer.
+                if pin.retirement.is_none()
+                    && let Some(dest) = destination
+                {
+                    pin.range.end = dest.until_conflict(by, pin.range.end);
+                }
+                let release = destination
+                    .and_then(|a| a.release_before(pin.id, last))
+                    .unwrap_or(seen)
+                    .max(seen);
+                (release, by)
+            }
+        };
+        if release >= by {
+            return;
+        }
+        self.pinned.insert(pin.id);
+        self.waiting.insert(
+            from,
+            Waiting {
+                id: pin.id,
+                range: pin.range.clone(),
+                release,
+                round_trip,
+            },
+        );
+        self.offer(pin.range, pin.id, Arrival::By(arrival), Some(last));
+    }
+
     // An undated successor also displaces a film that has been
     // here since allocation, if the primary proves its arrival.
     fn successor(&self, q: &mut PrimaryLookup, site: Site, id: FileLocationId) -> Option<usize> {
+        let (next, allocated) = self.next_immobile(site, id)?;
+        q.exclude(next);
+        Some(allocated)
+    }
+
+    fn next_immobile(&self, site: Site, id: FileLocationId) -> Option<(FileLocationId, usize)> {
         use std::ops::Bound::{Excluded, Unbounded};
         let mut successors = self.immobile.range((Excluded((site, id)), Unbounded));
         #[cfg(test)]
         let mut successors = successors.by_ref().inspect(|_| tests::count_allocation());
         let (&(owner, next), &allocated) = successors.next()?;
-        if owner != site {
-            return None;
-        }
-        q.exclude(next);
-        Some(allocated)
+        (owner == site).then_some((next, allocated))
     }
 
     fn primary_first(
@@ -2184,6 +2394,7 @@ impl Primaries {
                     id,
                     asset: self.assets[&id],
                     site: Some(site),
+                    pinned: false,
                 });
         }
         if let Some(end) = occupant {
@@ -2255,11 +2466,15 @@ impl Primaries {
         let mut arrival = None;
         let through = match address {
             HeldAddress::Free => writer,
-            HeldAddress::Later(stay) | HeldAddress::TwoMoves(stay) => {
+            HeldAddress::Later(stay) | HeldAddress::TwoMoves(stay) | HeldAddress::Trip(stay, _) => {
                 destination = Some(self.sites[&id]);
                 last = stay.through.max(writer);
                 arrival = Some(stay.by);
-                writer
+                if let HeldAddress::Trip(_, until) = address {
+                    writer.max(*until)
+                } else {
+                    writer
+                }
             }
             HeldAddress::Stay(until) => writer.max(*until),
             HeldAddress::Fixed(at, _) if *at != Some(entry) => return false,
@@ -2298,8 +2513,8 @@ impl Primaries {
         // The chosen primary may delay release beyond the first
         // exclusion. Only a film that can stay through its last
         // witness still has both moves for that round trip.
-        let arrival = if matches!(address, HeldAddress::TwoMoves(_)) && fits(last) {
-            Some(Endpoint(self.scans.len(), Phase::Start))
+        let arrival = if let HeldAddress::TwoMoves(stay) = address {
+            Some(stay.latest_with_two_moves(self.scans.len(), fits))
         } else {
             arrival
         };
@@ -2309,19 +2524,28 @@ impl Primaries {
             }
             last = last.max(end);
         }
+        let early = |end: Endpoint| arrival.map_or_else(|| fits(through.max(end)), |by| end < by);
+        // At most one selected primary must wait at this
+        // destination. Even a third address can delay its move.
+        let blocked = destination.and_then(|site| {
+            let wait = self.waiting.get(&site).filter(|w| w.range.contains(&pos))?;
+            let reciprocal =
+                !wait.round_trip && self.sites[&wait.id] == lookup && arrival.is_none();
+            (reciprocal || !early(wait.release)).then_some(wait.id)
+        });
         let mut node = pos + self.scans.len();
         while node > 0 {
             #[cfg(test)]
             tests::count_node();
             let offers = &self.nodes[node];
-            if offers.unrelated(q, destination) {
+            if offers.unrelated(q, destination, blocked) {
                 return true;
             }
             let after = |site, end| {
                 offers
                     .shared
                     .get(&site)
-                    .is_some_and(|visits| visits.can_arrive_after(self, q, end))
+                    .is_some_and(|visits| visits.can_arrive_after(self, q, end, blocked))
             };
             // A primary that ends at lookup must first visit elsewhere.
             // At a shared final destination either visit can go first.
@@ -2329,9 +2553,6 @@ impl Primaries {
                 || destination.is_some_and(|site| {
                     after(site, last.max(through))
                         || offers.shared.get(&site).is_some_and(|visits| {
-                            let early = |end: Endpoint| {
-                                arrival.map_or_else(|| fits(through.max(end)), |by| end < by)
-                            };
                             self.primary_first(q, site, visits, forced, early)
                         })
                 })
@@ -2382,12 +2603,57 @@ impl Primaries {
 #[derive(Default)]
 struct Renames {
     pending: BTreeMap<usize, Vec<PendingRename>>,
+    pinned: Vec<PinnedVisit>,
+}
+
+#[derive(Clone, Copy)]
+enum WaitingMove {
+    Rename,
+    Return,
+    Trip(Stay, Endpoint),
+    Either(Stay),
+    Free(Stay),
+}
+
+impl WaitingMove {
+    fn from_address(address: &HeldAddress) -> Option<Self> {
+        match *address {
+            HeldAddress::Stay(_) => Some(Self::Return),
+            HeldAddress::Trip(stay, until) => Some(Self::Trip(stay, until)),
+            HeldAddress::TwoMoves(stay) => Some(Self::Either(stay)),
+            HeldAddress::Rename(..) => Some(Self::Rename),
+            HeldAddress::Later(stay) => Some(Self::Free(stay)),
+            HeldAddress::Free | HeldAddress::Fixed(..) => None,
+        }
+    }
+}
+
+struct PinnedVisit {
+    id: FileLocationId,
+    range: std::ops::Range<usize>,
+    entry: InventoryEntryId,
+    seen: usize,
+    last: Option<Endpoint>,
+    retirement: Option<Endpoint>,
+    movement: WaitingMove,
+    paid: Option<(usize, Option<WaitingMove>)>,
+}
+
+struct Waiting {
+    id: FileLocationId,
+    range: std::ops::Range<usize>,
+    release: Endpoint,
+    round_trip: bool,
 }
 
 type PendingRename = (FileLocationId, std::ops::Range<usize>);
 
 impl Renames {
     fn resolve(mut self, index: &mut Primaries, starts: &[Option<FileLocationId>]) {
+        // Both ends of a pinned visit must have been indexed.
+        for pin in self.pinned {
+            index.pin(pin);
+        }
         if self.pending.is_empty() {
             return;
         }
@@ -2497,11 +2763,15 @@ struct Occupancy {
 
 impl Occupancy {
     fn until_conflict(&self, from: Endpoint, end: usize) -> usize {
-        let until = self.visits.deadline(from, end);
+        self.conflict(from, end).0
+    }
+
+    fn conflict(&self, from: Endpoint, end: usize) -> Endpoint {
+        let until = Endpoint(self.visits.deadline(from, end), Phase::Start);
         self.occupied
             .range(from..)
             .next()
-            .map_or(until, |(_, (by, _))| until.min(by.0))
+            .map_or(until, |(_, (by, _))| until.min(*by))
     }
 
     // The destination can be vacant at lookup and still be needed
@@ -2626,12 +2896,9 @@ impl Address {
         for c in &self.locations {
             #[cfg(test)]
             super::tests::count_primary_candidate();
-            let mut end = n;
-            if let Some(&(by, owner)) = permanent
-                && owner != c.id
-            {
-                end = by.0;
-            }
+            let mut end = permanent
+                .filter(|(_, owner)| *owner != c.id)
+                .map_or(n, |(by, _)| by.0);
             // A fixed visit also proves every lower immobile ID
             // allocated at this address. Wait for their release.
             let prior_release = earliest;
@@ -2699,9 +2966,15 @@ impl Address {
                 if range.is_empty() {
                     continue;
                 }
-                eligible.push(c.held_visit(kind, visit, range.clone(), self.entry, address, n));
+                let held = c.held_visit(kind, visit, range.clone(), self.entry, address, n);
+                let pin = index.waiting_site(c, &held, self.entry);
+                eligible.push(held);
+                if let Some(pin) = pin {
+                    renames.pinned.push(pin);
+                    continue;
+                }
                 let changes = match kind {
-                    VisitAddress::Return(_)
+                    VisitAddress::Return(..)
                     | VisitAddress::Retire(_, _)
                     | VisitAddress::TwoMoves
                     | VisitAddress::Free => {
