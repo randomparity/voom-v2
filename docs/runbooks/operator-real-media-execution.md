@@ -651,10 +651,11 @@ replace `auto`:
   tell. The result says "the video is not clearly film" with the numbers. Later runs leave the file
   alone unless you add `--retest`.
 - The worker looks at every video with 29.97 frames per second that needs an encode, because the
-  interlaced mark of such files is often wrong. A file that already has the wanted codec and container
-  and is not marked interlaced counts as done, so nothing looks at it.
-- The rate is the average of the whole file. An MP4 file with parts stored at 24 frames per second can
-  have a lower average. It then counts as a file with another frame rate.
+  interlaced mark of such files is often wrong. A file that already meets the profile (codec,
+  container, size, pixel format, codec profile and level) and is not marked interlaced counts as done,
+  so nothing looks at it.
+- The rate is the average that ffprobe states for the video. For an MP4 file with parts stored at 24
+  frames per second it can be lower. The file then counts as one with another frame rate.
 - Film whose bottom field comes first is recognized only if the file is marked that way. Otherwise the
   original stays as "not clearly film".
 - An interlaced file with another frame rate is skipped, and the plan says why. A progressive file with
