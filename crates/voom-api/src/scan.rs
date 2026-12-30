@@ -212,6 +212,11 @@ async fn start(
         Ok(request) => request,
         Err(response) => return request_error_response(START_COMMAND, response),
     };
+    if let Some(lease) = request.lease_id
+        && let Err(message) = require_storage_value(lease.0, "scan lease ID")
+    {
+        return bad_args_response(START_COMMAND, message);
+    }
     let route = format!("/v1/scan/node/{node_id}/session/{session_id}/start");
     let request_hash = match stable_request_hash("POST", &route, &request) {
         Ok(hash) => hash,

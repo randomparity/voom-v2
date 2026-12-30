@@ -290,6 +290,19 @@ async fn scan_mutations_require_idempotency_but_inspection_does_not() {
 }
 
 #[tokio::test]
+async fn out_of_range_lease_is_bad_input_before_any_session_lookup() {
+    let fixture = scan_fixture().await;
+    let response = fixture
+        .post(
+            "/v1/scan/node/{node_id}/session/1/start",
+            "oversized-lease",
+            json!({"incarnation_id": INCARNATION, "lease_id": 1_u64 << 63}),
+        )
+        .await;
+    assert_error(response, StatusCode::BAD_REQUEST, "BAD_ARGS").await;
+}
+
+#[tokio::test]
 async fn scan_routes_reject_unknown_fields_and_malformed_path_or_query() {
     let fixture = scan_fixture().await;
     assert_eq!(fixture.incarnation_id.to_string(), INCARNATION);
