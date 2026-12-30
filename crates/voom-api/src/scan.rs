@@ -133,6 +133,8 @@ struct ScanSessionResponse {
 
 #[derive(Debug, Serialize)]
 struct ScanStartResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    membership: Option<voom_core::InventoryGroup>,
     scan_session_id: ScanSessionId,
     status: ScanSessionStatus,
     owner_incarnation_id: NodeIncarnationId,
@@ -757,6 +759,7 @@ impl From<RemoteScanStartOutcome> for ScanStartResponse {
             scan_session_id: outcome.scan_session_id,
             status: outcome.status,
             owner_incarnation_id: outcome.owner_incarnation_id,
+            membership: outcome.membership,
             location_high_watermark_id: outcome.location_high_watermark_id,
             progress_deadline_at: format_iso8601(outcome.progress_deadline_at),
         }

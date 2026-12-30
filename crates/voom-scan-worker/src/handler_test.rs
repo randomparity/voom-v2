@@ -22,6 +22,7 @@ fn operation_request(operation: OperationKind, payload: serde_json::Value) -> Op
 
 fn scan_request_payload(provider_locator: &str) -> serde_json::Value {
     serde_json::to_value(ScanLibraryRequest {
+        membership: None,
         scope: voom_core::ScanScope::Full,
         provider_locator: provider_locator.to_owned(),
         extension_allowlist: Vec::new(),
@@ -206,6 +207,7 @@ async fn inventory_streams_primaries_and_targeted_verification_groups_sidecars()
         }
         if count == 2 {
             assert_eq!(candidates.len(), 3);
+            payload["membership"] = serde_json::to_value(&candidates[2]).unwrap();
             assert!(candidates[..2].iter().all(|c| c.sidecars.is_empty()));
             assert_eq!(
                 candidates[2].sidecars[0].provider_relative_locator,
@@ -520,4 +522,75 @@ async fn inventory_reassigns_the_cross_directory_tie_only_at_the_next_walk() {
         }
         assert_eq!(grouped, winner.into_iter().collect::<Vec<_>>());
     }
+}
+
+#[tokio::test]
+async fn direct_verification_checks_saved_members_and_current_policy() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = TempDir::new().unwrap();
+    for file in [
+        "A/movie.mkv",
+        "A/movie.en.srt",
+        "B/movie.en.mkv",
+        "C/movie.ogg",
+    ] {
+        let path = root.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"data").unwrap();
+    }
+    let mut payload = scan_request_payload(root.path().to_str().unwrap());
+    payload["scope"] = serde_json::json!("inventory");
+    let frames = frames_in_time(
+        operation_handler(),
+        operation_request(OperationKind::ScanLibrary, payload.clone()),
+    )
+    .await;
+    let group = frames
+        .iter()
+        .filter_map(|f| match f {
+            ProgressFrame::Progress {
+                payload: Some(value),
+                ..
+            } => Some(decode_candidate_progress(value).unwrap()),
+            _ => None,
+        })
+        .flatten()
+        .find(|c| !c.sidecars.is_empty())
+        .unwrap();
+    assert_eq!(group.primary.provider_relative_locator, "A/movie.mkv");
+    assert_eq!(group.sidecars.len(), 2);
+    assert_eq!(group.sidecars[1].kind.as_deref(), Some("external_audio"));
+    let run = |p| async move {
+        let frames = frames_in_time(
+            operation_handler(),
+            operation_request(OperationKind::ScanLibrary, p),
+        )
+        .await;
+        matches!(frames.last(), Some(ProgressFrame::Result { .. }))
+    };
+    payload["scope"] = serde_json::json!({"verify":"A/movie.mkv"});
+    assert!(!run(payload.clone()).await);
+    payload["membership"] = serde_json::json!(group);
+    assert!(run(payload.clone()).await);
+    for excluded in ["A", "C", "C/movie.ogg"] {
+        let mut blocked = payload.clone();
+        blocked["patterns"] = serde_json::json!({"exclude":[excluded],"include":[]});
+        assert!(!run(blocked).await, "{excluded}");
+    }
+    let mut audio = payload.clone();
+    audio["extension_allowlist"] = serde_json::json!(["mkv", "ogg"]);
+    assert!(!run(audio).await);
+    let sidecar = root.path().join("C/movie.ogg");
+    std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&sidecar).is_err() {
+        assert!(!run(payload.clone()).await);
+    }
+    std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(root.path().join("C"), root.path().join("renamed")).unwrap();
+    symlink("renamed", root.path().join("C")).unwrap();
+    assert!(!run(payload.clone()).await);
+    std::fs::remove_file(root.path().join("C")).unwrap();
+    std::fs::rename(root.path().join("renamed"), root.path().join("C")).unwrap();
+    std::fs::write(sidecar, b"changed").unwrap();
+    assert!(!run(payload).await);
 }

@@ -139,6 +139,7 @@ fn parse_scan_ticket(payload: &JsonValue) -> Result<(ScanSessionId, ScanLibraryR
         None => ScanPatterns::default(),
     };
     let request = ScanLibraryRequest {
+        membership: None,
         scope: ScanScope::default(),
         provider_locator,
         extension_allowlist,
@@ -249,11 +250,11 @@ async fn start_scan_run(
     context: &ScanPumpContext,
     session: ScanSessionId,
     scope: &ScanScope,
-) -> Result<(), PumpFailure> {
+) -> Result<Option<InventoryGroup>, PumpFailure> {
     let start_request = RetryRequest::new(
         scan_idempotency_key(context, session, "start"),
         &ScanStartRequest {
-            lease_id: (*scope == ScanScope::Inventory).then_some(context.lease_id),
+            lease_id: (*scope != ScanScope::Full).then_some(context.lease_id),
             incarnation_id: context.incarnation_id,
         },
     )
@@ -268,7 +269,26 @@ async fn start_scan_run(
         .start_scan_session(context.node_id, session, &start_request)
         .await
     {
-        Ok(outcome) if outcome.status == voom_core::ScanSessionStatus::Running => Ok(()),
+        Ok(outcome)
+            if outcome.status == voom_core::ScanSessionStatus::Running
+                && outcome.scan_session_id == session
+                && outcome.owner_incarnation_id == context.incarnation_id =>
+        {
+            match (scope, &outcome.membership) {
+                (ScanScope::Verify(target), Some(group))
+                    if &group.primary.provider_relative_locator == target
+                        && group.validate().is_ok() =>
+                {
+                    Ok(outcome.membership)
+                }
+                (ScanScope::Full | ScanScope::Inventory, None) => Ok(None),
+                _ => Err(PumpFailure::for_session(
+                    session,
+                    FailureClass::MalformedWorkerResult,
+                    "scan start does not match requested membership",
+                )),
+            }
+        }
         Ok(outcome) => Err(PumpFailure::for_session(
             session,
             FailureClass::ExternalSystemUnavailable,
@@ -327,64 +347,53 @@ async fn run_pump(
 
     request.scope = scan_scope(dispatch, session)?;
     let provider_locator = &request.provider_locator;
-    let root_before = root_device(provider_locator).await;
-    start_scan_run(scan_client, context, session, &request.scope).await?;
+    let direct = matches!(request.scope, ScanScope::Verify(_));
+    let root_before = root_device(provider_locator, direct).await;
+    request.membership = start_scan_run(scan_client, context, session, &request.scope).await?;
+    if direct && root_before.is_err() {
+        return Err(PumpFailure::for_session(
+            session,
+            FailureClass::ExternalSystemUnavailable,
+            "unreadable verification root",
+        ));
+    }
     let mut batches = BatchSubmitter::new(scan_client, context, session);
-
-    // Enumerate the root through the scan worker's own child.
+    let in_session = |mut failure: PumpFailure| {
+        failure.session = Some(session);
+        failure
+    };
     let enumeration = dispatch_scan_library(
         scan_child.as_ref(),
         scan_credentials,
         context,
         &request,
+        false,
         &mut batches,
     )
     .await
-    .map_err(|mut failure| {
-        failure.session = Some(session);
-        failure
-    })?;
-
-    let mut pipelines = tokio::task::JoinSet::new();
-    let mut observed_count = batches.cumulative;
-    let mut failed_content_count = 0_u64;
-    let mut degraded_evidence_count = 0_u64;
-    for frame in enumeration.candidate_frames {
-        for candidate in frame {
-            while pipelines.len() >= MAX_IN_FLIGHT {
-                record_contribution(
-                    pipelines
-                        .join_next()
-                        .await
-                        .unwrap_or_else(|| unreachable!("len() >= 1 guarantees a pending task")),
-                    &mut batches,
-                    &mut observed_count,
-                    &mut failed_content_count,
-                    &mut degraded_evidence_count,
-                )
-                .await?;
-            }
-            pipelines.spawn(process_candidate(
-                registry.clone(),
-                PathBuf::from(provider_locator),
-                candidate,
-                context.clone(),
-            ));
-        }
-    }
-    while let Some(joined) = pipelines.join_next().await {
-        record_contribution(
-            joined,
+    .map_err(in_session)?;
+    let (observed_count, failed_content_count, degraded_evidence_count) = process_candidates(
+        enumeration.candidate_frames,
+        registry,
+        &request,
+        context,
+        &mut batches,
+    )
+    .await
+    .map_err(in_session)?;
+    if direct {
+        // Distinct key forces a fresh observation after probing. The only
+        // candidate stays buffered until this and the root recheck succeed.
+        dispatch_scan_library(
+            scan_child.as_ref(),
+            scan_credentials,
+            context,
+            &request,
+            true,
             &mut batches,
-            &mut observed_count,
-            &mut failed_content_count,
-            &mut degraded_evidence_count,
         )
         .await
-        .map_err(|mut failure| {
-            failure.session = Some(session);
-            failure
-        })?;
+        .map_err(in_session)?;
     }
     // Publish before claiming the selected plan was consumed.
     let unread = &enumeration.result.unread;
@@ -396,7 +405,7 @@ async fn run_pump(
         );
     }
     // Files on storage that went away look the same as deleted files.
-    let root_after = root_device(provider_locator).await;
+    let root_after = root_device(provider_locator, direct).await;
     if root_before.as_ref().ok() != root_after.as_ref().ok() || root_after.is_err() {
         return Err(PumpFailure::for_session(
             session,
@@ -426,9 +435,97 @@ async fn run_pump(
 
 /// Device of a folder whose entries can be read; a network file system can answer the rest from its
 /// cache. It can also give the same folder a new inode number, so that number is not used.
-async fn root_device(root: &str) -> std::io::Result<u64> {
+async fn root_device(root: &str, direct: bool) -> std::io::Result<u64> {
+    if direct {
+        // Check directory read permission without enumerating even the first entry.
+        let metadata = tokio::fs::File::open(root).await?.metadata().await?;
+        if !metadata.is_dir() {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+        return Ok(metadata.dev());
+    }
     tokio::fs::read_dir(root).await?.next_entry().await?;
     Ok(tokio::fs::metadata(root).await?.dev())
+}
+
+async fn process_candidates(
+    frames: Vec<Vec<ScanCandidate>>,
+    registry: &ChildEndpointRegistry,
+    scan: &ScanLibraryRequest,
+    context: &ScanPumpContext,
+    batches: &mut BatchSubmitter<'_>,
+) -> Result<(u64, u64, u64), PumpFailure> {
+    let direct = scan.membership.is_some();
+    if direct {
+        let candidate = frames.into_iter().flatten().next().ok_or_else(|| {
+            PumpFailure::new(
+                FailureClass::MalformedWorkerResult,
+                "missing verification result",
+            )
+        })?;
+        let contribution = process_candidate(
+            registry.clone(),
+            PathBuf::from(&scan.provider_locator),
+            candidate,
+            context.clone(),
+            true,
+        )
+        .await?;
+        let verified = contribution
+            .observation
+            .filter(|o| o.evidence.is_some())
+            .ok_or_else(|| {
+                PumpFailure::new(
+                    FailureClass::ExternalSystemUnavailable,
+                    "verification requires complete evidence, run scan --inventory-only again",
+                )
+            })?;
+        batches.push(verified);
+        return Ok((1, 0, 0));
+    }
+    let mut pipelines = tokio::task::JoinSet::new();
+    let mut observed_count = batches.cumulative;
+    let mut failed_content_count = 0_u64;
+    let mut degraded_evidence_count = 0_u64;
+    for frame in frames {
+        for candidate in frame {
+            while pipelines.len() >= MAX_IN_FLIGHT {
+                record_contribution(
+                    pipelines
+                        .join_next()
+                        .await
+                        .unwrap_or_else(|| unreachable!("len() >= 1 guarantees a pending task")),
+                    batches,
+                    &mut observed_count,
+                    &mut failed_content_count,
+                    &mut degraded_evidence_count,
+                )
+                .await?;
+            }
+            pipelines.spawn(process_candidate(
+                registry.clone(),
+                PathBuf::from(&scan.provider_locator),
+                candidate,
+                context.clone(),
+                false,
+            ));
+        }
+    }
+    while let Some(joined) = pipelines.join_next().await {
+        record_contribution(
+            joined,
+            batches,
+            &mut observed_count,
+            &mut failed_content_count,
+            &mut degraded_evidence_count,
+        )
+        .await?;
+    }
+    Ok((
+        observed_count,
+        failed_content_count,
+        degraded_evidence_count,
+    ))
 }
 
 /// Join one finished candidate pipeline into the counters and batch buffer.
@@ -602,9 +699,10 @@ impl Enumeration {
 
     async fn validate_result(
         &self,
-        scope: &ScanScope,
+        scan: &ScanLibraryRequest,
         batches: &mut BatchSubmitter<'_>,
     ) -> Result<(), PumpFailure> {
+        let scope = &scan.scope;
         if *scope != ScanScope::Inventory && self.result.inventory_group_count.is_some() {
             return Err(PumpFailure::new(
                 FailureClass::MalformedWorkerResult,
@@ -629,16 +727,21 @@ impl Enumeration {
                     "inventory count differs from worker tally",
                 ));
             }
-        } else if matches!(scope, ScanScope::Verify(_))
-            && (self.result.discovered_count != 1
-                || self.candidate_frames.iter().map(Vec::len).sum::<usize>() != 1)
-        {
-            return Err(PumpFailure::new(
-                FailureClass::MalformedWorkerResult,
-                "verification requires one primary",
-            ));
+        } else if let Some(expected) = &scan.membership {
+            let mut candidates = self.candidate_frames.iter().flatten();
+            if self.result.discovered_count != 1
+                || self.result.skipped_count != 0
+                || candidates
+                    .next()
+                    .is_none_or(|one| inventory_group(one.clone()).as_ref().ok() != Some(expected))
+                || candidates.next().is_some()
+            {
+                return Err(PumpFailure::new(
+                    FailureClass::MalformedWorkerResult,
+                    "verification requires exactly the pinned inventory group",
+                ));
+            }
         }
-
         Ok(())
     }
 }
@@ -648,6 +751,7 @@ async fn dispatch_scan_library(
     credentials: &WorkerCredentials,
     context: &ScanPumpContext,
     request: &ScanLibraryRequest,
+    recheck: bool,
     batches: &mut BatchSubmitter<'_>,
 ) -> Result<Enumeration, PumpFailure> {
     let payload = serde_json::to_value(request).map_err(|error| {
@@ -661,8 +765,10 @@ async fn dispatch_scan_library(
         progress_idle_deadline_ms: duration_millis_u32(context.progress_timeout),
     };
     let key = format!(
-        "{}-{}-scan-library",
-        context.incarnation_id, context.lease_id.0
+        "{}-{}-scan-library{}",
+        context.incarnation_id,
+        context.lease_id.0,
+        if recheck { "-recheck" } else { "" }
     );
     let mut stream = open_dispatch_stream(
         scan_child,
@@ -732,7 +838,7 @@ async fn dispatch_scan_library(
                         format!("decode scan_library result: {error}"),
                     )
                 })?;
-                enumeration.validate_result(&request.scope, batches).await?;
+                enumeration.validate_result(request, batches).await?;
                 return Ok(enumeration);
             }
             Ok(Ok(NdjsonOutcome::Terminated(ProgressFrame::Error { class, message, .. }))) => {
@@ -1042,12 +1148,51 @@ fn probe_guard(context: &ScanPumpContext, hash: &HashFileResult) -> Option<Probe
     })
 }
 
+fn require_inventory_facts(
+    file: &ScanCandidateFile,
+    hash: &HashFileResult,
+) -> Result<(), PumpFailure> {
+    if hash.size_bytes != file.size_bytes
+        || hash.modified_at != file.modified_at
+        || !hash.file_key.is_some_and(|key| {
+            format!("dev={};ino={}", key.dev, key.ino) == file.provider_object_identity
+        })
+    {
+        return Err(PumpFailure::new(
+            FailureClass::ExternalSystemUnavailable,
+            "inventory member changed during verification, run scan --inventory-only again",
+        ));
+    }
+    Ok(())
+}
+
 /// The exact agreement predicate: probe-observed facts equal the agreed hash
 /// facts, including modification time.
 fn agrees(observed: &ObservedFileFacts, hash: &HashFileResult) -> bool {
     observed.size_bytes == hash.size_bytes
         && observed.content_hash == hash.content_hash
         && observed.modified_at.as_deref() == Some(hash.modified_at.as_str())
+}
+
+fn sidecar_evidence(
+    sidecar: &ScanCandidateFile,
+    sidecar_hash: &HashFileResult,
+) -> Result<ScanSidecarEvidence, PumpFailure> {
+    let Some(hex) = sidecar_hash.content_hash.strip_prefix("blake3:") else {
+        return Err(PumpFailure::new(
+            FailureClass::MalformedWorkerResult,
+            format!(
+                "sidecar {} produced a non-blake3 digest",
+                sidecar.provider_relative_locator.as_str()
+            ),
+        ));
+    };
+    Ok(ScanSidecarEvidence {
+        provider_relative_locator: sidecar.provider_relative_locator.as_str().to_owned(),
+        role: sidecar.kind.clone().unwrap_or_else(|| "unknown".to_owned()),
+        blake3_hex: hex.to_owned(),
+        size_bytes: sidecar_hash.size_bytes,
+    })
 }
 
 /// Run one candidate through hash → sidecar hashes → probe and produce at
@@ -1059,6 +1204,7 @@ async fn process_candidate(
     root: PathBuf,
     candidate: ScanCandidate,
     context: ScanPumpContext,
+    direct: bool,
 ) -> Result<CandidateContribution, PumpFailure> {
     let mut contribution = CandidateContribution {
         observation: None,
@@ -1086,6 +1232,9 @@ async fn process_candidate(
         Err(failure) => return Err(failure),
     };
 
+    if direct {
+        require_inventory_facts(primary, &hash)?;
+    }
     let mut sidecars = Vec::with_capacity(candidate.sidecars.len());
     for sidecar in &candidate.sidecars {
         let sidecar_digest = blake3::hash(sidecar.provider_relative_locator.as_bytes());
@@ -1100,24 +1249,10 @@ async fn process_candidate(
         .await
         {
             Ok(Ok(sidecar_hash)) => {
-                let Some(hex) = sidecar_hash.content_hash.strip_prefix("blake3:") else {
-                    return Err(PumpFailure::new(
-                        FailureClass::MalformedWorkerResult,
-                        format!(
-                            "sidecar {} produced a non-blake3 digest",
-                            sidecar.provider_relative_locator.as_str()
-                        ),
-                    ));
-                };
-                sidecars.push(ScanSidecarEvidence {
-                    provider_relative_locator: sidecar
-                        .provider_relative_locator
-                        .as_str()
-                        .to_owned(),
-                    role: sidecar.kind.clone().unwrap_or_else(|| "unknown".to_owned()),
-                    blake3_hex: hex.to_owned(),
-                    size_bytes: sidecar_hash.size_bytes,
-                });
+                if direct {
+                    require_inventory_facts(sidecar, &sidecar_hash)?;
+                }
+                sidecars.push(sidecar_evidence(sidecar, &sidecar_hash)?);
             }
             // A vanished sidecar is real absence for the sidecar only; the
             // still-existing primary must stay recorded (evidence-less) so

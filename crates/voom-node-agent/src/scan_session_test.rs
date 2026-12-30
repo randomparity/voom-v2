@@ -30,7 +30,7 @@ use voom_worker_protocol::{
     ScanCandidate, ScanCandidateFile, WorkerCredentials,
 };
 
-use super::pump_scan_session;
+use super::{pump_scan_session, require_inventory_facts};
 use crate::client::{ArtifactAccessPlan, ControlPlaneClient, LeaseDispatch};
 use crate::config::{AgentConfig, LoadedAgentConfig, TokenSource};
 use crate::runtime::{ChildEndpoint, ChildEndpointRegistry, LeaseOutcome};
@@ -39,7 +39,7 @@ use crate::tool_runs::ToolRunQueue;
 
 const SESSION: u64 = 1;
 /// `1970-01-01T00:00:00Z` — the shared fixture timestamp.
-const T0: &str = "1970-01-01T00:00:00Z";
+const T0: &str = "1970-01-01T00:00:00.000000000Z";
 const HASH: &str = "blake3:0000000000000000000000000000000000000000000000000000000000000000";
 /// Pre-read ctime the scripted hash worker reports; the guard must echo it.
 const CTIME_NS: i128 = 1_793_000_000_123_456_789;
@@ -51,7 +51,7 @@ struct PumpFixture {
     root_directory: tempfile::TempDir,
     root_id: voom_core::StorageRootId,
     /// Keeps the control plane (and its pool) alive alongside the server.
-    _cp: ControlPlane,
+    cp: ControlPlane,
     node_id: NodeId,
     /// Independent pool for raw assertions; `pool_for_test` is crate-private
     /// to the control plane.
@@ -101,11 +101,7 @@ impl PumpFixture {
             context,
         )
         .await;
-        (
-            outcome,
-            scan.dispatch_count
-                .load(std::sync::atomic::Ordering::Relaxed),
-        )
+        (outcome, scan.keys.lock().await.len())
     }
 }
 
@@ -302,7 +298,7 @@ async fn scoped_pump_fixture(inventory: bool) -> PumpFixture {
         _database: database,
         root_directory,
         root_id: root,
-        _cp: cp.clone(),
+        cp: cp.clone(),
         node_id,
         db: assertion_pool,
         client: ControlPlaneClient::from_config(&config).unwrap(),
@@ -489,8 +485,9 @@ fn agreeing_probe_result(snapshot: JsonValue) -> ProbeFileResult {
 /// Fake scan worker: emits scripted candidate frames then a terminal frame.
 #[derive(Debug)]
 struct ScriptedScanWorker {
-    frames: tokio::sync::Mutex<std::collections::VecDeque<ScanFrame>>,
-    dispatch_count: std::sync::atomic::AtomicUsize,
+    frames: Vec<ScanFrame>,
+    keys: tokio::sync::Mutex<Vec<String>>,
+    recheck: Option<(Arc<ScriptedSingleFileWorker>, Vec<ScanFrame>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -504,7 +501,7 @@ enum ScanFrame {
     /// The storage root goes away, or leads to other storage; the next frame follows.
     ReplaceRoot(std::path::PathBuf, Option<&'static str>),
     /// The storage root cannot be read any more; the next frame follows.
-    LockRoot(std::path::PathBuf),
+    LockRoot(std::path::PathBuf, u32),
     Crash,
     /// The stream ends without a terminal frame.
     GoAway,
@@ -513,9 +510,26 @@ enum ScanFrame {
 impl ScriptedScanWorker {
     fn new(frames: Vec<ScanFrame>) -> Arc<Self> {
         Arc::new(Self {
-            frames: tokio::sync::Mutex::new(frames.into()),
-            dispatch_count: std::sync::atomic::AtomicUsize::new(0),
+            frames,
+            keys: tokio::sync::Mutex::default(),
+            recheck: None,
         })
+    }
+
+    async fn dispatch_frames(&self, idempotency_key: &str) -> Vec<ScanFrame> {
+        let mut keys = self.keys.lock().await;
+        keys.push(idempotency_key.to_owned());
+        match (&self.recheck, keys.len()) {
+            (Some((probe, frames)), 2) => {
+                assert_eq!(
+                    probe.dispatches.lock().await.len(),
+                    1,
+                    "recheck must follow the probe"
+                );
+                frames.clone()
+            }
+            _ => self.frames.clone(),
+        }
     }
 }
 
@@ -544,16 +558,14 @@ impl ClientHandle for ScriptedScanWorker {
     async fn dispatch(
         &self,
         _credentials: &WorkerCredentials,
-        _idempotency_key: &str,
+        idempotency_key: &str,
         request: OperationRequest,
     ) -> Result<DispatchStream, voom_worker_protocol::ProtocolError> {
         let (mut writer, reader) = tokio::io::duplex(64 * 1024);
-        self.dispatch_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut frames = self.frames.lock().await.clone();
+        let frames = self.dispatch_frames(idempotency_key).await;
         tokio::spawn(async move {
             let mut seq = 0_u64;
-            while let Some(frame) = frames.pop_front() {
+            for frame in frames {
                 match frame {
                     ScanFrame::ReplaceRoot(root, other) => {
                         std::fs::rename(&root, root.with_extension("away")).unwrap();
@@ -561,8 +573,8 @@ impl ClientHandle for ScriptedScanWorker {
                             std::os::unix::fs::symlink(other, &root).unwrap();
                         }
                     }
-                    ScanFrame::LockRoot(root) => {
-                        std::fs::set_permissions(&root, Permissions::from_mode(0o000)).unwrap();
+                    ScanFrame::LockRoot(root, mode) => {
+                        std::fs::set_permissions(&root, Permissions::from_mode(mode)).unwrap();
                     }
                     ScanFrame::Unread(path) => {
                         write_frame(
@@ -1126,6 +1138,7 @@ async fn candidate_dispatch_keys_isolate_scan_executions_and_preserve_retries() 
             root.into(),
             sidecar_candidate("source.mkv", "source.srt"),
             context,
+            false,
         )
         .await
         .unwrap_or_else(|failure| unreachable!("candidate failed: {}", failure.reason));
@@ -1180,6 +1193,7 @@ async fn candidate_dispatch_keys_encode_unicode_and_separate_locator_components(
             "/media".into(),
             sidecar_candidate(primary, sidecar),
             context.clone(),
+            false,
         )
         .await
         .unwrap_or_else(|failure| unreachable!("candidate failed: {}", failure.reason));
@@ -1361,7 +1375,7 @@ async fn a_storage_root_that_cannot_be_read_at_the_end_fails_the_scan() {
     let context = fixture.context();
     let root = fixture.root_directory.path();
     let frames = vec![
-        ScanFrame::LockRoot(root.to_owned()),
+        ScanFrame::LockRoot(root.to_owned(), 0o000),
         ScanFrame::Result(0, 0),
     ];
 
@@ -2142,4 +2156,203 @@ async fn inventory_rejects_late_sightings_even_when_both_counts_match() {
     };
     assert!(reason.contains("sighting after groups"), "{reason}");
     assert_eq!(session_counters(&fixture).await, (1, 1));
+}
+
+async fn leased_inventory_target() -> (PumpFixture, voom_core::ScanSessionId) {
+    use crate::client::{CompleteRequest, RetryRequest};
+    use voom_control_plane::scan::ScanRunOutcome;
+    let mut fixture = scoped_pump_fixture(true).await;
+    let inventory = vec![
+        ScanFrame::Candidates(vec![candidate("a.mkv")]),
+        ScanFrame::InventoryResult(1, 0),
+    ];
+    let LeaseOutcome::Complete(result) = fixture.scan(&fixture.context(), inventory).await.0 else {
+        unreachable!("inventory must publish");
+    };
+    let complete = RetryRequest::new(
+        "inventory-complete".to_owned(),
+        &CompleteRequest {
+            node_id: fixture.node_id,
+            worker_id: fixture.dispatch.worker_id,
+            incarnation_id: fixture.incarnation_id,
+            result,
+        },
+    )
+    .unwrap();
+    fixture
+        .client
+        .complete(fixture.dispatch.lease_id, &complete)
+        .await
+        .unwrap();
+    let entry = fixture
+        .cp
+        .inventory_page(fixture.root_id, None, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    let ScanRunOutcome::Requested(run) = fixture
+        .cp
+        .request_inventory_verification(entry.id, 30)
+        .await
+        .unwrap()
+    else {
+        unreachable!("the completed group must be selectable");
+    };
+    acquire_scan(&mut fixture).await;
+    assert_eq!(fixture.dispatch.ticket_id, run.ticket_id);
+    (fixture, run.scan_session_id)
+}
+
+#[tokio::test]
+async fn inventory_direct_rechecks_member_and_root_before_publication() {
+    for lock_root in [false, true] {
+        let (fixture, session) = leased_inventory_target().await;
+        let root = fixture.root_directory.path();
+        let mut member = candidate("a.mkv");
+        let frames = vec![
+            ScanFrame::Candidates(vec![member.clone()]),
+            ScanFrame::Result(1, 0),
+        ];
+        let recheck = if lock_root {
+            // The file can still be opened by name, but inventory coverage is lost.
+            std::fs::write(root.join("a.mkv"), b"readable").unwrap();
+            let mut frames = frames.clone();
+            frames.insert(0, ScanFrame::LockRoot(root.to_owned(), 0o100));
+            frames
+        } else {
+            member.primary.size_bytes += 1;
+            vec![ScanFrame::Candidates(vec![member]), ScanFrame::Result(1, 0)]
+        };
+        let probe =
+            ScriptedSingleFileWorker::new(OperationKind::ProbeFile, SingleFileBehavior::Agree);
+        let scan = Arc::new(ScriptedScanWorker {
+            frames,
+            keys: tokio::sync::Mutex::default(),
+            recheck: Some((probe.clone(), recheck)),
+        });
+        let registry = registry_with(
+            scan.clone(),
+            ScriptedSingleFileWorker::new(OperationKind::HashFile, SingleFileBehavior::Agree),
+            probe,
+        );
+        let outcome = pump_scan_session(
+            &fixture.dispatch,
+            scan.clone(),
+            &credentials(),
+            &registry,
+            &fixture.client,
+            &fixture.context(),
+        )
+        .await;
+        let keys = scan.keys.lock().await;
+        assert_eq!(keys.len(), 2, "{outcome:?}");
+        assert_ne!(
+            keys[0], keys[1],
+            "worker replay must not satisfy the recheck"
+        );
+        if lock_root {
+            assert_eq!(
+                std::fs::metadata(root).unwrap().permissions().mode() & 0o777,
+                0o100
+            );
+            let locked = std::fs::read_dir(root).is_err();
+            let file = std::fs::read(root.join("a.mkv"));
+            std::fs::set_permissions(root, Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(file.unwrap(), b"readable");
+            if !locked {
+                // An administrator can read the directory anyway.
+                continue;
+            }
+        }
+        let LeaseOutcome::Failure(class, reason, _) = outcome else {
+            unreachable!("verification published despite losing coverage");
+        };
+        if lock_root {
+            assert_eq!(class, FailureClass::ExternalSystemUnavailable);
+            assert!(reason.contains("went away during the scan"), "{reason}");
+        } else {
+            assert_eq!(class, FailureClass::MalformedWorkerResult);
+            assert!(reason.contains("pinned inventory group"), "{reason}");
+        }
+        assert_failed_without_publication(&fixture, session).await;
+    }
+}
+
+async fn assert_failed_without_publication(
+    fixture: &PumpFixture,
+    session: voom_core::ScanSessionId,
+) {
+    // Failure is reported asynchronously. Even before it settles no observation may escape.
+    for _ in 0..100 {
+        let (status, accepted, observations, snapshots, locations): (String, i64, i64, i64, i64) =
+            sqlx::query_as(
+                "SELECT status, observation_count, \
+                (SELECT count(*) FROM scan_observations WHERE scan_session_id=scan_sessions.id), \
+                (SELECT count(*) FROM media_snapshots), (SELECT count(*) FROM file_locations) \
+             FROM scan_sessions WHERE id=?",
+            )
+            .bind(i64::try_from(session.0).unwrap())
+            .fetch_one(&fixture.db)
+            .await
+            .unwrap();
+        assert_eq!((accepted, observations, snapshots, locations), (0, 0, 0, 0));
+        if status == "failed" {
+            return;
+        }
+        assert_eq!(status, "running");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    unreachable!("session never reached failed");
+}
+#[tokio::test]
+async fn inventory_tally_is_invalid_on_both_direct_member_checks() {
+    let fixture = pump_fixture().await;
+    let context = fixture.context();
+    let session = voom_core::ScanSessionId(SESSION);
+    let mut batches = super::BatchSubmitter::new(&fixture.client, &context, session);
+    let file = candidate("a.mkv");
+    let group: voom_core::InventoryGroup = serde_json::from_value(json!(file)).unwrap();
+    let request = voom_worker_protocol::ScanLibraryRequest {
+        provider_locator: fixture.root_directory.path().to_str().unwrap().to_owned(),
+        extension_allowlist: Vec::new(),
+        scope: voom_core::ScanScope::Verify(group.primary.provider_relative_locator.clone()),
+        membership: Some(group),
+        patterns: voom_core::ScanPatterns::default(),
+    };
+    for recheck in [false, true] {
+        let worker = ScriptedScanWorker::new(vec![
+            ScanFrame::Candidates(vec![file.clone()]),
+            ScanFrame::InventoryResult(1, 0),
+        ]);
+        let result = super::dispatch_scan_library(
+            worker.as_ref(),
+            &credentials(),
+            &context,
+            &request,
+            recheck,
+            &mut batches,
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(super::PumpFailure {
+                    class: FailureClass::MalformedWorkerResult,
+                    ..
+                })
+            ),
+            "recheck={recheck}"
+        );
+    }
+}
+
+#[test]
+fn verification_requires_a_matching_file_key_on_every_hash() {
+    let file = candidate("film.mkv").primary;
+    let mut result = agreeing_hash_result();
+    assert!(require_inventory_facts(&file, &result).is_ok());
+    result.file_key.as_mut().unwrap().ino += 1;
+    assert!(require_inventory_facts(&file, &result).is_err());
+    result.file_key = None;
+    assert!(require_inventory_facts(&file, &result).is_err());
 }

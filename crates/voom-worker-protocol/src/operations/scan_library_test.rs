@@ -22,6 +22,7 @@ fn primary_file(locator: &str) -> ScanCandidateFile {
 #[test]
 fn request_round_trips_and_rejects_unknown_fields() {
     let request = ScanLibraryRequest {
+        membership: None,
         scope: voom_core::ScanScope::Full,
         provider_locator: "/media/library".to_owned(),
         extension_allowlist: vec!["mkv".to_owned()],
@@ -139,4 +140,20 @@ fn progress_decoder_enforces_count_even_when_the_bytes_fit() {
     let payload = json!({"candidates": vec![item; MAX_PROGRESS_CANDIDATES + 1]});
     assert!(serde_json::to_vec(&payload).unwrap().len() <= MAX_PROGRESS_PAYLOAD_BYTES);
     assert!(decode_candidate_progress(&payload).is_err());
+}
+
+#[test]
+fn verification_carries_the_complete_typed_group() {
+    let input = json!({
+        "scope": {"verify": "movie.mkv"},
+        "provider_locator": "/library",
+        "extension_allowlist":["mkv"],
+        "membership": candidate("movie.mkv")
+    });
+    let request = serde_json::from_value::<ScanLibraryRequest>(input.clone());
+    assert!(request.is_ok(), "{request:?}");
+    assert_eq!(
+        serde_json::to_value(request.unwrap()).unwrap()["membership"],
+        input["membership"]
+    );
 }

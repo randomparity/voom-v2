@@ -4,9 +4,10 @@ use super::{
     optional_scan_session_id, optional_u64_column, parse_iso8601, serialize_json, string_column,
 };
 use crate::StoreTx;
+use sqlx::Row;
 use voom_core::{
     InventoryEntryId, InventoryGroup, InventoryMember, LeaseId, ProviderRelativeLocator,
-    ScanObservationEvidence, ScanScope, ScanSessionId, ScanSessionStatus, VoomError,
+    ScanObservationEvidence, ScanScope, ScanSessionId, ScanSessionStatus, TicketId, VoomError,
 };
 
 impl SqliteScanSessionRepo {
@@ -107,6 +108,40 @@ async fn stage_group(
 ) -> Result<(), VoomError> {
     let id = i64_from_u64(session.id.0, "inventory session")?;
     let path = group.primary.provider_relative_locator.as_str();
+    let (observed, saved) = group_sighting(tx, session, path)
+        .await?
+        .ok_or_else(mismatch)?;
+    if let Some(json) = saved {
+        members(&json, &observed, true)?;
+        return Err(VoomError::Conflict("repeated inventory group".to_owned()));
+    }
+    if group.sidecars.is_empty()
+        || observed.size_bytes != group.primary.size_bytes
+        || observed.modified_at != parse_iso8601(&group.primary.modified_at)?
+        || observed.provider_object_identity != group.primary.provider_object_identity
+    {
+        return Err(mismatch());
+    }
+
+    sqlx::query(
+        "INSERT INTO inventory_groups(session_id,primary_locator,sidecars_json) VALUES(?,?,?)",
+    )
+    .bind(id)
+    .bind(path)
+    .bind(serialize_json(&group.sidecars, "inventory sidecars")?)
+    .execute(tx.raw_conn())
+    .await
+    .map_err(|e| VoomError::database_context("stage inventory group", e))?;
+    Ok(())
+}
+
+/// Read the same checked observation and batch position at staging and selection.
+async fn group_sighting(
+    tx: &mut StoreTx<'_>,
+    session: &ScanSession,
+    path: &str,
+) -> Result<Option<(super::ScanObservation, Option<String>)>, VoomError> {
+    let id = i64_from_u64(session.id.0, "inventory session")?;
     // Read both sides of the key. An orphaned group is corrupt, even
     // when its primary would otherwise look like a missing sighting.
     let row = sqlx::query(
@@ -131,7 +166,7 @@ async fn stage_group(
     .map_err(|e| VoomError::database_context("staged inventory sighting", e))?;
     let staged = optional_scan_session_id(&row, "staged_session")?.is_some();
     if !staged && optional_scan_session_id(&row, "scan_session_id")?.is_none() {
-        return Err(mismatch());
+        return Ok(None);
     }
     let observed = super::decode_observation_row(&row)?;
     let sequence = checked_u64(&row, "batch_sequence")?;
@@ -165,28 +200,10 @@ async fn stage_group(
         super::validate_batch_replay_parent_frontier_in_tx(tx, session, &batch).await?;
     }
 
-    if staged {
-        members(&string_column(&row, "sidecars_json")?, &observed, true)?;
-        return Err(VoomError::Conflict("repeated inventory group".to_owned()));
-    }
-    if group.sidecars.is_empty()
-        || observed.size_bytes != group.primary.size_bytes
-        || observed.modified_at != parse_iso8601(&group.primary.modified_at)?
-        || observed.provider_object_identity != group.primary.provider_object_identity
-    {
-        return Err(mismatch());
-    }
-
-    sqlx::query(
-        "INSERT INTO inventory_groups(session_id,primary_locator,sidecars_json) VALUES(?,?,?)",
-    )
-    .bind(id)
-    .bind(path)
-    .bind(serialize_json(&group.sidecars, "inventory sidecars")?)
-    .execute(tx.raw_conn())
-    .await
-    .map_err(|e| VoomError::database_context("stage inventory group", e))?;
-    Ok(())
+    let saved = staged
+        .then(|| string_column(&row, "sidecars_json"))
+        .transpose()?;
+    Ok(Some((observed, saved)))
 }
 
 fn members(
@@ -194,6 +211,14 @@ fn members(
     observed: &super::ScanObservation,
     staged: bool,
 ) -> Result<Vec<InventoryMember>, VoomError> {
+    Ok(decode_group(json, observed, staged)?.sidecars)
+}
+
+fn decode_group(
+    json: &str,
+    observed: &super::ScanObservation,
+    staged: bool,
+) -> Result<InventoryGroup, VoomError> {
     // Serde's display text can include an invalid member value.
     let decode_error = |e: serde_json::Error| {
         VoomError::database(format!(
@@ -223,7 +248,7 @@ fn members(
     // requires named fields so SQLite can read the member locators.
     let _: Vec<serde_json::Map<String, serde_json::Value>> =
         serde_json::from_str(json).map_err(decode_error)?;
-    Ok(group.sidecars)
+    Ok(group)
 }
 
 // Include the proposed revision as well as completed groups. The paged
@@ -604,6 +629,155 @@ impl Revision {
         .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("clear former inventory references", e))?;
+        Ok(())
+    }
+}
+
+/// The request pins a ticket and group. Only an authorized start can add a lease.
+#[derive(Debug)]
+pub struct VerificationPin {
+    pub inventory_session_id: ScanSessionId,
+    pub ticket_id: TicketId,
+    pub lease_id: Option<LeaseId>,
+    pub digest: [u8; 32],
+}
+
+fn superseded() -> VoomError {
+    VoomError::Conflict("verification requires a current completed inventory. Run scan --root <id> --inventory-only and inventory list --root <id>".to_owned())
+}
+
+impl SqliteScanSessionRepo {
+    /// Check the selected group only, retaining older groups for historical inspection.
+    pub async fn pinned_group_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        session: &ScanSession,
+        revision: ScanSessionId,
+    ) -> Result<InventoryGroup, VoomError> {
+        let ScanScope::Verify(path) = &session.scope else {
+            return Err(VoomError::database(
+                "group requested for a non-verification scan",
+            ));
+        };
+        let source = self
+            .mutation_session_in_tx(tx, revision)
+            .await?
+            .ok_or_else(|| VoomError::database("missing inventory revision"))?;
+        let bound = self.inventory_lease_in_tx(tx, &source).await?;
+        let (observed, saved) = group_sighting(tx, &source, path.as_str())
+            .await?
+            .ok_or_else(|| VoomError::database("missing completed inventory observation"))?;
+        let group = decode_group(
+            &saved.ok_or_else(|| VoomError::database("missing completed inventory group"))?,
+            &observed,
+            false,
+        )?;
+        if source.scope != ScanScope::Inventory
+            || source.status != ScanSessionStatus::Succeeded
+            || source.storage_root_id != session.storage_root_id
+            || bound.is_none()
+            || revision >= session.id
+        {
+            return Err(VoomError::database("invalid verification revision"));
+        }
+        let row = sqlx::query(
+            "SELECT id FROM inventory_entries
+             WHERE storage_root_id=? AND provider_relative_locator=?",
+        )
+        .bind(i64_from_u64(
+            session.storage_root_id.0,
+            "verification root",
+        )?)
+        .bind(path.as_str())
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("verification entry", e))?;
+        let item =
+            Self::inventory_target_in_tx(tx, InventoryEntryId(checked_u64(&row, "id")?)).await?;
+        if source.owner_node_id != session.owner_node_id
+            || source.root_epoch != session.root_epoch
+            || item.membership_session_id != Some(revision)
+        {
+            return Err(superseded());
+        }
+        Ok(group)
+    }
+
+    pub async fn pin_membership_in_tx(
+        tx: &mut StoreTx<'_>,
+        session: &ScanSession,
+        revision: ScanSessionId,
+        ticket: TicketId,
+        digest: &[u8; 32],
+    ) -> Result<(), VoomError> {
+        sqlx::query(
+            "INSERT INTO verification_membership(session_id,inventory_session_id,ticket_id,digest)
+             VALUES(?,?,?,?)",
+        )
+        .bind(i64_from_u64(session.id.0, "verification session")?)
+        .bind(i64_from_u64(revision.0, "verification revision")?)
+        .bind(i64_from_u64(ticket.0, "verification ticket")?)
+        .bind(digest.as_slice())
+        .execute(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("pin verification membership", e))?;
+        Ok(())
+    }
+
+    pub async fn verification_pin_in_tx(
+        tx: &mut StoreTx<'_>,
+        session: &ScanSession,
+    ) -> Result<VerificationPin, VoomError> {
+        let row = sqlx::query(
+            "SELECT p.*, t.id AS linked_ticket, l.ticket_id AS lease_ticket
+            FROM verification_membership p LEFT JOIN tickets t ON t.id=p.ticket_id
+            LEFT JOIN leases l ON l.id=p.lease_id WHERE p.session_id=?",
+        )
+        .bind(i64_from_u64(session.id.0, "verification session")?)
+        .fetch_optional(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("read verification pin", e))?
+        .ok_or_else(superseded)?;
+        let ticket_id = TicketId(checked_u64(&row, "ticket_id")?);
+        let lease_id = optional_u64_column(&row, "lease_id")?.map(LeaseId);
+        let digest: Vec<u8> = row
+            .try_get("digest")
+            .map_err(|e| VoomError::database_context("verification digest", e))?;
+        if checked_u64(&row, "linked_ticket")? != ticket_id.0
+            || optional_u64_column(&row, "lease_ticket")?.map(TicketId)
+                != lease_id.map(|_| ticket_id)
+            || lease_id.is_some() != session.started_at.is_some()
+        {
+            return Err(VoomError::database(
+                "invalid verification ticket or lease link",
+            ));
+        }
+        Ok(VerificationPin {
+            inventory_session_id: ScanSessionId(checked_u64(&row, "inventory_session_id")?),
+            ticket_id,
+            lease_id,
+            digest: digest
+                .try_into()
+                .map_err(|_| VoomError::database("invalid verification digest"))?,
+        })
+    }
+
+    pub async fn bind_verification_lease_in_tx(
+        tx: &mut StoreTx<'_>,
+        session: ScanSessionId,
+        lease: LeaseId,
+    ) -> Result<(), VoomError> {
+        let result = sqlx::query(
+            "UPDATE verification_membership SET lease_id=? WHERE session_id=? AND lease_id IS NULL",
+        )
+        .bind(i64_from_u64(lease.0, "verification lease")?)
+        .bind(i64_from_u64(session.0, "verification session")?)
+        .execute(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("bind verification lease", e))?;
+        if result.rows_affected() != 1 {
+            return Err(superseded());
+        }
         Ok(())
     }
 }

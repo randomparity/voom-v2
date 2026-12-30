@@ -77,6 +77,7 @@ pub struct ScanFailRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanStartOutcome {
+    pub membership: Option<voom_core::InventoryGroup>,
     pub scan_session_id: ScanSessionId,
     pub status: ScanSessionStatus,
     pub owner_incarnation_id: NodeIncarnationId,

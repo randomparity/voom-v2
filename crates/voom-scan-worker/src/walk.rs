@@ -114,6 +114,11 @@ pub(crate) fn walk_root(
             "the include and exclude patterns of the root leave this file out".to_owned(),
         ));
     }
+    if matches!(scope, voom_core::ScanScope::Verify(_)) {
+        return Err(root_unavailable(
+            "verification requires a saved group".to_owned(),
+        ));
+    }
     // Reject a symlinked root before canonicalization: canonicalize would
     // silently resolve the link and re-point the entire scan.
     let root_metadata = fs::symlink_metadata(root).map_err(|err| {
@@ -174,18 +179,104 @@ pub(crate) fn walk_root(
             walker.coverage_errors
         )));
     }
-    if let voom_core::ScanScope::Verify(locator) = scope {
-        walker
-            .outcome
-            .candidates
-            .retain(|c| c.primary.locator == *locator);
-        if walker.outcome.candidates.is_empty() {
-            return Err(root_unavailable(
-                "verification target is no longer present".to_owned(),
-            ));
-        }
-    }
     Ok(walker.outcome)
+}
+
+/// Check only the named files. A stronger competing stem remains invisible
+/// until a new inventory completes.
+pub(crate) fn verify_group(
+    root: &Path,
+    request: &voom_worker_protocol::ScanLibraryRequest,
+) -> Result<WalkOutcome, RootUnavailable> {
+    let stale = || {
+        root_unavailable(
+            "inventory membership has changed, run scan --inventory-only again".to_owned(),
+        )
+    };
+    let (voom_core::ScanScope::Verify(target), Some(group)) = (&request.scope, &request.membership)
+    else {
+        return Err(stale());
+    };
+    group.validate().map_err(|_| stale())?;
+    if &group.primary.provider_relative_locator != target
+        || !request.patterns.selects(target.as_str())
+        || !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir())
+    {
+        return Err(stale());
+    }
+    let root = fs::canonicalize(root).map_err(|_| stale())?;
+    let primaries = [target.as_str().to_owned()];
+    let inspect = |member: &voom_core::InventoryMember| -> Result<WalkFile, RootUnavailable> {
+        let locator = &member.provider_relative_locator;
+        let relative = Path::new(locator.as_str());
+        let (is_media, sidecar) = classify(relative, &request.extension_allowlist);
+        let kind = sidecar.map(SidecarKind::role);
+        if kind != member.kind.as_deref()
+            || (kind.is_none() && !is_media)
+            || (kind.is_some() && best_sidecar_candidate(&primaries, locator.as_str()).is_none())
+        {
+            return Err(stale());
+        }
+        let mut path = root.clone();
+        for (depth, part) in locator.as_str().split('/').enumerate() {
+            path.push(part);
+            let prefix = path
+                .strip_prefix(&root)
+                .ok()
+                .and_then(Path::to_str)
+                .ok_or_else(stale)?;
+            if depth > MAX_WALK_DEPTH
+                || request.patterns.excludes(prefix)
+                || fs::symlink_metadata(&path)
+                    .map_err(|_| stale())?
+                    .is_symlink()
+            {
+                return Err(stale());
+            }
+        }
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            || fs::canonicalize(&path).map_err(|_| stale())? != path
+        {
+            return Err(stale());
+        }
+        // Stat succeeds even when a reader has lost permission. Open
+        // without consuming payload and compare facts from that handle.
+        let metadata = fs::File::open(path)
+            .and_then(|f| f.metadata())
+            .map_err(|_| stale())?;
+        if !metadata.is_file()
+            || metadata.len() != member.size_bytes
+            || object_identity(&metadata).as_ref() != Some(&member.provider_object_identity)
+            || modified_at(&metadata).as_ref() != Some(&member.modified_at)
+        {
+            return Err(stale());
+        }
+        Ok(WalkFile {
+            locator: locator.clone(),
+            provider_object_identity: member.provider_object_identity.clone(),
+            size_bytes: member.size_bytes,
+            modified_at: member.modified_at.clone(),
+            kind,
+        })
+    };
+    Ok(WalkOutcome {
+        candidates: vec![WalkCandidate {
+            primary: inspect(&group.primary)?,
+            sidecars: group
+                .sidecars
+                .iter()
+                .map(inspect)
+                .collect::<Result<_, _>>()?,
+        }],
+        ..WalkOutcome::default()
+    })
+}
+
+fn classify(path: &Path, allowlist: &[String]) -> (bool, Option<SidecarKind>) {
+    let is_media = matches_media_extension(path, allowlist);
+    // A library of sound files can allow ogg for its main files.
+    let sidecar = classify_sidecar(path).filter(|kind| *kind != SidecarKind::Audio || !is_media);
+    (is_media, sidecar)
 }
 
 fn root_unavailable(message: String) -> RootUnavailable {
@@ -323,10 +414,7 @@ impl Walker<'_> {
             self.incomplete();
             return Ok(());
         };
-        let is_media = matches_media_extension(Path::new(relative), self.extension_allowlist);
-        // A library of sound files can allow `ogg` for its main files.
-        let sidecar = classify_sidecar(Path::new(relative))
-            .filter(|kind| *kind != SidecarKind::Audio || !is_media);
+        let (is_media, sidecar) = classify(Path::new(relative), self.extension_allowlist);
         let is_primary = is_media && sidecar.is_none();
         if self.patterns.excludes(relative) || (is_primary && !self.patterns.selects(relative)) {
             self.skip();

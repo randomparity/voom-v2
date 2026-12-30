@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use crate::StorePool;
 use crate::StoreTx;
 pub use inventory::InventoryEntry;
+pub use membership::VerificationPin;
 use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use time::OffsetDateTime;

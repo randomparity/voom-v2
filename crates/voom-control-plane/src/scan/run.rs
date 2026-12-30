@@ -42,15 +42,16 @@ impl Selection {
     async fn resolve_in_tx(
         self,
         tx: &mut voom_store::StoreTx<'_>,
-    ) -> Result<(StorageRootId, ScanScope), VoomError> {
+    ) -> Result<(StorageRootId, ScanScope, Option<ScanSessionId>), VoomError> {
         Ok(match self {
-            Selection::Full(root) => (root, ScanScope::Full),
-            Selection::Inventory(root) => (root, ScanScope::Inventory),
+            Selection::Full(root) => (root, ScanScope::Full, None),
+            Selection::Inventory(root) => (root, ScanScope::Inventory, None),
             Selection::Verify(id) => {
                 let item = SqliteScanSessionRepo::inventory_target_in_tx(tx, id).await?;
                 (
                     item.storage_root_id,
                     ScanScope::Verify(item.provider_relative_locator),
+                    item.membership_session_id,
                 )
             }
         })
@@ -69,6 +70,7 @@ pub(crate) const SCAN_RUN_TICKET_KIND: &str = "scan_library";
 pub struct ScanRunRequested {
     pub scan_session_id: ScanSessionId,
     pub ticket_id: TicketId,
+    pub membership_session_id: Option<ScanSessionId>,
 }
 
 /// Outcome of `request_scan_run`. `Blocked` means nothing was created because
@@ -133,18 +135,27 @@ impl ControlPlane {
         incarnation: voom_core::NodeIncarnationId,
         starting: Option<voom_core::LeaseId>,
         now: time::OffsetDateTime,
-    ) -> Result<(), VoomError> {
-        if session.scope != ScanScope::Inventory {
+    ) -> Result<Option<voom_core::InventoryGroup>, VoomError> {
+        if session.scope == ScanScope::Full {
             return if starting.is_some() {
-                Err(VoomError::Conflict("unexpected inventory lease".to_owned()))
+                Err(VoomError::Conflict(
+                    "unexpected scoped scan lease".to_owned(),
+                ))
             } else {
-                Ok(())
+                Ok(None)
             };
         }
-        let conflict =
-            || VoomError::Conflict("inventory requires its active owner lease".to_owned());
+        let conflict = || VoomError::Conflict("scan requires its active owner lease".to_owned());
         let repo = self.scan_session_repo();
-        let bound = repo.inventory_lease_in_tx(tx, session).await?;
+        let pin = if matches!(session.scope, ScanScope::Verify(_)) {
+            Some(SqliteScanSessionRepo::verification_pin_in_tx(tx, session).await?)
+        } else {
+            None
+        };
+        let bound = match &pin {
+            Some(pin) => pin.lease_id,
+            None => repo.inventory_lease_in_tx(tx, session).await?,
+        };
         let ((ScanSessionStatus::Requested, Some(lease_id), None)
         | (ScanSessionStatus::Running, None, Some(lease_id))) = (session.status, starting, bound)
         else {
@@ -171,7 +182,23 @@ impl ControlPlane {
             .effective_library_root_in_tx(tx, session.storage_root_id)
             .await?
             .ok_or_else(|| VoomError::database("missing storage root for scoped scan"))?;
-        validate_inventory_ticket(&ticket, session, &effective.root, starting.is_some())?;
+        validate_scan_ticket(&ticket, session, &effective.root, starting.is_some())?;
+        let group = if let Some(pin) = &pin {
+            if ticket_id != pin.ticket_id {
+                return Err(VoomError::database(
+                    "verification ticket differs from the pin",
+                ));
+            }
+            let group = repo
+                .pinned_group_in_tx(tx, session, pin.inventory_session_id)
+                .await?;
+            if group_digest(pin.inventory_session_id, &group)? != pin.digest {
+                return Err(VoomError::database("pinned inventory member facts changed"));
+            }
+            Some(group)
+        } else {
+            None
+        };
         if lease.state != voom_store::repo::execution::leases::LeaseState::Held
             || lease.expires_at <= now
             || worker.node_id != Some(session.owner_node_id)
@@ -181,10 +208,48 @@ impl ControlPlane {
             return Err(conflict());
         }
         if starting.is_some() {
-            repo.bind_inventory_lease_in_tx(tx, session.id, lease_id)
-                .await?;
+            if pin.is_some() {
+                SqliteScanSessionRepo::bind_verification_lease_in_tx(tx, session.id, lease_id)
+                    .await?;
+            } else {
+                repo.bind_inventory_lease_in_tx(tx, session.id, lease_id)
+                    .await?;
+            }
         }
-        Ok(())
+        Ok(group)
+    }
+
+    async fn create_scan_ticket_in_tx(
+        &self,
+        tx: &mut voom_store::StoreTx<'_>,
+        session: &super::ScanSession,
+        root: &LibraryRoot,
+        now: time::OffsetDateTime,
+    ) -> Result<Ticket, VoomError> {
+        let kind = TicketOperation::new(format!(
+            "{WORKFLOW_OPERATION_NAMESPACE}{SCAN_RUN_TICKET_KIND}"
+        ))?;
+        let payload = scan_run_ticket_payload(
+            session,
+            session.owner_node_id,
+            session.storage_root_id,
+            session.idle_timeout_seconds,
+            root.provider_locator.as_str(),
+            root.extension_allowlist.as_slice(),
+            &scan_patterns(root)?,
+        )?;
+        self.create_ticket_in_tx(
+            tx,
+            NewTicket {
+                job_id: None,
+                kind,
+                priority: 0,
+                payload,
+                max_attempts: 1,
+                created_at: now,
+            },
+        )
+        .await
     }
 
     async fn request_selected_scan(
@@ -194,7 +259,8 @@ impl ControlPlane {
     ) -> Result<ScanRunOutcome, VoomError> {
         validate_idle_timeout(idle_timeout_seconds)?;
         let mut tx = begin_read_then_write(&self.pool, "run: request_scan_run").await?;
-        let (storage_root_id, scope) = selection.resolve_in_tx(&mut tx).await?;
+        let (storage_root_id, scope, membership_session_id) =
+            selection.resolve_in_tx(&mut tx).await?;
         let now = self.clock().now();
         let expired = self
             .scan_session_repo()
@@ -253,31 +319,23 @@ impl ControlPlane {
             Err(error) => return Err(error),
         };
 
-        let kind = TicketOperation::new(format!(
-            "{WORKFLOW_OPERATION_NAMESPACE}{SCAN_RUN_TICKET_KIND}"
-        ))?;
-        let payload = scan_run_ticket_payload(
-            &session,
-            owner_node_id,
-            storage_root_id,
-            idle_timeout_seconds,
-            provider_locator.as_str(),
-            effective.root.extension_allowlist.as_slice(),
-            &scan_patterns(&effective.root)?,
-        )?;
         let ticket = self
-            .create_ticket_in_tx(
+            .create_scan_ticket_in_tx(&mut tx, &session, &effective.root, now)
+            .await?;
+        if let Some(revision) = membership_session_id {
+            let group = self
+                .scan_session_repo()
+                .pinned_group_in_tx(&mut tx, &session, revision)
+                .await?;
+            SqliteScanSessionRepo::pin_membership_in_tx(
                 &mut tx,
-                NewTicket {
-                    job_id: None,
-                    kind,
-                    priority: 0,
-                    payload,
-                    max_attempts: 1,
-                    created_at: now,
-                },
+                &session,
+                revision,
+                ticket.id,
+                &group_digest(revision, &group)?,
             )
             .await?;
+        }
         self.mark_ready_if_unblocked_in_tx(&mut tx, ticket.id, now)
             .await?;
 
@@ -286,6 +344,7 @@ impl ControlPlane {
         Ok(ScanRunOutcome::Requested(ScanRunRequested {
             scan_session_id: session.id,
             ticket_id: ticket.id,
+            membership_session_id,
         }))
     }
 }
@@ -343,7 +402,18 @@ impl RootBlockReason {
     }
 }
 
-fn validate_inventory_ticket(
+// Sidecar observations carry digests but omit object identity and mtime.
+// Bind the ordered, typed facts delivered at start to the admitted revision.
+fn group_digest(
+    revision: ScanSessionId,
+    group: &voom_core::InventoryGroup,
+) -> Result<[u8; 32], VoomError> {
+    let encoded = serde_json::to_vec(&(revision, group))
+        .map_err(|e| VoomError::database_context("encode verification membership", e))?;
+    Ok(*blake3::hash(&encoded).as_bytes())
+}
+
+fn validate_scan_ticket(
     ticket: &Ticket,
     session: &super::ScanSession,
     root: &LibraryRoot,
@@ -352,26 +422,26 @@ fn validate_inventory_ticket(
     // A caller can propose a different lease. A stored binding cannot point elsewhere.
     let wrong_ticket = || {
         if proposed {
-            VoomError::Conflict("lease does not belong to this inventory".to_owned())
+            VoomError::Conflict("lease does not belong to this scan".to_owned())
         } else {
-            VoomError::database("bound inventory lease references a different ticket")
+            VoomError::database("bound scan lease references a different ticket")
         }
     };
     if ticket.kind.as_str() != format!("{WORKFLOW_OPERATION_NAMESPACE}{SCAN_RUN_TICKET_KIND}") {
         return Err(wrong_ticket());
     }
     let payload = WorkflowTicketPayload::parse_ticket(ticket.kind.as_str(), ticket.payload.clone())
-        .map_err(|e| VoomError::database_context("inventory scan ticket", e))?;
+        .map_err(|e| VoomError::database_context("scoped scan ticket", e))?;
     if payload.workflow_id != "scan-run" {
         return Err(wrong_ticket());
     }
     let rendered = &payload.rendered_payload;
     let target = ScanSessionId(super::recovery::canonical_text_id(
         rendered["scan_session_id"].as_str(),
-        "inventory scan ticket",
+        "scoped scan ticket",
     )?);
     if payload.plan_id != target.to_string() || payload.branch_id != format!("scan-run-{target}") {
-        return Err(VoomError::database("incoherent inventory ticket linkage"));
+        return Err(VoomError::database("incoherent scan ticket linkage"));
     }
     if target != session.id {
         return Err(wrong_ticket());
@@ -379,13 +449,13 @@ fn validate_inventory_ticket(
     // Filters can change without a root epoch change. Validate the original
     // declaration before comparing its settings to the current root.
     let patterns: ScanPatterns = serde_json::from_value(rendered["patterns"].clone())
-        .map_err(|e| VoomError::database_context("inventory ticket patterns", e))?;
+        .map_err(|e| VoomError::database_context("scan ticket patterns", e))?;
     patterns
         .validate()
-        .map_err(|e| VoomError::database_context("inventory ticket patterns", e))?;
+        .map_err(|e| VoomError::database_context("scan ticket patterns", e))?;
     let extensions: Vec<String> =
         serde_json::from_value(rendered["extension_allowlist"].clone())
-            .map_err(|e| VoomError::database_context("inventory ticket extensions", e))?;
+            .map_err(|e| VoomError::database_context("scan ticket extensions", e))?;
     let expected = scan_run_ticket_payload(
         session,
         session.owner_node_id,
@@ -401,12 +471,10 @@ fn validate_inventory_ticket(
             ticket.id, session.id
         )));
     }
-    let active_patterns = scan_patterns(root)
-        .map_err(|e| VoomError::database_context("inventory root patterns", e))?;
+    let active_patterns =
+        scan_patterns(root).map_err(|e| VoomError::database_context("scan root patterns", e))?;
     if extensions != root.extension_allowlist || patterns != active_patterns {
-        return Err(VoomError::Conflict(
-            "inventory root filters changed".to_owned(),
-        ));
+        return Err(VoomError::Conflict("scan root filters changed".to_owned()));
     }
     Ok(())
 }

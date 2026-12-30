@@ -108,10 +108,11 @@ pub async fn inventory(
             {
                 Ok(ScanRunOutcome::Requested(r)) => emit_ok(
                     label,
-                    ScanRequestData {
-                        scan_session_id: r.scan_session_id.0,
-                        ticket_id: r.ticket_id.0,
-                    },
+                    serde_json::json!({
+                        "scan_session_id":r.scan_session_id,
+                        "ticket_id":r.ticket_id,
+                        "membership_session_id":r.membership_session_id,
+                    }),
                     Some(local),
                     Vec::new(),
                 )

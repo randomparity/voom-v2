@@ -25,6 +25,7 @@ pub struct InventoryEntry {
     pub size_bytes: u64,
     pub modified_at: String,
     pub last_session_id: ScanSessionId,
+    pub membership_session_id: Option<ScanSessionId>,
     pub verified_at: Option<String>,
     pub missing: bool,
     pub stale_root: bool,
@@ -109,12 +110,14 @@ pub(super) async fn finish_in_tx(
 }
 
 const SELECT_ENTRY: &str =
-    "SELECT i.id, i.storage_root_id, i.last_session_id, i.verified_at, i.missing,
+    "SELECT i.id, i.storage_root_id, i.last_session_id, i.verified_at, i.missing, i.membership_session_id,
+    (SELECT max(id) FROM scan_sessions WHERE storage_root_id=i.storage_root_id AND scope='inventory') AS latest_inventory,
+    s.scope, s.target_locator,
     o.provider_relative_locator, o.size_bytes, o.modified_at, s.storage_root_id AS observed_root,
     s.root_epoch AS observed_epoch, r.root_epoch AS current_epoch
-    FROM inventory_entries i JOIN scan_sessions s ON s.id = i.last_session_id
-    JOIN library_roots r ON r.id = i.storage_root_id
-    JOIN scan_observations o ON o.scan_session_id = i.last_session_id
+    FROM inventory_entries i LEFT JOIN scan_sessions s ON s.id = i.last_session_id
+    LEFT JOIN library_roots r ON r.id = i.storage_root_id
+    LEFT JOIN scan_observations o ON o.scan_session_id = i.last_session_id
     AND o.provider_relative_locator = i.provider_relative_locator";
 
 fn entry_state(row: &sqlx::sqlite::SqliteRow) -> Result<(bool, Option<OffsetDateTime>), VoomError> {
@@ -142,7 +145,19 @@ fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<InventoryEntry, VoomError> {
     let (missing, verified_at) = entry_state(row)?;
     let verified_at = verified_at.map(iso8601).transpose()?;
     let stale = checked_u64(row, "observed_epoch")? != checked_u64(row, "current_epoch")?;
+    let revision = super::optional_scan_session_id(row, "membership_session_id")?;
+    let latest = super::optional_scan_session_id(row, "latest_inventory")?;
+    let last_session_id = ScanSessionId(checked_u64(row, "last_session_id")?);
+    let scope = decode_scope(row)?;
+    let membership_session_id = revision.filter(|id| {
+        !stale
+            && !missing
+            && Some(*id) == latest
+            && last_session_id >= *id
+            && !matches!(scope, ScanScope::Full)
+    });
     Ok(InventoryEntry {
+        membership_session_id,
         id: InventoryEntryId(checked_u64(row, "id")?),
         storage_root_id: root,
         provider_relative_locator: ProviderRelativeLocator::parse_database(
@@ -151,7 +166,7 @@ fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<InventoryEntry, VoomError> {
         )?,
         size_bytes: checked_u64(row, "size_bytes")?,
         modified_at: iso8601(timestamp_column(row, "modified_at")?)?,
-        last_session_id: ScanSessionId(checked_u64(row, "last_session_id")?),
+        last_session_id,
         verified_at: if stale { None } else { verified_at },
         missing,
         stale_root: stale,
@@ -4894,11 +4909,12 @@ impl SqliteScanSessionRepo {
             .fetch_optional(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("inspect inventory", e))?
-            .ok_or_else(|| VoomError::NotFound(format!("inventory entry {id} not found")))?;
+            .ok_or_else(|| VoomError::NotFound(format!("inventory entry {id} not found. Run scan --root <id> --inventory-only and inventory list --root <id>")))?;
         let item = entry(&row)?;
-        if item.missing || item.stale_root {
+        if item.membership_session_id.is_none() {
             return Err(VoomError::Conflict(format!(
-                "inventory entry {id} is missing or stale"
+                "inventory entry {id} is missing, stale or has no current group. Run scan --root {0} --inventory-only and inventory list --root {0}",
+                item.storage_root_id
             )));
         }
         Ok(item)

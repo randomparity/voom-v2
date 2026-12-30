@@ -39,6 +39,7 @@ pub(crate) struct PublicationSummary {
     pub verified: Vec<ProviderRelativeLocator>,
     pub published: u64,
     pub hardlinked: u64,
+    pub skipped_sidecar: bool,
 }
 
 /// Publish identity for every evidence-bearing observation of a checked slice.
@@ -56,12 +57,13 @@ pub(crate) async fn publish_evidence_in_tx(
         verified: Vec::new(),
         published: 0,
         hardlinked: 0,
+        skipped_sidecar: false,
     };
     for observation in observations {
         let Some(evidence) = observation.evidence.as_ref() else {
             continue;
         };
-        let Some(hardlink) =
+        let Some((hardlink, complete)) =
             publish_one(control_plane, tx, observation, evidence, session, now).await?
         else {
             continue;
@@ -70,6 +72,7 @@ pub(crate) async fn publish_evidence_in_tx(
             .verified
             .push(observation.provider_relative_locator.clone());
         summary.published += 1;
+        summary.skipped_sidecar |= !complete;
         if hardlink {
             summary.hardlinked += 1;
         }
@@ -107,7 +110,7 @@ async fn publish_one(
     evidence: &ScanObservationEvidence,
     (session, storage_root_id): (ScanSessionId, StorageRootId),
     now: OffsetDateTime,
-) -> Result<Option<bool>, VoomError> {
+) -> Result<Option<(bool, bool)>, VoomError> {
     let candidate = PublishedFacts::from_evidence(evidence);
     let provider_relative_locator = observation.provider_relative_locator.clone();
     // Display-only stand-in for the removed canonical path: bundles name
@@ -174,7 +177,7 @@ async fn publish_one(
     )
     .await?;
 
-    persist_bundle_sidecars(
+    let complete = persist_bundle_sidecars(
         control_plane,
         tx,
         resolved.file_version_id,
@@ -185,7 +188,7 @@ async fn publish_one(
     )
     .await?;
 
-    Ok(Some(resolved.hardlink))
+    Ok(Some((resolved.hardlink, complete)))
 }
 
 /// The evidence sidecar-role vocabulary is exactly the bundle roles a scan may
@@ -237,7 +240,8 @@ async fn persist_bundle_sidecars(
     storage_root_id: StorageRootId,
     sidecars: Vec<PublishedSidecar>,
     now: OffsetDateTime,
-) -> Result<(), VoomError> {
+) -> Result<bool, VoomError> {
+    let mut complete = true;
     let (audio, sidecars): (Vec<_>, Vec<_>) = sidecars
         .into_iter()
         .partition(|sidecar| sidecar.role == BundleMemberRole::ExternalAudio);
@@ -246,19 +250,23 @@ async fn persist_bundle_sidecars(
         // only retires the record when the content is another one.
         let content = (file.content_hash.as_str(), file.size_bytes);
         let address = (storage_root_id, &file.provider_relative_locator);
-        record_at_address_in_tx(control_plane, tx, address, content, now).await?;
+        complete &= !matches!(
+            record_at_address_in_tx(control_plane, tx, address, content, now).await?,
+            AddressRecord::InUse
+        );
     }
     if sidecars.is_empty() {
-        return Ok(());
+        return Ok(complete);
     }
     let bundle_id = control_plane
         .resolve_or_create_asset_bundle_in_tx(tx, file_version_id, display_path, now)
         .await?
         .bundle_id;
     for sidecar in sidecars {
-        persist_sidecar(control_plane, tx, bundle_id, storage_root_id, sidecar, now).await?;
+        complete &=
+            persist_sidecar(control_plane, tx, bundle_id, storage_root_id, sidecar, now).await?;
     }
-    Ok(())
+    Ok(complete)
 }
 
 /// What the catalog has at an address where a scan saw a file.
@@ -433,12 +441,12 @@ async fn persist_sidecar(
     storage_root_id: StorageRootId,
     sidecar: PublishedSidecar,
     observed_at: OffsetDateTime,
-) -> Result<(), VoomError> {
+) -> Result<bool, VoomError> {
     let content = (sidecar.content_hash.as_str(), sidecar.size_bytes);
     let address = (storage_root_id, &sidecar.provider_relative_locator);
     match record_at_address_in_tx(control_plane, tx, address, content, observed_at).await? {
         AddressRecord::None => {}
-        AddressRecord::InUse => return Ok(()),
+        AddressRecord::InUse => return Ok(false),
         AddressRecord::Same(existing) => {
             let asset = existing.file_asset_id;
             return require_sidecar_membership(
@@ -449,7 +457,8 @@ async fn persist_sidecar(
                 asset,
                 observed_at,
             )
-            .await;
+            .await
+            .map(|()| true);
         }
     }
     let outcome = control_plane
@@ -477,6 +486,7 @@ async fn persist_sidecar(
         observed_at,
     )
     .await
+    .map(|()| true)
 }
 
 async fn require_sidecar_membership(

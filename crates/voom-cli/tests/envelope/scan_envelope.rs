@@ -655,3 +655,54 @@ fn redact_common(json: &mut Value) {
     json["local"]["db_url"] = Value::String("[db-url]".to_owned());
     json["local"]["config_path"] = Value::String("[config-path]".to_owned());
 }
+
+#[tokio::test]
+async fn inventory_verify_requires_completed_inventory_and_explains_recovery() {
+    let seeded = seed().await;
+    seed_one_media_file(&seeded).await;
+    let pool = voom_store::connect(&seeded.url).await.unwrap();
+    let id: i64 = sqlx::query_scalar(
+        "SELECT id FROM inventory_entries WHERE provider_relative_locator='tiny.mp4'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for (target, code) in [(id, "CONFLICT"), (id + 1, "NOT_FOUND"), (id, "CONFLICT")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_voom"))
+            .args([
+                "--database-url",
+                &seeded.url,
+                "inventory",
+                "verify",
+                "--id",
+                &target.to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert_status(&output, Some(2));
+        let json = envelope(output.stdout);
+        assert_eq!(json["command"], "inventory verify");
+        assert_eq!(json["error"]["code"], code);
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--inventory-only")
+        );
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("inventory list")
+        );
+        sqlx::query("UPDATE inventory_entries SET missing=1, verified_at=NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let active: i64 = sqlx::query_scalar("SELECT count(*) FROM scan_sessions WHERE scope='verify'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(active, 0);
+}

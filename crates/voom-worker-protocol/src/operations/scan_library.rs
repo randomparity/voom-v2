@@ -20,7 +20,10 @@ pub const MAX_PROGRESS_PAYLOAD_BYTES: usize = 32 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanLibraryRequest {
-    /// Inventory streams primaries before nonempty groups. Verification groups all sidecars.
+    /// Only a direct verification carries the completed inventory group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<voom_core::InventoryGroup>,
+    /// Inventory streams primaries before nonempty groups.
     #[serde(default)]
     pub scope: voom_core::ScanScope,
     /// Canonical filesystem path of the storage root this run addresses.
