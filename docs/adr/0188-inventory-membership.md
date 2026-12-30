@@ -167,27 +167,16 @@ to the evidence remains a database error before count conflicts.
   [the shared batch in #1407](https://github.com/randomparity/voom-v2/issues/1407#issuecomment-8165206571)
   shows how one entry proves a hold on the other.
 
-#1391 publishes groups, checks overlap and
-preserves revision history and eligibility. The current protocol has no
-producer for these pages. #1354 owns authenticated delivery.
+#1391 checks completed membership used to explain historical holds.
+Check lease links, accepted observations, group coverage, current
+references and overlap before request counts. A legacy inventory
+has no groups. An interrupted page cannot supply a completion lookup.
+A change in sidecar facts can explain a live address lookup after
+the batches. Check earlier direct observations by identity. A full
+scan can lack evidence while selected verification requires it.
 
-For #1391 the lease binding distinguishes a grouped inventory from
-a legacy walk. Require an explicit count of nonempty groups, even
-when zero. Validate the previous completed inventory before rejecting
-incoming overlap. Include singleton rows, current references, location
-holds and success in the same savepoint. A legacy completion clears
-references. Historical groups survive. Direct evidence can change
-eligibility but only an inventory completion replaces that grouping.
-
-A change in sidecar facts withholds the live address at completion,
-after batch lookups. Check that origin when tracing later holds.
-A primary-only listing cannot prove an empty group. Check the lease
-link and group coverage at each side of a comparison, even when a
-later legacy walk has cleared the current reference.
-
-- **Infer singletons on an absent tally.** verified: #1354 still owns
-  delivery of associations. Protocol 18 can omit a sidecar from its
-  inventory even when one exists.
+#1450 owns publication of new groups, eligibility changes and
+compatibility. #1354 owns authenticated delivery.
 
 ## Context
 
