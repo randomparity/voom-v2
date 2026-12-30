@@ -10804,6 +10804,41 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_index_later_witness_dates_a_cleared_hold_to_the_shared_batch() {
+        for reverse in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.retire(w.location).await;
+            let empty = w.start(ScanScope::Inventory).await;
+            let lower = w.alias("film.mkv").await;
+            let higher = w.alias("z.mkv").await;
+            let mut files = separated_listings(2);
+            if reverse {
+                files.reverse();
+            }
+            w.record(empty, files, false).await.unwrap();
+            w.finish(empty).await;
+            w.retire(higher).await;
+            let carry = w.start(ScanScope::Full).await;
+            w.record(carry, vec![film(2)], false).await.unwrap();
+            w.interrupt(carry).await;
+            w.retire(lower).await;
+            // Neither retirement is attributed. The higher z hold
+            // proves film had arrived by the batch, and the later
+            // start proves it was still there after that lookup.
+            assert_eq!(w.proof().await, (None, Some(lower)));
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!("{LOST_HOLD} WHERE provider_relative_locator='film.mkv'"),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_index_carried_id_dates_lower_delivery_before_empty_start() {
         for (reverse, held, published) in [
             (false, true, false),

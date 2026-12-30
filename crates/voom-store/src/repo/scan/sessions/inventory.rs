@@ -589,7 +589,7 @@ pub(super) async fn validate_completion(
         retirements: BTreeSet::new(),
         witnesses: BTreeMap::new(),
         witness_sizes: BTreeMap::new(),
-        immobile_through: BTreeMap::new(),
+        immobile_live: BTreeSet::new(),
         marks: BTreeMap::new(),
         sidecars: BTreeSet::new(),
         primaries: Primaries::load(tx, session, &mut chronology).await?,
@@ -676,7 +676,7 @@ struct History {
     retirements: BTreeSet<(InventoryEntryId, ScanSessionId)>,
     witnesses: BTreeMap<(InventoryEntryId, ScanSessionId), FileLocationId>,
     witness_sizes: BTreeMap<FileLocationId, u64>,
-    immobile_through: BTreeMap<FileLocationId, ScanSessionId>,
+    immobile_live: BTreeSet<FileLocationId>,
     marks: BTreeMap<ScanSessionId, Option<FileLocationId>>,
     sidecars: BTreeSet<(ScanSessionId, InventoryEntryId)>,
     primaries: Primaries,
@@ -973,7 +973,6 @@ impl History {
                 if checked_u64(row, "epoch")? == 1 {
                     let id = FileLocationId(checked_u64(row, "id")?);
                     self.witnesses.insert(key, id);
-                    self.immobile_through.insert(id, scan);
                     self.witness_sizes
                         .insert(id, required_version_size(row, "witness_size")?);
                 }
@@ -3714,6 +3713,20 @@ impl History {
         newer.first(self.holds.entry(newer.entry).or_default())
     }
 
+    // Use the latest witness from either a start or an attributed
+    // retirement, even when retries load older intervals last.
+    fn immobile_through(&self, current: ScanSessionId) -> BTreeMap<FileLocationId, ScanSessionId> {
+        let mut through = BTreeMap::new();
+        for &id in &self.immobile_live {
+            through.insert(id, current);
+        }
+        for (&(_, scan), &id) in &self.witnesses {
+            let end = through.entry(id).or_insert(scan);
+            *end = (*end).max(scan);
+        }
+        through
+    }
+
     // Test a whole index boundary. Only feasibility may fail softly.
     // Starts, path evidence and each ID's fixed movement costs are shared.
     fn consistent(&self, current: ScanSessionId) -> Result<bool, VoomError> {
@@ -3725,7 +3738,8 @@ impl History {
         for (&entry, holds) in &self.holds {
             groups.entry(holds.held()).or_default().push((entry, holds));
         }
-        for &id in self.immobile_through.keys() {
+        let through = self.immobile_through(current);
+        for &id in through.keys() {
             groups.entry(Some(id)).or_default();
         }
         let minimum = groups.keys().flatten().next().copied();
@@ -3770,7 +3784,7 @@ impl History {
             }
             // Allocation can follow a scan's own start. A later
             // excluding start needs a move to reach this root.
-            if let Some(&end) = self.immobile_through.get(&id)
+            if let Some(&end) = through.get(&id)
                 && excluded
                     .range(..=end)
                     .next_back()
@@ -3918,20 +3932,20 @@ impl Holds {
     fn read(
         history: &mut History,
         row: &sqlx::sqlite::SqliteRow,
-        current: &ScanSession,
+        source: &ScanSession,
         position: BatchPosition,
         path: &ProviderRelativeLocator,
         held: Option<FileLocationId>,
     ) -> Result<Self, VoomError> {
         let delivery = held
-            .map(|id| history.hold(row, id, current.storage_root_id, path, position))
+            .map(|id| history.hold(row, id, source.storage_root_id, path, position))
             .transpose()?;
         let live = if let Some(id) = super::optional_file_location_id(row, "live_id")?
             && checked_u64(row, "live_epoch")? == 0
         {
             // Verification clears the hold, but the live location still
             // constrains higher allocations through the current scan.
-            history.immobile_through.insert(id, current.id);
+            history.immobile_live.insert(id);
             Some((id, required_version_size(row, "live_size")?))
         } else {
             None
@@ -4068,7 +4082,7 @@ fn validate_source(
         return Ok(None);
     }
     let mut holds = if next.is_none() {
-        Holds::read(history, row, session, position, &path, held)?
+        Holds::read(history, row, source, position, &path, held)?
     } else {
         history.holds.remove(&entry).unwrap_or_default()
     };
