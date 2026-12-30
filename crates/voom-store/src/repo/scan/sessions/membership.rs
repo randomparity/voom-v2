@@ -5,7 +5,8 @@ use super::{
 };
 use crate::StoreTx;
 use voom_core::{
-    InventoryGroup, InventoryMember, ScanScope, ScanSessionId, ScanSessionStatus, VoomError,
+    InventoryGroup, InventoryMember, ProviderRelativeLocator, ScanObservationEvidence, ScanScope,
+    ScanSessionId, ScanSessionStatus, VoomError,
 };
 
 impl SqliteScanSessionRepo {
@@ -129,7 +130,7 @@ async fn stage_group(
     }
 
     if staged {
-        validate_group(&string_column(&row, "sidecars_json")?, observed, true)?;
+        members(&string_column(&row, "sidecars_json")?, &observed, true)?;
         return Err(VoomError::Conflict("repeated inventory group".to_owned()));
     }
     if group.sidecars.is_empty()
@@ -152,15 +153,15 @@ async fn stage_group(
     Ok(())
 }
 
-fn validate_group(
+fn members(
     json: &str,
-    observed: super::ScanObservation,
+    observed: &super::ScanObservation,
     staged: bool,
-) -> Result<(), VoomError> {
+) -> Result<Vec<InventoryMember>, VoomError> {
     let group = InventoryGroup {
         primary: InventoryMember {
-            provider_relative_locator: observed.provider_relative_locator,
-            provider_object_identity: observed.provider_object_identity,
+            provider_relative_locator: observed.provider_relative_locator.clone(),
+            provider_object_identity: observed.provider_object_identity.clone(),
             size_bytes: observed.size_bytes,
             modified_at: iso8601(observed.modified_at)?,
             kind: None,
@@ -178,7 +179,58 @@ fn validate_group(
     // requires named fields so SQLite can read the member locators.
     let _: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_str(json)
         .map_err(|e| VoomError::database_context("inventory sidecar object", e))?;
-    Ok(())
+    Ok(group.sidecars)
+}
+
+// Only a successful bound inventory can change membership. The paged
+// revision check below separately verifies coverage, links and siblings,
+// including when a change ends the search for the origin of a hold.
+pub(super) fn changed(
+    row: &sqlx::sqlite::SqliteRow,
+    observed: &super::ScanObservation,
+    proof: Option<ScanObservationEvidence>,
+) -> Result<bool, VoomError> {
+    if optional_scan_session_id(row, "grouped_source")?.is_none() {
+        return Ok(false);
+    }
+    let next = members(&string_column(row, "group_members")?, observed, false)?;
+    let previous = if optional_scan_session_id(row, "previous_group")?.is_some() {
+        members(&string_column(row, "previous_members")?, observed, false)?
+    } else {
+        Vec::new()
+    };
+    let mut differs = next.len() != previous.len();
+    for (a, b) in next.iter().zip(&previous) {
+        differs |= a.provider_relative_locator != b.provider_relative_locator
+            || a.provider_object_identity != b.provider_object_identity
+            || a.size_bytes != b.size_bytes
+            || a.kind != b.kind
+            || parse_iso8601(&a.modified_at)? != parse_iso8601(&b.modified_at)?;
+    }
+    // Direct scans can publish after the last inventory. They carry
+    // digest, role and size, but no sidecar object identity or mtime.
+    if let Some(mut proof) = proof {
+        // Direct evidence can arrive in discovery order. Compare one to
+        // one so a repeated locator cannot stand in for a missing member.
+        proof.sidecars.sort_unstable_by(|a, b| {
+            a.provider_relative_locator
+                .cmp(&b.provider_relative_locator)
+        });
+        differs |= proof.sidecars.len() != next.len();
+        for (index, member) in proof.sidecars.into_iter().enumerate() {
+            let path = ProviderRelativeLocator::parse_database(
+                "published sidecar",
+                &member.provider_relative_locator,
+            )?;
+            i64_from_u64(member.size_bytes, "published sidecar size")?;
+            differs |= !next.get(index).is_some_and(|m| {
+                m.provider_relative_locator == path
+                    && m.kind.as_deref() == Some(member.role.as_str())
+                    && m.size_bytes == member.size_bytes
+            });
+        }
+    }
+    Ok(differs)
 }
 
 // A lost group and observation can erase the only route to the
@@ -187,6 +239,8 @@ pub(super) async fn check_previous(
     tx: &mut StoreTx<'_>,
     current: &ScanSession,
     earliest: ScanSessionId,
+    batches: &mut super::inventory::CheckedBatches,
+    starts: &mut std::collections::BTreeSet<ScanSessionId>,
 ) -> Result<(), VoomError> {
     let root = i64_from_u64(current.storage_root_id.0, "inventory root")?;
     let row = sqlx::query(
@@ -215,11 +269,14 @@ pub(super) async fn check_previous(
              FROM scan_sessions s
              LEFT JOIN node_incarnations c ON c.incarnation_id=s.owner_incarnation_id
              LEFT JOIN leases l ON l.id=s.scoped_lease_id
-             WHERE s.storage_root_id=? AND s.scope='inventory' AND s.status='succeeded'
+             WHERE s.storage_root_id=? AND s.scope='inventory'
+               AND (s.status='succeeded' OR (s.id>=? AND (s.started_at IS NOT NULL
+                   OR EXISTS (SELECT 1 FROM inventory_groups WHERE session_id=s.id))))
                AND s.id>=? AND s.id<?
              ORDER BY s.id DESC LIMIT ?",
         )
         .bind(root)
+        .bind(i64_from_u64(earliest.0, "inventory start")?)
         .bind(lower)
         .bind(before)
         .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
@@ -232,18 +289,25 @@ pub(super) async fn check_previous(
         for row in rows {
             let prior = super::row_to_mutation_session(&row)?;
             super::validate_scan_session_integrity(&prior, checked_u64(&row, "attributed_count")?)?;
-            if prior.owner_node_id != current.owner_node_id || prior.root_epoch > current.root_epoch
+            if prior.owner_node_id != current.owner_node_id
+                || prior.root_epoch > current.root_epoch
+                || prior.terminal_at.is_none()
             {
                 return Err(VoomError::database("invalid prior inventory authority"));
             }
             super::validate_completion_high_watermark_in_tx(tx, &prior).await?;
             let count = checked_u64(&row, "groups_count")?;
+            // Empty walks can date a move without supplying any group
+            // evidence. Keep those witnesses in the primary reader.
+            if count != 0 {
+                starts.insert(prior.id);
+            }
             if grouped(&row, &prior.scope)? {
-                check_groups(tx, &prior, count).await?;
+                check_groups(tx, &prior, count, batches).await?;
             } else if count != 0 {
                 return Err(VoomError::database("unbound inventory has groups"));
             }
-            if latest.is_none() {
+            if latest.is_none() && prior.status == ScanSessionStatus::Succeeded {
                 latest = Some(prior.id);
                 expected = count;
             }
@@ -257,40 +321,67 @@ async fn check_groups(
     tx: &mut StoreTx<'_>,
     prior: &ScanSession,
     count: u64,
+    batches: &mut super::inventory::CheckedBatches,
 ) -> Result<(), VoomError> {
-    super::validate_completion_ledger_in_tx(tx, prior).await?;
-    if count != prior.observation_count {
-        return Err(VoomError::database("invalid completed inventory coverage"));
+    let completed = prior.status == ScanSessionStatus::Succeeded;
+    if completed {
+        // Paired group and sighting loss is visible only to the ledger.
+        super::validate_completion_ledger_in_tx(tx, prior).await?;
+        if count != prior.observation_count {
+            return Err(VoomError::database("invalid completed inventory coverage"));
+        }
     }
-    // The group and observation keys are unique. Equal counts and a
-    // matching observation for every group prove coverage in both directions.
+    // Drive from groups so even an interrupted walk may omit a page,
+    // but every row it did stage needs a matching primary.
+    let page = "SELECT o.*, g.sidecars_json, g.primary_locator AS incoming_ordinal
+         FROM inventory_groups g
+         LEFT JOIN scan_observations o ON o.scan_session_id=g.session_id
+            AND o.provider_relative_locator=g.primary_locator
+         WHERE g.session_id=? AND g.primary_locator>?
+         ORDER BY g.primary_locator LIMIT ?";
+    // Completed ledgers were checked in full above. An interrupted
+    // group can be the sole remaining reference to its accepted batch.
+    let sql = if completed {
+        page.to_owned()
+    } else {
+        super::inventory::proof_sql(page)
+    };
     let mut decoded = 0;
     let mut after = String::new();
     while decoded < count {
-        let rows = sqlx::query(
-            "SELECT o.*, g.sidecars_json FROM inventory_groups g
-             LEFT JOIN scan_observations o ON o.scan_session_id=g.session_id
-                AND o.provider_relative_locator=g.primary_locator
-             WHERE g.session_id=? AND g.primary_locator>?
-             ORDER BY g.primary_locator LIMIT ?",
-        )
-        .bind(i64_from_u64(prior.id.0, "inventory session")?)
-        .bind(&after)
-        .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
-        .fetch_all(tx.raw_conn())
-        .await
-        .map_err(|e| VoomError::database_context("historical inventory groups", e))?;
+        let rows = sqlx::query(&sql)
+            .bind(i64_from_u64(prior.id.0, "inventory session")?)
+            .bind(&after)
+            .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
+            .fetch_all(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("historical inventory groups", e))?;
         let Some(last) = rows.last() else {
             return Err(VoomError::database("missing inventory group"));
         };
         after = string_column(last, "provider_relative_locator")?;
         for row in rows {
             let observed = super::decode_observation_row(&row)?;
-            validate_group(&string_column(&row, "sidecars_json")?, observed, false)?;
+            if !completed {
+                batches.include(&row, prior)?;
+                super::timestamp_column(&row, "accepted_at")?;
+                if !super::observation_matches_scope(
+                    &prior.scope,
+                    &observed,
+                    super::published_at_acceptance(&row)?,
+                ) {
+                    return Err(VoomError::database("invalid staged inventory sighting"));
+                }
+            }
+            members(
+                &string_column(&row, "sidecars_json")?,
+                &observed,
+                !completed,
+            )?;
             decoded += 1;
         }
     }
-    if overlaps(tx, prior.id).await? {
+    if completed && overlaps(tx, prior.id).await? {
         return Err(VoomError::database(
             "overlapping completed inventory groups",
         ));
