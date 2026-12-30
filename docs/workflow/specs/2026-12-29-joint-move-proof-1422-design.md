@@ -46,12 +46,20 @@ it earns the refund.
 
 C3 retains the 20-path, 40-walk #1409 count and SQLite scaling
 checks. Count matching edges and group search on generated overlapping
-cases too. For N paths, S statements and E eligible edges, a matching
+cases too. For one held ID with N missing paths, S statements and E eligible
+edges, a matching
 takes O(S(N+E)) work. Stop extending at N matches. There are
 at most 2(S+2) destination and witness cases. In each, try subsets
-of G optional groups with multiple statements, at most 2^G, pruning
-by the available moves and remaining group capacities. G is at most
-S/2 and zero for single-statement trips. Use iterative search with
+of G optional groups with multiple statements. Force groups offering
+the only choices for a path. For equal groups (same early status and
+eligible path lists), try each multiplicity once. For classes with
+counts c, at most the product of (c+1) distinct choices remain,
+bounded by 2^G. The iterative search visits at most twice that many
+nodes including backtracking. G is at most S/2 and zero for
+single-statement trips. Prune by remaining capacity and stop opening
+a group that adds fewer than two matches. Adding other groups can
+only decrease its marginal contribution, and one extra statement
+can be paid individually. Use iterative search with
 linear auxiliary storage in the graph and fixed visits.
 
 This bound can grow exponentially for heterogeneous groups. Even
@@ -76,8 +84,8 @@ orders of two paths and returns.
 - **Invariants and assets at stake** — Distinct eligible statements,
   move budget, writer availability, durable references and error order.
 - **Accepted failure classes** — Ambiguous histories need one feasible
-  explanation. Work under the writer can increase with the conflicting
-  groups above. The reader has no durable assignment to consult.
+  explanation. Work under the writer can increase with genuinely
+  different conflicting groups for one location. The reader has no durable assignment to consult.
 - **Covered elsewhere** — #1416 path evidence, #1407 movement evidence,
   #1423 indexing and carried history, #1391 group publication.
 
