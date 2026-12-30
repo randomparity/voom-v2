@@ -9706,6 +9706,43 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_primary_pair_earlier_lookup_can_force_a_paid_arrival() {
+        for moves in [2, 1] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.legacy(film(1), false).await;
+            w.alias("other.mkv").await;
+            w.skip_film().await;
+            w.tx.commit().await.unwrap();
+            let primary = seed_rooted_location(&pool, w.root, "other.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.unread_walk(&["other.mkv"]).await;
+            let mut other = observation("other.mkv");
+            other.size_bytes = 2;
+            w.legacy(other, false).await;
+            // Marks 1, 2, 3, 3, 3. To protect film at the first full
+            // writer, 3 must exist while 2 still holds other. Reaching
+            // other for the fresh hold costs a move before the rename.
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='final.mkv', epoch=? WHERE id=?",
+            )
+            .bind(moves)
+            .bind(primary)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            w.add_bundle(None).await;
+            if moves == 1 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_primary_pair_acquired_after_start_must_cover_the_lookup() {
         for witnessed in [true, false] {
             for (moves, displaced) in [(3, true), (2, false), (2, true)] {

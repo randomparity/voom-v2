@@ -1083,7 +1083,7 @@ struct Primaries {
     assets: BTreeMap<FileLocationId, FileAssetId>,
     nodes: Vec<WriterNode>,
     fresh: BTreeMap<FileLocationId, Vec<(usize, InventoryEntryId)>>,
-    waiting: BTreeMap<Site, Waiting>,
+    waiting: BTreeMap<(Site, usize), Waiting>,
     pinned: BTreeSet<FileLocationId>,
     sites: BTreeMap<FileLocationId, Site>,
     immobile: BTreeMap<(Site, FileLocationId), usize>,
@@ -2268,24 +2268,51 @@ impl Primaries {
         if let Some(address) = address {
             by = by.min(address.conflict(seen, self.scans.len()));
         }
+        if by <= seen {
+            return;
+        }
         if let Some((at, paid)) = pin.paid {
             // A higher mark can prove an undated alias was allocated
             // even if no exact start gives it a compulsory stay.
             let successor = self.next_immobile(from, pin.id).map(|(_, start)| start);
-            let displaced = successor.is_some_and(|start| start <= pin.seen)
-                || address.is_some_and(|a| a.until_conflict(at, pin.seen + 1) <= pin.seen);
-            if displaced {
+            let prior = address.and_then(|a| a.release_before(pin.id, seen));
+            if successor.is_some_and(|start| start <= pin.seen)
+                || prior.is_some_and(|end| end >= at)
+            {
                 let Some(movement) = paid else {
                     return;
                 };
                 pin.movement = movement;
-            } else if let Some(start) = successor {
-                by = by.min(Endpoint(start, Phase::Start));
+            } else {
+                if let Some(start) = successor {
+                    by = by.min(Endpoint(start, Phase::Start));
+                }
+                // Selecting an earlier writer proves this primary already
+                // existed. Until the previous occupant yields, it must pay
+                // to arrive here even if the first high mark is later.
+                if let Some(first) = prior
+                    .map(Endpoint::release)
+                    .filter(|&p| p > pin.range.start)
+                {
+                    if let Some(movement) = paid {
+                        self.offer_pin(
+                            PinnedVisit {
+                                range: pin.range.start..first,
+                                movement,
+                                ..pin.clone()
+                            },
+                            by,
+                        );
+                    }
+                    pin.range.start = first;
+                }
             }
         }
-        if by <= seen {
-            return;
-        }
+        self.offer_pin(pin, by);
+    }
+
+    fn offer_pin(&mut self, mut pin: PinnedVisit, by: Endpoint) {
+        let seen = Endpoint(pin.seen, Phase::Writer);
         let last = pin.last.unwrap_or(seen).max(seen);
         let round_trip = matches!(pin.movement, WaitingMove::Return | WaitingMove::Trip(..));
         let (release, arrival) = match pin.movement {
@@ -2297,11 +2324,11 @@ impl Primaries {
             WaitingMove::Trip(stay, until) => {
                 // Both moves are committed by a later sighting. The
                 // last pre-departure witness still needs this site.
-                pin.range.end = by.0;
+                pin.range.end = pin.range.end.min(by.0);
                 (seen.max(until), stay.by)
             }
             WaitingMove::Return => {
-                pin.range.end = by.0;
+                pin.range.end = pin.range.end.min(by.0);
                 (last, Endpoint(self.scans.len(), Phase::Start))
             }
             WaitingMove::Rename => {
@@ -2325,10 +2352,10 @@ impl Primaries {
         }
         self.pinned.insert(pin.id);
         self.waiting.insert(
-            from,
+            (Site::Listed(pin.entry), pin.range.start),
             Waiting {
                 id: pin.id,
-                range: pin.range.clone(),
+                end: pin.range.end,
                 release,
                 round_trip,
             },
@@ -2526,7 +2553,10 @@ impl Primaries {
         // At most one selected primary must wait at this
         // destination. Even a third address can delay its move.
         let blocked = destination.and_then(|site| {
-            let wait = self.waiting.get(&site).filter(|w| w.range.contains(&pos))?;
+            let (_, wait) = self.waiting.range((site, 0)..=(site, pos)).next_back()?;
+            if pos >= wait.end {
+                return None;
+            }
             let reciprocal =
                 !wait.round_trip && self.sites[&wait.id] == lookup && arrival.is_none();
             (reciprocal || !early(wait.release_at(self, writer))).then_some(wait.id)
@@ -2626,6 +2656,7 @@ impl WaitingMove {
     }
 }
 
+#[derive(Clone)]
 struct PinnedVisit {
     id: FileLocationId,
     range: std::ops::Range<usize>,
@@ -2639,7 +2670,7 @@ struct PinnedVisit {
 
 struct Waiting {
     id: FileLocationId,
-    range: std::ops::Range<usize>,
+    end: usize,
     release: Endpoint,
     round_trip: bool,
 }

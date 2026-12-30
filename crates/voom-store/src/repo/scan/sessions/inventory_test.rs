@@ -691,3 +691,56 @@ fn inventory_hold_path_primary_pair_prices_late_returns_before_indexing() {
         }
     }
 }
+
+#[test]
+fn inventory_hold_path_primary_pair_prices_only_writers_before_release() {
+    let n = 16;
+    let id = FileLocationId(3);
+    let site = InventoryEntryId(2);
+    for until in 0..8 {
+        for phase in [Phase::Start, Phase::Writer] {
+            for moves in [1, 2] {
+                let mut index = Primaries::default();
+                for pos in 0..n {
+                    index.scans.insert(ScanSessionId(pos as u64), pos);
+                }
+                let marks = [Some(id); 16];
+                index.index_starts(&marks);
+                let predecessor = Endpoint(until, phase);
+                index.addresses.insert(
+                    Site::Listed(site),
+                    Arc::new(Occupancy {
+                        occupied: BTreeMap::from([(predecessor, (predecessor, FileLocationId(2)))]),
+                        visits: VisitWindows::default(),
+                    }),
+                );
+                index.assets.insert(id, FileAssetId(3));
+                index.fresh.insert(id, vec![(9, site)]);
+                let mut c = Candidate::new(id, 8, n, moves, None);
+                c.offer(0..n, moves);
+                let mut renames = Renames::default();
+                Address {
+                    entry: Some(InventoryEntryId(3)),
+                    locations: vec![c],
+                }
+                .index(&mut index, &mut renames)
+                .unwrap();
+                renames.resolve(&mut index, &marks);
+                index.finish();
+
+                for pos in 0..n {
+                    let q = PrimaryLookup {
+                        entry: InventoryEntryId(1),
+                        id: FileLocationId(1),
+                        asset: FileAssetId(1),
+                        pos,
+                        replacement: None,
+                    };
+                    let displaced = Endpoint(pos, Phase::Writer) <= predecessor;
+                    let cost = 1 + u64::from(displaced);
+                    assert_eq!(index.fits(q, &HeldAddress::Free, None), cost <= moves);
+                }
+            }
+        }
+    }
+}
