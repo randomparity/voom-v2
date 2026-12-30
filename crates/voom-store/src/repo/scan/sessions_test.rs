@@ -4063,20 +4063,70 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn publication_history_lost_binding_cannot_hide_a_sibling_group() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let first = w.grouped(vec![film(1)]).await;
+        w.publish(first, 0).await.unwrap();
+        let second = w.grouped(vec![film(1), observation("other.mkv")]).await;
+        w.publish(second, 0).await.unwrap();
+        // Verification stops the film's history. Only the other path
+        // consults walk one, where that path was genuinely absent.
+        w.selected().await;
+        let empty = w.grouped(vec![]).await;
+        w.prepare(empty).await;
+        w.rejects_completion(
+            &pool,
+            empty,
+            "UPDATE scan_sessions SET scoped_lease_id=NULL WHERE id=1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn publication_history_legacy_source_cannot_have_groups_on_sibling_paths() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let first = w.start(ScanScope::Inventory).await;
+        w.record(first, vec![film(1), observation("other.mkv")], false)
+            .await
+            .unwrap();
+        w.finish(first).await;
+        // Only other.mkv still names the older inventory as its source.
+        let latest = w.start(ScanScope::Inventory).await;
+        w.finish(latest).await;
+        w.selected().await;
+        let empty = w.grouped(vec![]).await;
+        w.prepare(empty).await;
+        w.rejects_completion(
+            &pool,
+            empty,
+            "INSERT INTO inventory_groups VALUES(1,'film.mkv','[]')",
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn publication_history_checks_each_shared_revision_once() {
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
 
-        async fn work(count: usize) -> usize {
+        async fn work(count: usize, legacy_first: bool) -> usize {
             let mut w = Walks::new().await;
-            for _ in 0..2 {
+            for legacy in [legacy_first, false] {
                 let files = (0..count)
                     .map(|n| observation(&format!("{n}.mkv")))
                     .collect();
-                let id = w.grouped(files).await;
-                w.publish(id, 0).await.unwrap();
+                if legacy {
+                    let id = w.start(ScanScope::Inventory).await;
+                    w.record(id, files, false).await.unwrap();
+                    w.finish(id).await;
+                } else {
+                    let id = w.grouped(files).await;
+                    w.publish(id, 0).await.unwrap();
+                }
             }
             let empty = w.grouped(vec![]).await;
             let calls = Arc::new(AtomicUsize::new(0));
@@ -4095,9 +4145,11 @@ mod inventory {
 
         // Four times as many primaries share the same pair of walks.
         // Rechecking each ledger for every primary would cost about 16x.
-        let small = work(128).await;
-        let large = work(512).await;
-        assert!(large < small * 7, "thousands of steps: {small} -> {large}");
+        for legacy in [false, true] {
+            let small = work(128, legacy).await;
+            let large = work(512, legacy).await;
+            assert!(large < small * 7, "thousands of steps: {small} -> {large}");
+        }
     }
 
     #[tokio::test]

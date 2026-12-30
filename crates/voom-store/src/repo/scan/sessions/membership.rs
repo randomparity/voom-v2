@@ -225,7 +225,7 @@ fn membership(
             Some(source.id),
             optional_scan_session_id(row, "scan_session_id")?,
             lease_bound(row, "scoped_lease_id", "source_lease", &source.scope)?,
-            source.status == ScanSessionStatus::Succeeded,
+            source.scope == ScanScope::Inventory && source.status == ScanSessionStatus::Succeeded,
             optional_scan_session_id(row, "group_source")?,
             "group_members",
         ),
@@ -252,11 +252,13 @@ fn membership(
     let Some(id) = id else {
         return Ok(Membership::Absent);
     };
-    if !bound {
-        return Ok(Membership::Legacy);
-    }
+    // An unbound walk must have no groups anywhere, even when this
+    // path was omitted and another primary still has a stored group.
     if complete {
         revisions.insert(id);
+    }
+    if !bound {
+        return Ok(Membership::Legacy);
     }
     if sighting.is_none() {
         return Ok(Membership::Absent);
