@@ -443,12 +443,12 @@ struct CompletionSource {
 
 async fn completion_sources(
     tx: &mut StoreTx<'_>,
-    root: StorageRootId,
+    session: &ScanSession,
     first: Option<i64>,
     comparisons: &[Comparison],
     predecessors: &mut BTreeMap<ScanSessionId, Option<ScanSessionId>>,
 ) -> Result<Vec<CompletionSource>, VoomError> {
-    let root = i64_from_u64(root.0, "inventory root")?;
+    let root = i64_from_u64(session.storage_root_id.0, "inventory root")?;
     let mut keys = Vec::new();
     if comparisons.is_empty() {
         // Page by entry ID, including an invalid first locator. Never let
@@ -480,7 +480,7 @@ async fn completion_sources(
     if !missing.is_empty() {
         let rows = sqlx::query(
             "SELECT k.value AS source_id,
-                    CASE WHEN s.scoped_lease_id IS NOT NULL AND s.status='succeeded' THEN (
+                    CASE WHEN s.scoped_lease_id IS NOT NULL AND (s.id=?3 OR s.status='succeeded') THEN (
                         SELECT id FROM scan_sessions WHERE storage_root_id=?1 AND scope='inventory'
                         AND status='succeeded' AND id<k.value ORDER BY id DESC LIMIT 1
                     ) END AS previous_inventory
@@ -488,6 +488,7 @@ async fn completion_sources(
         )
         .bind(root)
         .bind(super::serialize_json(&missing, "inventory sources")?)
+        .bind(i64_from_u64(session.id.0, "inventory session")?)
         .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("inventory predecessors", e))?;
@@ -527,9 +528,9 @@ const COMPLETION_SOURCES: &str = "
     SELECT a.*, i.id AS incoming_ordinal, i.withheld_location_id,
            i.provider_relative_locator AS entry_locator, i.missing, i.verified_at,
            EXISTS (SELECT 1 FROM inventory_groups WHERE session_id=x.source_id) AS has_groups,
-           g.sidecars_json AS group_members,
+           g.session_id AS group_id, g.sidecars_json AS group_members,
            old.session_id AS previous_group, old.sidecars_json AS previous_members,
-           CASE WHEN s.scoped_lease_id IS NOT NULL AND s.status='succeeded'
+           CASE WHEN s.scoped_lease_id IS NOT NULL AND (s.id=?2 OR s.status='succeeded')
                 THEN s.id END AS grouped_source,
            hr.id AS held_root,
            h.provider_relative_locator AS held_locator, h.epoch AS held_epoch,
@@ -826,7 +827,7 @@ async fn direct_evidence(
 pub(super) async fn validate_completion(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
-) -> Result<(), VoomError> {
+) -> Result<super::membership::Revision, VoomError> {
     let mut history = History::load(tx, session).await?;
     let sql = proof_sql(COMPLETION_SOURCES);
     let mut direct_history = DirectHistory::default();
@@ -857,14 +858,8 @@ pub(super) async fn validate_completion(
             comparisons.sort_by_key(|c: &Comparison| c.entry);
         }
         let entries = comparisons.is_empty();
-        let sources = completion_sources(
-            tx,
-            session.storage_root_id,
-            first,
-            &comparisons,
-            &mut predecessors,
-        )
-        .await?;
+        let sources =
+            completion_sources(tx, session, first, &comparisons, &mut predecessors).await?;
         if sources.is_empty() {
             first = None;
             continue;
@@ -899,6 +894,8 @@ pub(super) async fn validate_completion(
                 first = i64_from_u64(entry.0, "inventory cursor")?.checked_add(1);
                 if ScanSessionId(checked_u64(row, "scan_session_id")?) == session.id {
                     seen += 1;
+                    history.staged +=
+                        u64::from(super::optional_scan_session_id(row, "group_id")?.is_some());
                 }
             }
             if let Some(comparison) = validate_source(
@@ -931,12 +928,14 @@ pub(super) async fn validate_completion(
     if starts.len() != checked {
         validate_watermarks(tx, session, &mut history.chronology).await?;
     }
-    Ok(())
+    super::membership::prepare(tx, session, history.staged, history.changed).await
 }
 
 // A successful inventory cannot skip unread paths. A full walk can,
 // unless a location at this address was actually retired by the walk.
 struct History {
+    staged: u64,
+    changed: Vec<InventoryEntryId>,
     boundary: (ScanSessionId, u64),
     oldest: ScanSessionId,
     batches: CheckedBatches,
@@ -1014,6 +1013,8 @@ impl History {
         Ok(Self {
             boundary,
             oldest: session.id,
+            staged: 0,
+            changed: Vec::new(),
             batches: CheckedBatches::default(),
             full: BTreeSet::new(),
             inventories: BTreeSet::new(),
@@ -4391,7 +4392,14 @@ fn validate_source(
     let source = &history.source_session(row, session, missing)?;
     let id = source.id;
     let observed = super::decode_observation_row(row)?;
-    let replaced = super::membership::changed(row, &observed, proof)?;
+    let current = id == session.id;
+    let changed = super::membership::changed(row, &observed, proof, current)?;
+    if current && changed {
+        history.changed.push(entry);
+    }
+    // Only a historical change can explain an existing hold. The
+    // current one will replace the hold after this validation.
+    let replaced = changed && !current;
     let position = (id, checked_u64(row, "batch_sequence")?);
     let verified = verified_at.is_some();
     let unchanged = next

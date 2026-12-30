@@ -5,8 +5,8 @@ use super::{
 };
 use crate::StoreTx;
 use voom_core::{
-    InventoryGroup, InventoryMember, ProviderRelativeLocator, ScanObservationEvidence, ScanScope,
-    ScanSessionId, ScanSessionStatus, VoomError,
+    InventoryEntryId, InventoryGroup, InventoryMember, LeaseId, ProviderRelativeLocator,
+    ScanObservationEvidence, ScanScope, ScanSessionId, ScanSessionStatus, VoomError,
 };
 
 impl SqliteScanSessionRepo {
@@ -30,7 +30,7 @@ impl SqliteScanSessionRepo {
         .fetch_one(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("inventory binding", e))?;
-        if !grouped(&binding, &session.scope)?
+        if binding_id(&binding, &session.scope)?.is_none()
             || session.status != ScanSessionStatus::Running
             || !(1..=256).contains(&groups.len())
         {
@@ -50,14 +50,17 @@ impl SqliteScanSessionRepo {
     }
 }
 
-fn grouped(row: &sqlx::sqlite::SqliteRow, scope: &ScanScope) -> Result<bool, VoomError> {
+fn binding_id(
+    row: &sqlx::sqlite::SqliteRow,
+    scope: &ScanScope,
+) -> Result<Option<LeaseId>, VoomError> {
     let lease = optional_u64_column(row, "scoped_lease_id")?;
     if lease != optional_u64_column(row, "lease_id")?
         || (lease.is_some() && *scope != ScanScope::Inventory)
     {
         return Err(VoomError::database("invalid inventory lease binding"));
     }
-    Ok(lease.is_some())
+    Ok(lease.map(LeaseId))
 }
 
 fn mismatch() -> VoomError {
@@ -182,18 +185,23 @@ fn members(
     Ok(group.sidecars)
 }
 
-// Only a successful bound inventory can change membership. The paged
+// Include the proposed revision as well as completed groups. The paged
 // revision check below separately verifies coverage, links and siblings,
 // including when a change ends the search for the origin of a hold.
 pub(super) fn changed(
     row: &sqlx::sqlite::SqliteRow,
     observed: &super::ScanObservation,
     proof: Option<ScanObservationEvidence>,
+    current: bool,
 ) -> Result<bool, VoomError> {
     if optional_scan_session_id(row, "grouped_source")?.is_none() {
         return Ok(false);
     }
-    let next = members(&string_column(row, "group_members")?, observed, false)?;
+    let next = if current && optional_scan_session_id(row, "group_id")?.is_none() {
+        members("[]", observed, false)?
+    } else {
+        members(&string_column(row, "group_members")?, observed, current)?
+    };
     let previous = if optional_scan_session_id(row, "previous_group")?.is_some() {
         members(&string_column(row, "previous_members")?, observed, false)?
     } else {
@@ -302,7 +310,7 @@ pub(super) async fn check_previous(
             if count != 0 {
                 starts.insert(prior.id);
             }
-            if grouped(&row, &prior.scope)? {
+            if binding_id(&row, &prior.scope)?.is_some() {
                 check_groups(tx, &prior, count, batches).await?;
             } else if count != 0 {
                 return Err(VoomError::database("unbound inventory has groups"));
@@ -433,4 +441,127 @@ async fn check_references(
         return Err(VoomError::database("invalid inventory revision reference"));
     }
     Ok(())
+}
+
+#[derive(Debug)]
+pub(super) struct Revision {
+    lease: Option<LeaseId>,
+    staged: u64,
+    writes: u64,
+    changed: Vec<InventoryEntryId>,
+}
+
+async fn state(
+    tx: &mut StoreTx<'_>,
+    session: &ScanSession,
+) -> Result<(Option<LeaseId>, u64, u64), VoomError> {
+    let row = sqlx::query(
+        "SELECT s.scoped_lease_id, l.id AS lease_id, total_changes() AS writes,
+                (SELECT count(*) FROM inventory_groups WHERE session_id=s.id) AS staged
+         FROM scan_sessions s LEFT JOIN leases l ON l.id=s.scoped_lease_id WHERE s.id=?",
+    )
+    .bind(i64_from_u64(session.id.0, "inventory session")?)
+    .fetch_one(tx.raw_conn())
+    .await
+    .map_err(|e| VoomError::database_context("inventory publication state", e))?;
+    let lease = binding_id(&row, &session.scope)?;
+    let count = checked_u64(&row, "staged")?;
+    if lease.is_none() && count != 0 {
+        return Err(VoomError::database("unbound inventory has groups"));
+    }
+    Ok((lease, count, checked_u64(&row, "writes")?))
+}
+
+pub(super) async fn prepare(
+    tx: &mut StoreTx<'_>,
+    session: &ScanSession,
+    staged: u64,
+    changed: Vec<InventoryEntryId>,
+) -> Result<Revision, VoomError> {
+    let (lease, count, writes) = state(tx, session).await?;
+    if count != staged {
+        return Err(VoomError::database("orphaned inventory association"));
+    }
+    if lease.is_some() && overlaps(tx, session.id).await? {
+        return Err(VoomError::Conflict(
+            "overlapping inventory assignments".to_owned(),
+        ));
+    }
+    Ok(Revision {
+        lease,
+        staged,
+        writes,
+        changed,
+    })
+}
+
+impl Revision {
+    pub(super) async fn stale(
+        &self,
+        tx: &mut StoreTx<'_>,
+        session: &ScanSession,
+    ) -> Result<bool, VoomError> {
+        let (lease, count, writes) = state(tx, session).await?;
+        if lease != self.lease {
+            return Err(VoomError::database("inventory lease changed"));
+        }
+        Ok(count != self.staged || writes != self.writes)
+    }
+
+    pub(super) async fn publish(
+        self,
+        tx: &mut StoreTx<'_>,
+        session: &ScanSession,
+        count: Option<u64>,
+    ) -> Result<(), VoomError> {
+        if count != self.lease.map(|_| self.staged) {
+            return Err(VoomError::Conflict(
+                "inventory group count mismatch".to_owned(),
+            ));
+        }
+        let id = i64_from_u64(session.id.0, "inventory session")?;
+        let root = i64_from_u64(session.storage_root_id.0, "inventory root")?;
+        if self.lease.is_some() {
+            sqlx::query(
+                "INSERT INTO inventory_groups(session_id,primary_locator,sidecars_json)
+                 SELECT scan_session_id,provider_relative_locator,'[]' FROM scan_observations
+                 WHERE scan_session_id=? ON CONFLICT DO NOTHING",
+            )
+            .bind(id)
+            .execute(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("inventory singletons", e))?;
+            let result = sqlx::query(
+                "WITH changes(id) AS MATERIALIZED (SELECT value FROM json_each(?2))
+                 UPDATE inventory_entries SET membership_session_id=?1,
+                  verified_at=CASE WHEN id NOT IN changes THEN verified_at END,
+                  withheld_location_id=CASE WHEN id IN changes THEN (
+                    SELECT id FROM file_locations WHERE storage_root_id=inventory_entries.storage_root_id
+                    AND provider_relative_locator=inventory_entries.provider_relative_locator
+                    AND address_state='rooted' AND retired_at IS NULL)
+                    ELSE withheld_location_id END
+                 WHERE last_session_id=?1 AND storage_root_id=?3",
+            )
+            .bind(id)
+            .bind(serialize_json(&self.changed, "changed inventory groups")?)
+            .bind(root)
+            .execute(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("publish inventory groups", e))?;
+            if result.rows_affected() != session.observation_count {
+                return Err(VoomError::database("incomplete inventory publication"));
+            }
+        }
+        // Omitted and legacy entries no longer describe the completed inventory.
+        sqlx::query(
+            "UPDATE inventory_entries SET membership_session_id=NULL
+             WHERE storage_root_id=? AND membership_session_id<>?",
+        )
+        .bind(root)
+        .bind(id)
+        .execute(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("clear former inventory references", e))?;
+        Ok(())
+    }
 }

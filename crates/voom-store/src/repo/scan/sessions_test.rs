@@ -3776,27 +3776,16 @@ mod inventory {
     }
 
     impl Walks {
-        // Seed the completed revision that a future grouped writer will
-        // leave behind. Keep the actual session and accepted batch ledger.
         async fn revision(&mut self, id: ScanSessionId) {
-            self.finish(id).await;
-            let id = i64::try_from(id.0).unwrap();
-            sqlx::query(
-                "INSERT OR IGNORE INTO inventory_groups
-                 SELECT scan_session_id,provider_relative_locator,'[]' FROM scan_observations
-                 WHERE scan_session_id=?",
-            )
-            .bind(id)
-            .execute(self.tx.raw_conn())
-            .await
-            .unwrap();
-            sqlx::query("UPDATE inventory_entries SET membership_session_id=CASE WHEN last_session_id=?1 THEN ?1 END")
-                .bind(id).execute(self.tx.raw_conn()).await.unwrap();
-        }
-
-        async fn hold_film(&mut self) {
-            sqlx::query("UPDATE inventory_entries SET verified_at=NULL,withheld_location_id=? WHERE provider_relative_locator='film.mkv'")
-                .bind(self.location).execute(self.tx.raw_conn()).await.unwrap();
+            let count: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM inventory_groups WHERE session_id=?")
+                    .bind(revision_id(id))
+                    .fetch_one(self.tx.raw_conn())
+                    .await
+                    .unwrap();
+            self.publish(id, u64::try_from(count).unwrap())
+                .await
+                .unwrap();
         }
 
         async fn clear_references(&mut self) {
@@ -3805,6 +3794,419 @@ mod inventory {
                 .await
                 .unwrap();
         }
+    }
+
+    impl Walks {
+        async fn counted(
+            &mut self,
+            prepared: crate::repo::scan::sessions::PreparedScanCompletion,
+            count: u64,
+        ) -> Result<(), VoomError> {
+            let result = self
+                .repo
+                .complete_scoped_in_tx(&mut self.tx, prepared, Some(count))
+                .await?;
+            assert!(result.retired_location_ids.is_empty());
+            Ok(())
+        }
+
+        async fn publish(&mut self, id: ScanSessionId, count: u64) -> Result<(), VoomError> {
+            let input = self.completion_input(id).await;
+            let prepared = self
+                .repo
+                .prepare_completion_in_tx(&mut self.tx, input)
+                .await?;
+            self.counted(prepared, count).await
+        }
+
+        async fn revisions(&mut self) -> Vec<(i64, String, i64)> {
+            sqlx::query_as(
+                "SELECT session_id,primary_locator,json_array_length(sidecars_json)
+                 FROM inventory_groups ORDER BY session_id,primary_locator",
+            )
+            .fetch_all(self.tx.raw_conn())
+            .await
+            .unwrap()
+        }
+
+        async fn current(&mut self) -> Vec<Option<i64>> {
+            sqlx::query_scalar(
+                "SELECT membership_session_id FROM inventory_entries ORDER BY provider_relative_locator",
+            )
+            .fetch_all(self.tx.raw_conn())
+            .await
+            .unwrap()
+        }
+    }
+
+    fn revision_id(id: ScanSessionId) -> i64 {
+        i64::try_from(id.0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn publication_coverage_requires_a_complete_bound_walk_and_explicit_tally() {
+        let mut w = Walks::new().await;
+        let legacy = w.start(ScanScope::Inventory).await;
+        assert!(matches!(
+            w.publish(legacy, 0).await,
+            Err(VoomError::Conflict(_))
+        ));
+        w.finish(legacy).await;
+        let files = (0..257)
+            .map(|i| observation(&format!("{i:03}.mkv")))
+            .collect();
+        let id = w.grouped(files).await;
+        let prepared = w.prepare(id).await;
+        assert!(matches!(
+            w.repo.complete_in_tx(&mut w.tx, prepared).await,
+            Err(VoomError::Conflict(_))
+        ));
+        let mut input = w.completion_input(id).await;
+        input.unread.push(film(1).provider_relative_locator);
+        let incomplete = w
+            .repo
+            .prepare_completion_in_tx(&mut w.tx, input)
+            .await
+            .unwrap();
+        assert!(matches!(
+            w.counted(incomplete, 0).await,
+            Err(VoomError::Conflict(_))
+        ));
+        assert!(matches!(
+            w.publish(id, 1).await,
+            Err(VoomError::Conflict(_))
+        ));
+        assert!(w.revisions().await.is_empty());
+        w.publish(id, 0).await.unwrap();
+        assert_eq!(w.current().await, vec![Some(revision_id(id)); 257]);
+        assert_eq!(w.revisions().await.len(), 257);
+        w.legacy(film(1), false).await;
+        assert!(w.current().await.iter().all(Option::is_none));
+        assert_eq!(w.revisions().await.len(), 257);
+    }
+
+    #[tokio::test]
+    async fn publication_coverage_cannot_use_a_preparation_that_predates_a_page() {
+        for count in [0, 1] {
+            let mut w = Walks::new().await;
+            let id = w.grouped(vec![film(1)]).await;
+            let stale = w.prepare(id).await;
+            w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
+            assert!(matches!(
+                w.counted(stale, count).await,
+                Err(VoomError::Conflict(_))
+            ));
+            assert_eq!(w.current().await, [None]);
+            w.publish(id, 1).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn publication_overlap_rejects_sidecar_and_singleton_collisions() {
+        for (other, shared) in [("C/film.en.mkv", true), ("B/film.en.srt", false)] {
+            let mut w = Walks::new().await;
+            let id = w.grouped(vec![film(1), observation(other)]).await;
+            let mut groups = vec![subtitled("film.mkv")];
+            if shared {
+                groups.push(subtitled(other));
+            }
+            w.stage(id, &groups).await.unwrap();
+            let result = w.publish(id, u64::try_from(groups.len()).unwrap()).await;
+            assert!(matches!(result, Err(VoomError::Conflict(_))), "{result:?}");
+            assert_eq!(w.current().await, [None, None]);
+            assert_eq!(w.revisions().await.len(), groups.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn publication_damage_precedes_overlap_and_both_requested_counts() {
+        for damage in [
+            "UPDATE inventory_groups SET sidecars_json=json_set(sidecars_json,
+                '$[0].provider_relative_locator','C.mkv') WHERE session_id=1 AND primary_locator='film.mkv'",
+            "UPDATE inventory_entries SET membership_session_id=NULL WHERE provider_relative_locator='C.mkv'",
+            "UPDATE inventory_entries SET membership_session_id=2 WHERE provider_relative_locator='film.mkv'",
+            "DELETE FROM inventory_groups WHERE session_id=1 AND primary_locator='C.mkv'",
+            "UPDATE inventory_groups SET sidecars_json='[]' WHERE session_id=2",
+            "UPDATE inventory_groups SET sidecars_json=json_set(sidecars_json,'$[0].obsolete',1) WHERE session_id=2",
+            "UPDATE scan_sessions SET scoped_lease_id=NULL WHERE id=1",
+            "UPDATE inventory_entries SET withheld_location_id=NULL WHERE provider_relative_locator='film.mkv'",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let id = w.grouped(vec![film(1), observation("C.mkv")]).await;
+            w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
+            w.publish(id, 1).await.unwrap();
+            let next = w.grouped(vec![film(1), observation("B/film.en.srt")]).await;
+            w.stage(next, &[subtitled("film.mkv")]).await.unwrap();
+            w.rejects_completion(&pool, next, damage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn publication_atomic_even_if_success_fails_after_installing_singletons() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let id = w.grouped(vec![film(1), observation("old.mkv")]).await;
+        w.publish(id, 0).await.unwrap();
+        let next = w.grouped(vec![film(1), observation("x.mkv")]).await;
+        w.stage(next, &[subtitled("film.mkv")]).await.unwrap();
+        let groups = w.revisions().await;
+        w.tx.commit().await.unwrap();
+        let before = references(&pool).await;
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TEMP TRIGGER stop_success BEFORE UPDATE OF status ON scan_sessions
+             WHEN NEW.status='succeeded' BEGIN SELECT RAISE(ABORT,'stop after coverage'); END",
+        )
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        let error = w.publish(next, 1).await.unwrap_err();
+        assert!(error.to_string().contains("stop after coverage"), "{error}");
+        w.tx.commit().await.unwrap();
+        assert_eq!(references(&pool).await, before);
+        assert_eq!(
+            w.repo.get(next).await.unwrap().unwrap().status,
+            ScanSessionStatus::Running
+        );
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        assert_eq!(w.revisions().await, groups);
+    }
+
+    #[tokio::test]
+    async fn publication_proof_does_not_infer_a_singleton_from_legacy_listings() {
+        let mut w = Walks::new().await;
+        w.legacy(with_subtitle(), true).await;
+        w.legacy(film(1), false).await;
+        assert!(w.proof().await.0.is_some());
+        let id = w.grouped(vec![film(1)]).await;
+        w.publish(id, 0).await.unwrap();
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        w.legacy(film(1), false).await;
+    }
+
+    #[tokio::test]
+    async fn publication_direct_evidence_must_cover_each_distinct_member_once() {
+        for duplicate in [false, true] {
+            let mut w = Walks::new().await;
+            let mut group = subtitled("film.mkv");
+            group
+                .sidecars
+                .push(member("B/film.fr.srt", Some("external_subtitle")));
+            let id = w.grouped(vec![film(1)]).await;
+            w.stage(id, std::slice::from_ref(&group)).await.unwrap();
+            w.publish(id, 1).await.unwrap();
+            let mut direct = with_subtitle();
+            let members = &mut direct.evidence.as_mut().unwrap().sidecars;
+            let mut second = members[0].clone();
+            if !duplicate {
+                second.provider_relative_locator = "B/film.fr.srt".to_owned();
+            }
+            members.insert(0, second);
+            w.legacy(direct, true).await;
+            let proof = w.proof().await;
+            assert!(proof.0.is_some());
+            let next = w.grouped(vec![film(1)]).await;
+            w.stage(next, &[group]).await.unwrap();
+            w.publish(next, 1).await.unwrap();
+            assert_eq!(
+                w.proof().await,
+                if duplicate {
+                    (None, Some(w.location))
+                } else {
+                    proof
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn publication_eligibility_tracks_completion_time_changes_and_moves() {
+        let mut w = Walks::new().await;
+        w.selected().await;
+        let proof = w.proof().await;
+        let first = w.grouped(vec![film(1)]).await;
+        w.publish(first, 0).await.unwrap();
+        assert_eq!(w.proof().await, proof);
+
+        let mut group = subtitled("film.mkv");
+        let added = w.grouped(vec![film(1)]).await;
+        w.stage(added, std::slice::from_ref(&group)).await.unwrap();
+        w.publish(added, 1).await.unwrap();
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        // A subsequent direct publication with those members supplies real proof.
+        w.legacy(with_subtitle(), true).await;
+        let verified = w.proof().await;
+        assert!(verified.0.is_some());
+        group.sidecars[0].modified_at = "1970-01-01T01:00:00+01:00".to_owned();
+        let same = w.grouped(vec![film(1)]).await;
+        w.stage(same, std::slice::from_ref(&group)).await.unwrap();
+        w.publish(same, 1).await.unwrap();
+        assert_eq!(w.proof().await, verified);
+
+        group.sidecars[0].modified_at = "1970-01-01T00:00:00.000000001Z".to_owned();
+        let changed = w.grouped(vec![film(1)]).await;
+        w.stage(changed, &[group]).await.unwrap();
+        w.publish(changed, 1).await.unwrap();
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        w.move_film("away.mkv").await;
+        let removed = w.grouped(vec![film(1)]).await;
+        w.publish(removed, 0).await.unwrap();
+        assert_eq!(w.proof().await, (None, None));
+        let empty = w.grouped(vec![]).await;
+        w.publish(empty, 0).await.unwrap();
+        assert_eq!(w.current().await, [None]);
+        let back = w.grouped(vec![film(1)]).await;
+        w.publish(back, 0).await.unwrap();
+        assert_eq!(w.proof().await, (None, None));
+        let live: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM file_locations WHERE retired_at IS NULL")
+                .fetch_one(w.tx.raw_conn())
+                .await
+                .unwrap();
+        assert_eq!(live, 1);
+    }
+
+    #[tokio::test]
+    async fn publication_reassignment_preserves_history_and_ignores_interrupted_staging() {
+        let mut w = Walks::new().await;
+        let other = "C/film.en.mkv";
+        let files = || vec![film(1), observation(other)];
+        let first = w.grouped(files()).await;
+        w.stage(first, &[subtitled("film.mkv")]).await.unwrap();
+        w.publish(first, 1).await.unwrap();
+        let alias = w.alias(other).await;
+        let direct = w.start(ScanScope::Full).await;
+        let other_file = ScanObservation {
+            evidence: full(1).evidence,
+            ..observation(other)
+        };
+        w.record(direct, vec![with_subtitle(), other_file], true)
+            .await
+            .unwrap();
+        w.finish(direct).await;
+        let partial = w.grouped(files()).await;
+        w.stage(partial, &[subtitled(other)]).await.unwrap();
+        w.interrupt(partial).await;
+        assert!(w.proof().await.0.is_some());
+        let next = w.grouped(files()).await;
+        w.stage(next, &[subtitled(other)]).await.unwrap();
+        assert_eq!(w.current().await, [Some(revision_id(first)); 2]);
+        let verified: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM inventory_entries WHERE verified_at IS NOT NULL",
+        )
+        .fetch_one(w.tx.raw_conn())
+        .await
+        .unwrap();
+        assert_eq!(verified, 2);
+        w.publish(next, 1).await.unwrap();
+        assert_eq!(w.current().await, [Some(revision_id(next)); 2]);
+        let holds: Vec<(Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT verified_at,withheld_location_id FROM inventory_entries ORDER BY provider_relative_locator",
+        ).fetch_all(w.tx.raw_conn()).await.unwrap();
+        assert_eq!(holds, [(None, Some(alias)), (None, Some(w.location))]);
+        assert_eq!(
+            w.revisions().await,
+            [
+                (revision_id(first), other.to_owned(), 0),
+                (revision_id(first), "film.mkv".to_owned(), 1),
+                (revision_id(partial), other.to_owned(), 1),
+                (revision_id(next), other.to_owned(), 1),
+                (revision_id(next), "film.mkv".to_owned(), 0),
+            ]
+        );
+        let again = w.grouped(files()).await;
+        w.stage(again, &[subtitled(other)]).await.unwrap();
+        w.publish(again, 1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn publication_singletons_must_be_readable_as_completed_groups() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let id = w.grouped(vec![observation("A/.VOOM-HELD/film.mkv")]).await;
+        w.tx.commit().await.unwrap();
+        let before = references(&pool).await;
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        w.assert_rejection(&pool, id, "held singleton", before)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn publication_cannot_restore_a_protected_replacement() {
+        let mut w = Walks::new().await;
+        w.legacy(full(2), false).await;
+        for _ in 0..2 {
+            let next = w.grouped(vec![film(2)]).await;
+            w.publish(next, 0).await.unwrap();
+            assert_eq!(w.proof().await, (None, Some(w.location)));
+        }
+    }
+
+    #[tokio::test]
+    async fn publication_rechecks_authority_and_same_count_replacements() {
+        for (damage, count) in [
+            ("UPDATE scan_sessions SET scoped_lease_id=NULL", 1),
+            ("UPDATE scan_sessions SET root_epoch=2", 1),
+            ("UPDATE inventory_groups SET sidecars_json='[]'", 1),
+            ("UPDATE inventory_groups SET sidecars_json='[]'", 0),
+            (
+                "UPDATE inventory_groups SET sidecars_json=json_set(sidecars_json,'$[0].provider_relative_locator','B.mkv')",
+                1,
+            ),
+        ] {
+            let mut w = Walks::new().await;
+            let id = w.grouped(vec![film(1), observation("B.mkv")]).await;
+            w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
+            let stale = w.prepare(id).await;
+            sqlx::query(damage).execute(w.tx.raw_conn()).await.unwrap();
+            let result = w.counted(stale, count).await;
+            if damage.contains("B.mkv") {
+                assert!(matches!(result, Err(VoomError::Conflict(_))), "{result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(VoomError::Database { .. })),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(w.current().await, [None, None]);
+        }
+    }
+
+    #[tokio::test]
+    async fn publication_checks_a_shared_revision_once() {
+        async fn work(count: usize) -> usize {
+            let mut w = Walks::new().await;
+            let files: Vec<_> = (0..count)
+                .map(|n| observation(&format!("{n}.mkv")))
+                .collect();
+            let prior = w.grouped(files.clone()).await;
+            w.publish(prior, 0).await.unwrap();
+            let next = w.grouped(files).await;
+            for start in (0..count).step_by(256) {
+                let groups: Vec<_> = (start..(start + 256).min(count))
+                    .map(|n| changed_group(&format!("{n}.mkv")))
+                    .collect();
+                w.stage(next, &groups).await.unwrap();
+            }
+            let calls = w.count_steps().await;
+            w.publish(next, u64::try_from(count).unwrap())
+                .await
+                .unwrap();
+            calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        // Four times the entries and staged groups must not multiply
+        // work by both dimensions on the same writer.
+        let small = work(128).await;
+        let large = work(512).await;
+        assert!(large < small * 7, "thousands of steps: {small} -> {large}");
     }
 
     #[tokio::test]
@@ -3871,9 +4273,6 @@ mod inventory {
                 let id = w.grouped(files).await;
                 w.stage(id, &[subtitled(target)]).await.unwrap();
                 w.revision(id).await;
-                if !sibling_only {
-                    w.hold_film().await;
-                }
             }
             if sibling_only {
                 // The new verification ends the film's history. Only the
@@ -3975,7 +4374,6 @@ mod inventory {
                 let id = w.grouped(vec![film(1)]).await;
                 w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
                 w.revision(id).await;
-                w.hold_film().await;
             }
             let empty = w.grouped(vec![]).await;
             // The hold at walk two is inherited. A damaged predecessor
@@ -3996,7 +4394,6 @@ mod inventory {
             let first = w.grouped(vec![film(1)]).await;
             w.stage(first, &[subtitled("film.mkv")]).await.unwrap();
             w.revision(first).await;
-            w.hold_film().await;
             // Clearing the current reference leaves the inherited hold.
             w.legacy(film(1), false).await;
             w.clear_references().await;
@@ -4032,7 +4429,6 @@ mod inventory {
             let id = w.grouped(vec![film(1), observation("C.mkv")]).await;
             w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
             w.revision(id).await;
-            w.hold_film().await;
         }
         let empty = w.grouped(vec![]).await;
         w.prepare(empty).await;
@@ -4054,7 +4450,6 @@ mod inventory {
             let id = w.grouped(vec![film(1)]).await;
             w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
             w.revision(id).await;
-            w.hold_film().await;
         }
         let empty = w.grouped(vec![]).await;
         w.prepare(empty).await;
@@ -4101,7 +4496,6 @@ mod inventory {
             let second = w.grouped(vec![film(1)]).await;
             w.stage(second, &[subtitled("film.mkv")]).await.unwrap();
             w.revision(second).await;
-            w.hold_film().await;
             let empty = w.grouped(vec![]).await;
             w.prepare(empty).await;
             w.rejects_completion(&pool, empty, damage).await;
@@ -4437,7 +4831,6 @@ mod inventory {
         let next = w.grouped(vec![film(1)]).await;
         w.stage(next, &[subtitled("film.mkv")]).await.unwrap();
         w.revision(next).await;
-        w.hold_film().await;
         let empty = w.start(ScanScope::Inventory).await;
         w.prepare(empty).await;
         w.rejects_completion(
@@ -4502,7 +4895,6 @@ mod inventory {
         let first = w.grouped(vec![film(1)]).await;
         w.stage(first, std::slice::from_ref(&group)).await.unwrap();
         w.revision(first).await;
-        w.hold_film().await;
 
         let mut direct = with_subtitle();
         let members = &mut direct.evidence.as_mut().unwrap().sidecars;
@@ -4643,11 +5035,9 @@ mod inventory {
                 let first = w.grouped(vec![film(1)]).await;
                 w.stage(first, &[subtitled("film.mkv")]).await.unwrap();
                 w.revision(first).await;
-                w.hold_film().await;
             }
             let id = w.grouped(vec![film(1)]).await;
             w.revision(id).await;
-            w.hold_film().await;
             let empty = w.start(ScanScope::Inventory).await;
             w.prepare(empty).await;
             w.rejects_completion(
@@ -4704,7 +5094,6 @@ mod inventory {
             let id = w.grouped(vec![film(1)]).await;
             w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
             w.revision(id).await;
-            w.hold_film().await;
             if stages == 2 {
                 let cancelled = w
                     .repo
@@ -4739,7 +5128,6 @@ mod inventory {
         let next = w.grouped(vec![film(1)]).await;
         w.stage(next, &[subtitled("film.mkv")]).await.unwrap();
         w.revision(next).await;
-        w.hold_film().await;
         let empty = w.start(ScanScope::Inventory).await;
         w.prepare(empty).await;
         w.rejects_completion(
@@ -4758,7 +5146,6 @@ mod inventory {
         w.legacy(with_subtitle(), true).await;
         let id = w.grouped(vec![film(1)]).await;
         w.revision(id).await;
-        w.hold_film().await;
         let empty = w.start(ScanScope::Inventory).await;
         w.prepare(empty).await;
         w.rejects_completion(
@@ -4785,7 +5172,6 @@ mod inventory {
             let changed = w.grouped(vec![film(1)]).await;
             w.stage(changed, &[subtitled("film.mkv")]).await.unwrap();
             w.revision(changed).await;
-            w.hold_film().await;
             if damage.contains("membership_session_id") {
                 // A later verification leaves the completed group current.
                 w.selected().await;
