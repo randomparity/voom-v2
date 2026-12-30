@@ -248,6 +248,15 @@ fn inventory_hold_path_primary_pair_searches_timed_aliases_by_deadline() {
             );
         }
         index.finish();
+        // Excluding one asset needs only two choices per deadline.
+        for node in &index.nodes {
+            for group in node.shared.values() {
+                for (_, choices) in &group.late.0 {
+                    assert!(choices.len() <= 2);
+                    assert!(choices.len() != 2 || choices[0].asset != choices[1].asset);
+                }
+            }
+        }
         for (by, end) in [(13, 55), (12, 51), (10, 55), (26, 50)] {
             index.eligible.insert(
                 film,
@@ -400,6 +409,53 @@ pub(super) fn count_allocation() {
 }
 
 #[test]
+fn inventory_hold_path_primary_pair_proves_an_earlier_occupant_can_survive() {
+    let film = FileLocationId(1);
+    let alias = FileLocationId(2);
+    let primary = FileLocationId(3);
+    for n in [16, 128, 1024] {
+        let mut starts = Starts {
+            ordered: vec![Some(film); n],
+            ..Starts::default()
+        };
+        starts.ordered[n - 1] = Some(alias);
+        starts.high.clone_from(&starts.ordered);
+        starts.witnessed.insert(alias, vec![n - 1]);
+        let mut index = Primaries::default();
+        for (i, &mark) in starts.ordered.iter().enumerate() {
+            starts.marks.insert((mark, i));
+            index.scans.insert(ScanSessionId(i as u64), i);
+        }
+        index.index_starts(&starts.ordered);
+        index.assets.insert(alias, FileAssetId(1));
+        index.assets.insert(primary, FileAssetId(2));
+        let address = Address {
+            entry: None,
+            locations: vec![
+                starts.candidate(alias, 0, None, None),
+                starts.candidate(primary, 2, None, None),
+            ],
+        };
+        address.index(&mut index, &mut Renames::default()).unwrap();
+        index.finish();
+        for pos in 0..n {
+            let q = PrimaryLookup {
+                entry: InventoryEntryId(1),
+                id: film,
+                asset: FileAssetId(1),
+                pos,
+                replacement: None,
+            };
+            // Allocation at the writer need not precede its own start.
+            let direct = starts.ordered[pos + 1..].iter().all(|&m| m >= Some(alias));
+            NODES.set(0);
+            assert_eq!(index.fits(q, &HeldAddress::Free, None), direct);
+            assert!(NODES.get() <= n.ilog2() as usize + 2);
+        }
+    }
+}
+
+#[test]
 fn inventory_hold_path_primary_pair_bounds_destination_allocations() {
     let entry = InventoryEntryId(1);
     let site = Site::Unlisted(FileLocationId(1));
@@ -475,140 +531,6 @@ fn inventory_hold_path_primary_pair_bounds_destination_allocations() {
                 assert_eq!(index.fits(q, &held, None), asset == 2 || end < pos + 9);
                 assert!((1..=3).contains(&ALLOCATIONS.get()));
                 assert!(NODES.get() <= 4 * (n.ilog2() as usize + 2));
-            }
-        }
-    }
-}
-
-#[test]
-fn inventory_hold_path_primary_pair_keeps_an_unpinned_rename() {
-    let film = FileLocationId(0);
-    let entry = InventoryEntryId(1);
-    let other = InventoryEntryId(2);
-    let mut index = Primaries::default();
-    for pos in 0..8 {
-        index.scans.insert(ScanSessionId(pos as u64), pos);
-    }
-    index.index_starts(&[Some(FileLocationId(1024)); 8]);
-    index.sites.insert(film, Site::Listed(other));
-    let free = Arc::new(Occupancy {
-        occupied: BTreeMap::new(),
-        visits: VisitWindows::default(),
-    });
-    let address = HeldAddress::Rename(Some(other), None, free);
-    for pinned in 1..=4 {
-        index.nodes.clear();
-        index.index_starts(&[Some(FileLocationId(1024)); 8]);
-        for i in 1..=1024 {
-            let id = FileLocationId(i);
-            index.sites.insert(id, Site::Listed(entry));
-            index.assets.insert(id, FileAssetId(i % 2));
-            if i == pinned {
-                index.pin(PinnedVisit {
-                    movement: WaitingMove::Rename,
-                    paid: None,
-                    id,
-                    range: 0..8,
-                    entry: other,
-                    seen: 0,
-                    last: None,
-                });
-            } else {
-                index.offer(0..8, id, Arrival::Rename, None);
-            }
-        }
-        index.finish();
-        for asset in [0, 1] {
-            for limit in 1..=7 {
-                let q = PrimaryLookup {
-                    entry,
-                    id: film,
-                    asset: FileAssetId(asset),
-                    pos: 1,
-                    replacement: Some(FileLocationId(limit)),
-                };
-                let expected = (1..limit).any(|i| i % 2 != asset && i != pinned);
-                NODES.set(0);
-                assert_eq!(index.fits(q, &address, None), expected);
-                assert!(NODES.get() <= 16);
-            }
-        }
-    }
-}
-
-#[test]
-fn inventory_hold_path_primary_pair_prices_late_returns_before_indexing() {
-    let n = 16;
-    let film = FileLocationId(0);
-    let entry = InventoryEntryId(0);
-    for count in [1_u64, 64, 1024] {
-        for (spare, at_start) in [(false, true), (false, false), (true, true), (true, false)] {
-            let mut index = Primaries::default();
-            for pos in 0..n {
-                index.scans.insert(ScanSessionId(pos as u64), pos);
-            }
-            index.index_starts(&vec![Some(FileLocationId(count)); n]);
-            let mut destination = Address {
-                entry: Some(entry),
-                ..Address::default()
-            };
-            let mut raw = Vec::new();
-            for i in 1..=count {
-                let id = FileLocationId(i);
-                let site = InventoryEntryId(i);
-                let moves = 2 + u64::from(spare && i == count);
-                let exclusion = 10 + (i % 3) as usize;
-                let last = Endpoint(4, Phase::Start);
-                let displacement = if i == count && count > 1 && !spare {
-                    9
-                } else if at_start {
-                    0
-                } else {
-                    6
-                };
-                let at = Endpoint(displacement, Phase::Start);
-                index.addresses.insert(
-                    Site::Listed(site),
-                    Arc::new(Occupancy {
-                        occupied: BTreeMap::from([(at, (at, FileLocationId(count + i)))]),
-                        visits: VisitWindows::default(),
-                    }),
-                );
-                index.assets.insert(id, FileAssetId(i));
-                index.fresh.insert(id, vec![(0, site)]);
-                let mut c = Candidate::new(id, 0, exclusion, moves, None);
-                c.last = Some(last);
-                c.window = Some((last, n));
-                c.offer(0..exclusion, moves);
-                destination.locations.push(c);
-                raw.push((id, moves, exclusion, displacement));
-            }
-            let mut renames = Renames::default();
-            destination.index(&mut index, &mut renames).unwrap();
-            renames.resolve(&mut index, &vec![Some(FileLocationId(count)); n]);
-            index.finish();
-            for pos in [1, 7] {
-                for released in 9..=13 {
-                    for limit in [count, count + 1] {
-                        let direct = raw.iter().any(|&(id, moves, exclusion, displacement)| {
-                            let trip = released >= exclusion;
-                            let cost = 1 + u64::from(trip) + u64::from(displacement <= 4.max(pos));
-                            id.0 < limit && cost <= moves
-                        });
-                        let q = PrimaryLookup {
-                            entry,
-                            id: film,
-                            asset: FileAssetId(0),
-                            pos,
-                            replacement: Some(FileLocationId(limit)),
-                        };
-                        let held =
-                            HeldAddress::Fixed(Some(entry), Some(Endpoint(released, Phase::Start)));
-                        NODES.set(0);
-                        assert_eq!(index.fits(q, &held, None), direct);
-                        assert!(NODES.get() <= 6 + 5 * (count.ilog2() as usize + 2));
-                    }
-                }
             }
         }
     }
