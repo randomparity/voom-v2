@@ -174,8 +174,22 @@ earliest local start used by the history checks, if one exists.
 The latest successful inventory determines current references.
 A completed legacy inventory has no groups.
 
-#1451 owns interpretation of membership changes across mixed walks,
-including direct evidence, interrupted staging and shared batch checks.
+#1451 checks historical changes against the preceding completed
+inventory and intervening direct sightings. A change can explain a
+hold acquired at completion and rules out inherited verification.
+An interrupted stage must match its accepted observation even when
+a later scan has replaced that observation as the current source.
+It cannot establish membership. Check referenced batches together
+across direct, ordinary and interrupted sightings.
+
+- **Accept a direct sighting based on its path alone.** verified:
+  [#1391 finding 11.1](https://github.com/randomparity/voom-v2/issues/1391#issuecomment-8220999469)
+  identifies a full scan retaining inventory groups. Check the session
+  for a binding or surviving groups, including those on sibling paths.
+- **Keep separate batch checks.** verified:
+  [#1391 review 10](https://github.com/randomparity/voom-v2/issues/1391#issuecomment-8220480376)
+  identifies cumulative counts that contradict other sightings.
+
 #1450 owns publication of new groups, eligibility changes and
 compatibility. #1354 owns authenticated delivery.
 
