@@ -181,7 +181,9 @@ eligibility but only an inventory completion replaces that grouping.
 
 A change in sidecar facts withholds the live address at completion,
 after batch lookups. Check that origin when tracing later holds.
-A primary-only listing cannot prove an empty group.
+A primary-only listing cannot prove an empty group. Check the lease
+link and group coverage at each side of a comparison, even when a
+later legacy walk has cleared the current reference.
 
 - **Infer singletons on an absent tally.** verified: #1354 still owns
   delivery of associations. Protocol 18 can omit a sidecar from its

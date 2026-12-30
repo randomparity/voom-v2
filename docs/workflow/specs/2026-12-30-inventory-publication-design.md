@@ -60,7 +60,19 @@ with the current lookup result, possibly empty after a move. Neither
 operation creates verification.
 
 When following an earlier grouped listing through the hold history,
-reconstruct the same membership comparison. A change forces a lookup
+reconstruct the same membership comparison. Validate the source and
+its preceding successful inventory using the same rules before
+classifying a change. Check the lease reference against its own row,
+even if an intervening legacy inventory cleared current references.
+A historical lease need only exist. No group can belong to a legacy
+walk or an absent sighting. A grouped walk may stage a nonempty
+association for an observed primary. Only a running walk being
+completed may propose a singleton from an unstaged primary. Interrupted
+pages cannot supply a revision. A successful grouped walk requires a
+group for every observed primary, including explicit empty lists.
+Use a bounded index range for direct proof after a saved group.
+
+A change forces a lookup
 in the completion statement, after the batches. An unchanged set keeps
 the batch's existing alternatives. An interrupted session cannot
 supply this lookup. Retain the existing movement and corruption checks.
