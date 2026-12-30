@@ -540,6 +540,8 @@ const COMPLETION_SOURCES: &str = "
                    WHERE seen.scan_session_id=h.retired_by_scan_session_id
                      AND seen.provider_relative_locator=h.provider_relative_locator) AS held_seen,
            live.id AS live_id, live.epoch AS live_epoch,
+           live.legacy_kind IS NULL AND live.legacy_locator IS NULL
+               AND live.retired_by_scan_session_id IS NULL AS live_complete,
            v.size_bytes AS live_size, v.content_hash AS live_hash,
            EXISTS (SELECT 1 FROM scan_observations later
                CROSS JOIN scan_sessions root ON root.id=later.scan_session_id
@@ -4375,6 +4377,20 @@ impl History {
     }
 }
 
+// Unlike historical size inference, acquiring a hold requires a readable
+// version at the address now, including after a move.
+fn validate_new_hold(row: &sqlx::sqlite::SqliteRow) -> Result<(), VoomError> {
+    if let Some(id) = super::optional_file_location_id(row, "live_id")? {
+        if checked_u64(row, "live_complete")? != 1 {
+            return Err(VoomError::database(format!(
+                "invalid inventory hold address {id}"
+            )));
+        }
+        required_version_size(row, "live_size")?;
+    }
+    Ok(())
+}
+
 fn validate_source(
     row: &sqlx::sqlite::SqliteRow,
     entry: InventoryEntryId,
@@ -4395,6 +4411,7 @@ fn validate_source(
     let current = id == session.id;
     let changed = super::membership::changed(row, &observed, proof, current)?;
     if current && changed {
+        validate_new_hold(row)?;
         history.changed.push(entry);
     }
     // Only a historical change can explain an existing hold. The

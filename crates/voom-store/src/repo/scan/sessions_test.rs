@@ -3962,6 +3962,50 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn publication_checks_the_prospective_hold_even_after_a_move() {
+        for damage in [
+            MISSING_VERSION,
+            "UPDATE file_locations SET legacy_kind='historical'",
+            "UPDATE file_locations SET legacy_locator='legacy'",
+            "UPDATE file_locations SET retired_by_scan_session_id=999999",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.move_film("away.mkv").await;
+            w.move_film("film.mkv").await;
+            let id = w.grouped(vec![film(1)]).await;
+            w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
+            // Only the membership change would acquire this location.
+            assert_eq!(w.proof().await, (None, None));
+            w.prepare(id).await;
+            w.tx.commit().await.unwrap();
+            let affected = with_check_constraints_disabled(&pool, move |connection| {
+                Box::pin(async move {
+                    sqlx::query("PRAGMA foreign_keys = OFF")
+                        .execute(&mut *connection)
+                        .await?;
+                    sqlx::query(damage).execute(connection).await
+                })
+            })
+            .await
+            .unwrap();
+            assert_eq!(affected.rows_affected(), 1);
+            let before = references(&pool).await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            for count in [0, 1] {
+                let result = w.publish(id, count).await;
+                assert!(
+                    matches!(result, Err(VoomError::Database { .. })),
+                    "{damage}: {result:?}"
+                );
+            }
+            w.assert_rejection(&pool, id, damage, before).await;
+        }
+    }
+
+    #[tokio::test]
     async fn publication_atomic_even_if_success_fails_after_installing_singletons() {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;
