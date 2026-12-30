@@ -44,6 +44,17 @@ by locator and both session bounds. Reuse an entry's last interval only
 when a contained search cannot expose a different hit. Validate selected
 rows in pages. Check for surviving groups by session key.
 
+Before deciding whether a listing changed or deferring a comparison,
+collect the page's source IDs, preceding successes, immediate sightings
+and direct hits. Keep starts even when inheritance ends. Order their
+epochs and watermarks together in the existing paged history check.
+An interrupted stage can also appear only in the ledger. Include those
+starts in the same order check before accepting completion, keeping the
+ledger interval fixed. A surviving stage still requires a started
+session even if its start fields have disappeared. Ignore unstarted
+cancellations without evidence. Do not follow predecessor chains
+solely to collect starts.
+
 Share the ordered batch map across pages and deferred comparisons.
 Validate each sighting before deduplicating its batch. Check both
 neighbors within the session. Keep the completed ledger checks from

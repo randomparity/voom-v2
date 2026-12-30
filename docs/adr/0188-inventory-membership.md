@@ -180,7 +180,13 @@ hold acquired at completion and rules out inherited verification.
 An interrupted stage must match its accepted observation even when
 a later scan has replaced that observation as the current source.
 It cannot establish membership. Check referenced batches together
-across direct, ordinary and interrupted sightings.
+across direct, ordinary and interrupted sightings. Order the starts
+used by a comparison even if a change ends inheritance.
+
+- **Order only the completed and direct sources.** verified:
+  [#1451 review 2](https://github.com/randomparity/voom-v2/issues/1451#issuecomment-8223668790)
+  shows how an interrupted sighting between them can hide an epoch
+  reversal.
 
 - **Accept a direct sighting based on its path alone.** verified:
   [#1391 finding 11.1](https://github.com/randomparity/voom-v2/issues/1391#issuecomment-8220999469)
