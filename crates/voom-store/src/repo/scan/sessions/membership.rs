@@ -647,13 +647,13 @@ fn superseded() -> VoomError {
 }
 
 impl SqliteScanSessionRepo {
-    /// Check the selected group only, retaining older groups for historical inspection.
+    /// Return the selected group and the indexed sighting that supports it.
     pub async fn pinned_group_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         session: &ScanSession,
         revision: ScanSessionId,
-    ) -> Result<InventoryGroup, VoomError> {
+    ) -> Result<(InventoryGroup, ScanSessionId), VoomError> {
         let ScanScope::Verify(path) = &session.scope else {
             return Err(VoomError::database(
                 "group requested for a non-verification scan",
@@ -700,16 +700,40 @@ impl SqliteScanSessionRepo {
         {
             return Err(superseded());
         }
-        Ok(group)
+        Ok((group, item.last_session_id))
     }
 
     pub async fn pin_membership_in_tx(
+        &self,
         tx: &mut StoreTx<'_>,
         session: &ScanSession,
         revision: ScanSessionId,
+        last_sighting: ScanSessionId,
         ticket: TicketId,
         digest: &[u8; 32],
     ) -> Result<(), VoomError> {
+        // An eligible sighting after the inventory is a verification of
+        // that revision. Its pin must agree even for a valid empty group.
+        if last_sighting != revision {
+            let invalid =
+                || VoomError::database("indexed verification contradicts inventory group");
+            let prior = self
+                .mutation_session_in_tx(tx, last_sighting)
+                .await?
+                .ok_or_else(invalid)?;
+            let pin = Self::verification_pin_in_tx(tx, &prior)
+                .await?
+                .ok_or_else(invalid)?;
+            if prior.scope != session.scope
+                || prior.storage_root_id != session.storage_root_id
+                || prior.owner_node_id != session.owner_node_id
+                || prior.root_epoch != session.root_epoch
+                || pin.inventory_session_id != revision
+                || &pin.digest != digest
+            {
+                return Err(invalid());
+            }
+        }
         sqlx::query(
             "INSERT INTO verification_membership(session_id,inventory_session_id,ticket_id,digest)
              VALUES(?,?,?,?)",

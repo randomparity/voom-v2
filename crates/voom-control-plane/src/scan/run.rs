@@ -190,7 +190,7 @@ impl ControlPlane {
                     "verification ticket differs from the pin",
                 ));
             }
-            let group = repo
+            let (group, _) = repo
                 .pinned_group_in_tx(tx, session, pin.inventory_session_id)
                 .await?;
             if group_digest(pin.inventory_session_id, &group)? != pin.digest {
@@ -324,14 +324,14 @@ impl ControlPlane {
             .create_scan_ticket_in_tx(&mut tx, &session, &effective.root, now)
             .await?;
         if let Some(revision) = membership_session_id {
-            let group = self
-                .scan_session_repo()
-                .pinned_group_in_tx(&mut tx, &session, revision)
-                .await?;
-            SqliteScanSessionRepo::pin_membership_in_tx(
+            let repo = self.scan_session_repo();
+            let (group, last_sighting) =
+                repo.pinned_group_in_tx(&mut tx, &session, revision).await?;
+            repo.pin_membership_in_tx(
                 &mut tx,
                 &session,
                 revision,
+                last_sighting,
                 ticket.id,
                 &group_digest(revision, &group)?,
             )
