@@ -3085,6 +3085,8 @@ thread_local! {
     static PRIMARY_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static ASSIGNMENT_GROUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static ASSIGNMENT_EDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static INDEX_TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static INDEX_DEFERRALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OMISSION_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SIDECAR_PAGES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     pub(super) static ASSIGNMENT_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -4559,6 +4561,75 @@ mod inventory {
              WHERE scan_session_id=1 AND sequence IN (1,2)",
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_index_reports_overlapping_batches_before_any_trial() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let source = w.start(ScanScope::Inventory).await;
+        w.record(
+            source,
+            vec![film(1), observation("b"), observation("c")],
+            false,
+        )
+        .await
+        .unwrap();
+        for path in ["d", "e", "f", "g"] {
+            w.record(source, vec![observation(path)], false)
+                .await
+                .unwrap();
+        }
+        w.finish(source).await;
+        // Direct publications leave only batches 0 and 2 referenced.
+        let newer = w.start(ScanScope::Full).await;
+        let direct = ["d", "f", "g"].map(|path| ScanObservation {
+            provider_relative_locator: observation(path).provider_relative_locator,
+            ..full(1)
+        });
+        w.record(newer, direct.into(), true).await.unwrap();
+        w.interrupt(newer).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        w.tx.commit().await.unwrap();
+        remove_batch_update_guard(&pool).await;
+        sqlx::query(
+            "UPDATE scan_observation_batches
+                     SET cumulative_observation_count=cumulative_observation_count-2
+                     WHERE scan_session_id=1 AND sequence IN (1,2)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // This impossible same-size hold must not mask the bad gap.
+        sqlx::query(
+            "UPDATE inventory_entries SET withheld_location_id=?
+                     WHERE provider_relative_locator='film.mkv'",
+        )
+        .bind(w.location)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before = references(&pool).await;
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        INDEX_TRIALS.set(0);
+        let input = w.completion_input(id).await;
+        let err = w
+            .repo
+            .prepare_completion_in_tx(&mut w.tx, input)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string()
+                .contains("batch 2 has invalid predecessor relationship"),
+            "{err}"
+        );
+        w.assert_rejection(&pool, id, "overlapping batch references", before)
+            .await;
+        assert_eq!(INDEX_TRIALS.get(), 0);
     }
 
     #[tokio::test]
@@ -10445,5 +10516,548 @@ mod inventory {
         );
         w.assert_rejection(&pool, id, "reversed omission", before)
             .await;
+    }
+
+    impl Walks {
+        async fn unpublished_full(&mut self) {
+            let id = self.start(ScanScope::Full).await;
+            self.record(id, vec![film(2)], false).await.unwrap();
+            self.finish(id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_index_matching_unpublished_full_clears_verification() {
+        let mut w = Walks::new().await;
+        w.selected().await;
+        let carry = w.start(ScanScope::Full).await;
+        w.record(carry, vec![film(1)], false).await.unwrap();
+        w.interrupt(carry).await;
+        assert_eq!(w.proof().await, (None, None));
+        w.omit(ScanScope::Inventory).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_index_omission_shared_batch_requires_an_index_in_both_page_orders() {
+        for (omitted, redirect) in [
+            ("film.mkv", false),
+            ("z.mkv", false),
+            ("film.mkv", true),
+            ("z.mkv", true),
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let other = w.alias("z.mkv").await;
+            let first = w.start(ScanScope::Full).await;
+            w.record(first, separated_listings(2), false).await.unwrap();
+            w.finish(first).await;
+            let inventory = w.start(ScanScope::Inventory).await;
+            let mut listings = separated_listings(1);
+            listings.retain(|o| o.provider_relative_locator.as_str() != omitted);
+            w.record(inventory, listings, false).await.unwrap();
+            w.finish(inventory).await;
+            let carry = w.start(ScanScope::Full).await;
+            w.record(carry, vec![observation(omitted)], false)
+                .await
+                .unwrap();
+            w.interrupt(carry).await;
+            // Even the padding must have moved on. Only the equal-size
+            // hold on the other page forces the older batch to be indexed.
+            let remaining: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM inventory_entries WHERE last_session_id=?",
+            )
+            .bind(i64::try_from(first.0).unwrap())
+            .fetch_one(w.tx.raw_conn())
+            .await
+            .unwrap();
+            assert_eq!(remaining, 0);
+            let actual: Vec<i64> = sqlx::query_scalar(
+                "SELECT withheld_location_id FROM inventory_entries
+                 WHERE withheld_location_id IS NOT NULL ORDER BY id",
+            )
+            .fetch_all(w.tx.raw_conn())
+            .await
+            .unwrap();
+            assert_eq!(actual, [w.location, other]);
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            let damage = if redirect {
+                let replacement = if omitted == "film.mkv" {
+                    other
+                } else {
+                    w.location
+                };
+                format!("UPDATE inventory_entries SET withheld_location_id={replacement}")
+            } else {
+                LOST_HOLD.to_owned()
+            };
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!("{damage} WHERE provider_relative_locator='{omitted}'"),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_index_omission_shared_batch_allows_two_unindexed_paths() {
+        let mut w = Walks::new().await;
+        w.alias("z.mkv").await;
+        let first = w.start(ScanScope::Full).await;
+        w.repo
+            .accepted_batch_in_tx(&mut w.tx, batch(first, 0, 'a', separated_listings(2)))
+            .await
+            .unwrap();
+        w.finish(first).await;
+        let inventory = w.start(ScanScope::Inventory).await;
+        let mut listings = separated_listings(1);
+        listings.remove(0);
+        w.record(inventory, listings, false).await.unwrap();
+        w.finish(inventory).await;
+        w.unpublished_full().await;
+        assert_eq!(w.proof().await, (None, None));
+        w.omit(ScanScope::Inventory).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_index_omission_legacy_prefix_can_precede_a_later_acquisition() {
+        let (pool, db) = fresh_pool().await;
+        remove_batch_update_guard(&pool).await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let first = w.start(ScanScope::Full).await;
+        w.repo
+            .accepted_batch_in_tx(&mut w.tx, batch(first, 0, 'a', vec![full(1)]))
+            .await
+            .unwrap();
+        w.finish(first).await;
+        // The old batch could never have populated the index.
+        sqlx::query("UPDATE scan_observation_batches SET published_at_acceptance=0")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        w.unpublished_full().await;
+        w.retire(w.location).await;
+        let omission = w.start(ScanScope::Full).await;
+        let delivery = w.alias("film.mkv").await;
+        w.finish(omission).await;
+        let carry = w.start(ScanScope::Full).await;
+        w.record(carry, vec![film(2)], false).await.unwrap();
+        w.interrupt(carry).await;
+        assert_eq!(w.proof().await, (None, Some(delivery)));
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        let old = w.location;
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!("UPDATE inventory_entries SET withheld_location_id={old}"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_index_omission_cannot_acquire_one_id_twice_across_pages() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.alias("z.mkv").await;
+        let first = w.start(ScanScope::Inventory).await;
+        w.record(first, separated_listings(1), false).await.unwrap();
+        w.finish(first).await;
+        w.omit(ScanScope::Inventory).await;
+        sqlx::query(
+            "UPDATE file_locations SET epoch=epoch+4,
+            provider_relative_locator='away-' || provider_relative_locator",
+        )
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        let carry = w.start(ScanScope::Full).await;
+        w.record(carry, vec![observation("z.mkv")], false)
+            .await
+            .unwrap();
+        w.interrupt(carry).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        let location = w.location;
+        w.rejects_completion(&pool, id,
+            &format!("UPDATE inventory_entries SET withheld_location_id={location} WHERE provider_relative_locator='z.mkv'")
+        ).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_index_omission_uses_the_origin_before_a_later_unpublished_full() {
+        for selected in [true, false] {
+            let mut w = Walks::new().await;
+            if selected {
+                w.selected().await;
+            } else {
+                // After the next full sighting, this older source has no
+                // independent index witness. A hold can still prove it.
+                w.legacy(full(1), true).await;
+            }
+            let omission = w.start(ScanScope::Full).await;
+            w.retire(w.location).await;
+            let d = w.alias("film.mkv").await;
+            w.finish(omission).await;
+            assert_eq!(w.proof().await, (None, Some(d)));
+            w.retire(d).await;
+            let e = w.alias("film.mkv").await;
+            w.unpublished_full().await;
+            // E was present by the second full start. D was held by the
+            // earlier omission. The unpublished sighting cannot transfer it.
+            assert_eq!(w.proof().await, (None, Some(d)));
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            w.finish(id).await;
+            assert_eq!(w.proof().await, (None, Some(e)));
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_index_unread_cannot_inherit_an_impossible_first_lookup() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(film(1), false).await;
+        w.skip_film().await;
+        sqlx::query("UPDATE file_locations SET epoch=epoch+1, provider_relative_locator='z.mkv'")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let mut z = observation("z.mkv");
+        z.size_bytes = 2;
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, vec![film(1), z], false).await.unwrap();
+        w.prepare(id).await;
+        let location = w.location;
+        // Either the full walk skipped film and it inherited no hold,
+        // or the batch needed two separate fresh acquisitions.
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!(
+                "UPDATE inventory_entries SET withheld_location_id={location}
+             WHERE provider_relative_locator='film.mkv'"
+            ),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_index_omission_can_break_an_older_verified_listing_chain() {
+        let mut w = Walks::new().await;
+        w.selected().await;
+        w.legacy(film(1), false).await;
+        w.retire(w.location).await;
+        w.omit(ScanScope::Full).await;
+        let replacement = w.alias("film.mkv").await;
+        w.legacy(film(1), false).await;
+        assert_eq!(w.proof().await, (None, Some(replacement)));
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_index_unread_survivor_requires_inheritance_at_a_matching_listing() {
+        for verified in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            if verified {
+                w.selected().await;
+            } else {
+                w.legacy(film(1), false).await;
+            }
+            w.skip_film().await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.record(id, vec![film(1)], false).await.unwrap();
+            w.prepare(id).await;
+            // Retiring this sole occupant would have left a witness.
+            // A skipped path cannot turn a match into a reappearance.
+            let original = w.location;
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!(
+                    "UPDATE inventory_entries SET verified_at=NULL, withheld_location_id={original}"
+                ),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_index_inheritance_cannot_revive_a_cleared_hold() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(film(2), false).await;
+        w.selected().await;
+        w.legacy(film(1), false).await;
+        w.unpublished_full().await;
+        assert_eq!(w.proof().await, (None, None));
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        let location = w.location;
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!("UPDATE inventory_entries SET withheld_location_id={location}"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_index_later_witness_dates_a_cleared_hold_to_the_shared_batch() {
+        for reverse in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.retire(w.location).await;
+            let empty = w.start(ScanScope::Inventory).await;
+            let lower = w.alias("film.mkv").await;
+            let higher = w.alias("z.mkv").await;
+            let mut files = separated_listings(2);
+            if reverse {
+                files.reverse();
+            }
+            w.record(empty, files, false).await.unwrap();
+            w.finish(empty).await;
+            w.retire(higher).await;
+            let carry = w.start(ScanScope::Full).await;
+            w.record(carry, vec![film(2)], false).await.unwrap();
+            w.interrupt(carry).await;
+            w.retire(lower).await;
+            // Neither retirement is attributed. The higher z hold
+            // proves film had arrived by the batch, and the later
+            // start proves it was still there after that lookup.
+            assert_eq!(w.proof().await, (None, Some(lower)));
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!("{LOST_HOLD} WHERE provider_relative_locator='film.mkv'"),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_index_carried_id_dates_lower_delivery_before_empty_start() {
+        for (reverse, held, published) in [
+            (false, true, false),
+            (true, true, false),
+            (true, false, false),
+            (true, false, true),
+            (false, false, true),
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.retire(w.location).await;
+            let first = w.start(ScanScope::Full).await;
+            let mut files = separated_listings(2);
+            if reverse {
+                files.reverse();
+            }
+            w.record(first, files, false).await.unwrap();
+            w.finish(first).await;
+            w.omit(ScanScope::Inventory).await;
+            let empty = w.start(ScanScope::Inventory).await;
+            let mut carry_files = vec![film(2)];
+            let mut rest = separated_listings(1);
+            rest.remove(0);
+            if held {
+                w.alias("z.mkv").await;
+            } else {
+                w.alias("lower.mkv").await;
+                if !published {
+                    carry_files.push(observation("lower.mkv"));
+                }
+            }
+            let later = w.alias("film.mkv").await;
+            w.retire(later).await;
+            if !held {
+                w.alias("z.mkv").await;
+            }
+            w.record(empty, rest, false).await.unwrap();
+            w.interrupt(empty).await;
+            let carry = w.start(ScanScope::Full).await;
+            w.record(carry, carry_files, false).await.unwrap();
+            if published {
+                let lower = ScanObservation {
+                    evidence: full(1).evidence,
+                    ..observation("lower.mkv")
+                };
+                w.record(carry, vec![lower], true).await.unwrap();
+                let verified: bool = sqlx::query_scalar(
+                    "SELECT verified_at IS NOT NULL AND withheld_location_id IS NULL
+                     FROM inventory_entries WHERE provider_relative_locator='lower.mkv'",
+                )
+                .fetch_one(w.tx.raw_conn())
+                .await
+                .unwrap();
+                assert!(verified);
+            }
+            w.interrupt(carry).await;
+
+            // z's equal-size hold forces the full batch to be indexed.
+            // A carried film hold could only come from omission 2. A
+            // higher ID then proves the lower live location already
+            // existed at the empty start, even if it has no hold.
+            assert_eq!(w.proof().await, (None, None));
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!(
+                    "UPDATE inventory_entries SET withheld_location_id={later}
+                          WHERE provider_relative_locator='film.mkv'"
+                ),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_index_earlier_batch_makes_the_return_unnecessary() {
+        for reverse in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let mut files = separated_listings(2);
+            if reverse {
+                files.reverse();
+            }
+            let first = w.start(ScanScope::Full).await;
+            w.record(first, files.clone(), false).await.unwrap();
+            w.finish(first).await;
+            w.legacy(with_sidecars("primary.mkv", &["film.mkv".into()]), false)
+                .await;
+            let location = w.location;
+            assert_eq!(w.proof().await, (None, Some(location)));
+            w.move_film("z.mkv").await;
+            let third = w.start(ScanScope::Full).await;
+            w.record(third, files.clone(), false).await.unwrap();
+            w.finish(third).await;
+            // Only z can acquire this ID at walk 4. Film can use 2 or 5.
+            for protected in ["z.mkv", "film.mkv"] {
+                let walk = w.start(ScanScope::Full).await;
+                w.record(
+                    walk,
+                    vec![with_sidecars("primary.mkv", &[protected.into()])],
+                    false,
+                )
+                .await
+                .unwrap();
+                let mut input = w.completion_input(walk).await;
+                input.unread.push(film(1).provider_relative_locator);
+                if protected == "film.mkv" {
+                    input
+                        .unread
+                        .push(observation("z.mkv").provider_relative_locator);
+                }
+                let prepared = w
+                    .repo
+                    .prepare_completion_in_tx(&mut w.tx, input)
+                    .await
+                    .unwrap();
+                w.repo.complete_in_tx(&mut w.tx, prepared).await.unwrap();
+            }
+            // Leave no independent evidence of which earlier full batch
+            // was indexed. Several intervening batches can only carry.
+            files.push(observation("primary.mkv"));
+            for _ in 0..12 {
+                let carry = w.start(ScanScope::Full).await;
+                w.record(carry, files.clone(), false).await.unwrap();
+                w.interrupt(carry).await;
+            }
+            let ids: Vec<i64> = sqlx::query_scalar(
+                "SELECT withheld_location_id FROM inventory_entries WHERE withheld_location_id IS NOT NULL ORDER BY id",
+            ).fetch_all(w.tx.raw_conn()).await.unwrap();
+            assert_eq!(ids, [location, location]);
+            let id = w.start(ScanScope::Inventory).await;
+            INDEX_TRIALS.set(0);
+            INDEX_DEFERRALS.set(0);
+            ASSIGNMENT_BUDGET.set(Some(2048));
+            w.prepare(id).await;
+            let accepted = 2048 - ASSIGNMENT_BUDGET.replace(Some(4096)).unwrap();
+            let accepted_trials = INDEX_TRIALS.replace(0);
+            let accepted_deferred = INDEX_DEFERRALS.replace(0);
+            // A first batch that could not index leaves only A5 and B4.
+            w.rejects_completion(
+                &pool,
+                id,
+                "UPDATE scan_observation_batches SET published_at_acceptance=0
+                 WHERE scan_session_id=1",
+            )
+            .await;
+            let rejected = 4096 - ASSIGNMENT_BUDGET.replace(None).unwrap();
+            // At most one trial per batch, and one deferral per comparison.
+            let batches = 5 + 12;
+            let comparisons = files.len() * batches;
+            assert!(
+                (12..=batches).contains(&accepted_trials),
+                "{accepted_trials}"
+            );
+            assert!(
+                (12..=comparisons).contains(&accepted_deferred),
+                "{accepted_deferred}"
+            );
+            assert!((24..=2 * batches).contains(&INDEX_TRIALS.get()));
+            assert!((24..=2 * comparisons).contains(&INDEX_DEFERRALS.get()));
+            assert!((1..=2048).contains(&accepted), "{accepted}");
+            assert!((2..=4096).contains(&rejected), "{rejected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_index_equal_first_size_uses_the_witnessed_version() {
+        for size in [1, 2] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.legacy(film(size), false).await;
+            let carry = w.start(ScanScope::Full).await;
+            w.record(carry, vec![film(2)], false).await.unwrap();
+            w.interrupt(carry).await;
+            w.retire(w.location).await;
+            assert_eq!(w.proof().await, (None, (size == 2).then_some(w.location)));
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            if size == 2 {
+                w.rejects_completion(&pool, id, LOST_HOLD).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_index_later_empty_lookup_after_shared_delivery() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.retire(w.location).await;
+        let first = w.start(ScanScope::Inventory).await;
+        w.record(first, vec![film(1), observation("z.mkv")], false)
+            .await
+            .unwrap();
+        w.finish(first).await;
+        let walk = w.start(ScanScope::Full).await;
+        w.alias("film.mkv").await;
+        w.alias("z.mkv").await;
+        w.finish_skipping_film(walk).await;
+        // The higher ID at z rules out an empty film lookup there.
+        // A later retirement can explain it before replacement.
+        let retirement = w.start(ScanScope::Full).await;
+        w.record(retirement, vec![observation("z.mkv")], false)
+            .await
+            .unwrap();
+        w.finish(retirement).await;
+        assert_eq!(w.proof().await, (None, None));
+        let replacement = w.alias("film.mkv").await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!(
+                "UPDATE inventory_entries SET withheld_location_id={replacement}
+                      WHERE provider_relative_locator='film.mkv'"
+            ),
+        )
+        .await;
     }
 }

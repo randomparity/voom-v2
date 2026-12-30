@@ -152,8 +152,20 @@ though competing groups can still require a search over subsets.
   [#1416 finding 3.1](https://github.com/randomparity/voom-v2/issues/1416#issuecomment-8176008510)
   shows two walks eligible only for B paying for both A and B.
 
-#1423 reconciles conditional
-indexing and carried holds across earlier batches.
+#1423 checks one indexing history across entries. Begin at the
+independent #1402 boundary. Retry earlier batches when the eligible
+lookups cannot fit the movement budget, retaining later alternatives.
+An unpublished full sighting clears verification but can carry a
+hold from before that scan. Validate the prior lookup, including
+empty holds, under the same boundary as the other entries. Damage
+to the evidence remains a database error before count conflicts.
+
+- **Stop at the first matching paths.** verified:
+  [#1416 finding 3.2](https://github.com/randomparity/voom-v2/issues/1416#issuecomment-8176008510)
+  requires an earlier origin to end at B on one move.
+- **Keep independent first listings.** verified:
+  [the shared batch in #1407](https://github.com/randomparity/voom-v2/issues/1407#issuecomment-8165206571)
+  shows how one entry proves a hold on the other.
 
 #1391 publishes groups, checks overlap and
 preserves revision history and eligibility. The current protocol has no
