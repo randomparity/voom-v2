@@ -34,7 +34,8 @@ owner byte access, durable tickets and control-plane authority.
 Extend inventory completion validation in the caller's transaction.
 Use the existing paged history. Check both sides of a historical group
 comparison, recording each consulted successful inventory before
-classifying an unbound walk. Include the latest successful inventory
+classifying an unbound walk. Also check the first successful inventory
+used to establish an omission between sightings. Include the latest inventory
 even on an empty walk. Check overlap and coverage once per distinct
 completed grouped revision. Check references separately against the
 latest inventory, including primaries since verified or missing.
