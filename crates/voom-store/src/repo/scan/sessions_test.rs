@@ -3945,6 +3945,65 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn publication_mixed_walks_validate_the_source() {
+        for damage in [
+            "UPDATE scan_sessions SET scoped_lease_id=99 WHERE id=1",
+            "UPDATE scan_sessions SET scoped_lease_id=NULL WHERE id=1",
+            "DELETE FROM inventory_groups WHERE session_id=1",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let first = w.grouped(vec![film(1)]).await;
+            w.stage(first, &[subtitled("film.mkv")]).await.unwrap();
+            w.publish(first, 1).await.unwrap();
+            // Clearing the current reference leaves the inherited hold.
+            w.legacy(film(1), false).await;
+            let empty = w.grouped(vec![]).await;
+            w.prepare(empty).await;
+            w.rejects_completion(&pool, empty, damage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn publication_mixed_walks_reject_empty_staging() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let first = w.grouped(vec![film(1)]).await;
+        w.stage(first, &[subtitled("film.mkv")]).await.unwrap();
+        w.interrupt(first).await;
+        let empty = w.grouped(vec![]).await;
+        w.prepare(empty).await;
+        // Only successful inventories can have persisted singleton rows.
+        w.rejects_completion(
+            &pool,
+            empty,
+            "UPDATE inventory_groups SET sidecars_json='[]' WHERE session_id=1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn publication_mixed_walks_reject_overlap() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        for _ in 0..2 {
+            let id = w.grouped(vec![film(1), observation("C.mkv")]).await;
+            w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
+            w.publish(id, 1).await.unwrap();
+        }
+        let empty = w.grouped(vec![]).await;
+        w.prepare(empty).await;
+        // A collision in the comparison baseline cannot establish a change.
+        w.rejects_completion(
+            &pool,
+            empty,
+            "UPDATE inventory_groups SET sidecars_json=json_set(sidecars_json,
+                '$[0].provider_relative_locator','C.mkv') WHERE session_id=1 AND primary_locator='film.mkv'",
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn publication_atomic_even_if_success_fails_after_installing_singletons() {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;

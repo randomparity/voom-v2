@@ -5,6 +5,7 @@ use super::{
 };
 use crate::StoreTx;
 use sqlx::{Row, sqlite::SqliteRow};
+use std::collections::BTreeSet;
 use voom_core::{
     InventoryEntryId, InventoryGroup, InventoryMember, ProviderRelativeLocator,
     ScanObservationEvidence, ScanScope, ScanSessionId, ScanSessionStatus, VoomError,
@@ -52,9 +53,18 @@ async fn grouped(tx: &mut StoreTx<'_>, session: &ScanSession) -> Result<bool, Vo
     .fetch_one(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("inventory binding", e))?;
-    let lease = optional_u64_column(&binding, "scoped_lease_id")?;
-    if lease != optional_u64_column(&binding, "lease_id")?
-        || (lease.is_some() && session.scope != ScanScope::Inventory)
+    lease_bound(&binding, "scoped_lease_id", "lease_id", &session.scope)
+}
+
+fn lease_bound(
+    row: &SqliteRow,
+    binding: &'static str,
+    linked: &'static str,
+    scope: &ScanScope,
+) -> Result<bool, VoomError> {
+    let lease = optional_u64_column(row, binding)?;
+    if lease != optional_u64_column(row, linked)?
+        || (lease.is_some() && *scope != ScanScope::Inventory)
     {
         return Err(VoomError::database("invalid inventory lease binding"));
     }
@@ -189,44 +199,96 @@ pub(super) struct Revision {
     changed: Vec<InventoryEntryId>,
 }
 
-// The same comparison explains a historical hold and decides whether
-// to replace the current one. A staged absence is a proposed singleton.
-// Only successful inventories supply historical lookup points.
+#[derive(Clone, Copy)]
+enum Walk<'a> {
+    Source(&'a ScanSession),
+    Previous,
+}
+
+enum Membership {
+    Legacy,
+    Absent,
+    Staged(Vec<InventoryMember>),
+    Completed(Vec<InventoryMember>),
+}
+
+// A legacy listing can carry a hold from an older grouped inventory.
+// Validate each position on its own, even after its reference was cleared.
+fn membership(
+    row: &SqliteRow,
+    observed: &super::ScanObservation,
+    walk: Walk<'_>,
+    revisions: &mut BTreeSet<ScanSessionId>,
+) -> Result<Membership, VoomError> {
+    let (id, sighting, bound, complete, group, json) = match walk {
+        Walk::Source(source) => (
+            Some(source.id),
+            optional_scan_session_id(row, "scan_session_id")?,
+            lease_bound(row, "scoped_lease_id", "source_lease", &source.scope)?,
+            source.status == ScanSessionStatus::Succeeded,
+            optional_scan_session_id(row, "group_source")?,
+            "group_members",
+        ),
+        Walk::Previous => (
+            optional_scan_session_id(row, "previous_inventory")?,
+            optional_scan_session_id(row, "previous_sighting")?,
+            lease_bound(
+                row,
+                "previous_binding",
+                "previous_lease",
+                &ScanScope::Inventory,
+            )?,
+            true,
+            optional_scan_session_id(row, "previous_group")?,
+            "previous_members",
+        ),
+    };
+    if sighting.is_some() && sighting != id
+        || group.is_some() && (!bound || group != sighting)
+        || bound && complete && group != sighting
+    {
+        return Err(VoomError::database("invalid inventory group coverage"));
+    }
+    let Some(id) = id else {
+        return Ok(Membership::Absent);
+    };
+    if !bound {
+        return Ok(Membership::Legacy);
+    }
+    if complete {
+        revisions.insert(id);
+    }
+    if sighting.is_none() {
+        return Ok(Membership::Absent);
+    }
+    let sidecars = if group.is_some() {
+        members(&string_column(row, json)?, observed, !complete)?
+    } else {
+        members("[]", observed, false)?
+    };
+    Ok(if complete {
+        Membership::Completed(sidecars)
+    } else {
+        Membership::Staged(sidecars)
+    })
+}
+
 pub(super) fn changed(
     row: &SqliteRow,
     source: &ScanSession,
     observed: &super::ScanObservation,
+    revisions: &mut BTreeSet<ScanSessionId>,
 ) -> Result<bool, VoomError> {
-    if source.scope != ScanScope::Inventory
-        || optional_u64_column(row, "scoped_lease_id")?.is_none()
-        || !matches!(
-            source.status,
-            ScanSessionStatus::Running | ScanSessionStatus::Succeeded
-        )
-    {
-        return Ok(false);
-    }
-    let staged = source.status == ScanSessionStatus::Running;
-    let next = if staged && optional_scan_session_id(row, "group_source")?.is_none() {
-        members("[]", observed, false)?
-    } else {
-        members(&string_column(row, "group_members")?, observed, staged)?
+    let next = match membership(row, observed, Walk::Source(source), revisions)? {
+        Membership::Completed(next) => next,
+        // Only a running completion can propose a singleton from absent staging.
+        Membership::Staged(next) if source.status == ScanSessionStatus::Running => next,
+        _ => return Ok(false),
     };
-    // Only a legacy walk or a real omission can lack a group. A lost
-    // group would otherwise look like a change and cut the hold chain.
-    let prior = optional_scan_session_id(row, "previous_inventory")?;
-    let binding = optional_u64_column(row, "previous_binding")?;
-    let sighting = optional_scan_session_id(row, "previous_sighting")?;
-    let group = optional_scan_session_id(row, "previous_group")?;
-    if binding != optional_u64_column(row, "previous_lease")?
-        || group != prior.filter(|_| binding.is_some() && sighting.is_some())
-    {
-        return Err(VoomError::database("invalid previous inventory group"));
-    }
-    let previous = if group.is_some() {
-        members(&string_column(row, "previous_members")?, observed, false)?
-    } else {
-        Vec::new()
+    let previous = match membership(row, observed, Walk::Previous, revisions)? {
+        Membership::Completed(old) => old,
+        Membership::Legacy | Membership::Absent => Vec::new(),
+        Membership::Staged(_) => return Err(VoomError::database("unfinished previous inventory")),
     };
     let mut differs = next.len() != previous.len();
     for (a, b) in next.iter().zip(&previous) {
@@ -295,7 +357,28 @@ async fn overlaps(tx: &mut StoreTx<'_>, id: ScanSessionId) -> Result<bool, VoomE
     .map_err(|e| VoomError::database_context("inventory member overlap", e))
 }
 
-async fn check_previous(tx: &mut StoreTx<'_>, session: &ScanSession) -> Result<(), VoomError> {
+pub(super) async fn check_previous(
+    tx: &mut StoreTx<'_>,
+    session: &ScanSession,
+    mut revisions: BTreeSet<ScanSessionId>,
+) -> Result<(), VoomError> {
+    if let Some(latest) = check_latest(tx, session).await? {
+        revisions.insert(latest);
+    }
+    for id in revisions {
+        if overlaps(tx, id).await? {
+            return Err(VoomError::database(
+                "overlapping completed inventory groups",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn check_latest(
+    tx: &mut StoreTx<'_>,
+    session: &ScanSession,
+) -> Result<Option<ScanSessionId>, VoomError> {
     let root = i64_from_u64(session.storage_root_id.0, "inventory root")?;
     let prior = sqlx::query(
         "SELECT s.*, c.node_id=s.owner_node_id AS owner_incarnation_valid
@@ -331,7 +414,8 @@ async fn check_previous(tx: &mut StoreTx<'_>, session: &ScanSession) -> Result<(
             {
                 return Err(VoomError::database("invalid completed inventory coverage"));
             }
-            return check_references(tx, &prior).await;
+            check_references(tx, &prior).await?;
+            return Ok(Some(prior.id));
         }
         if group_count(tx, prior.id).await? != 0 {
             return Err(VoomError::database("unbound inventory has groups"));
@@ -340,7 +424,7 @@ async fn check_previous(tx: &mut StoreTx<'_>, session: &ScanSession) -> Result<(
     if references != 0 {
         return Err(VoomError::database("unexpected inventory references"));
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn check_references(tx: &mut StoreTx<'_>, prior: &ScanSession) -> Result<(), VoomError> {
@@ -380,11 +464,6 @@ async fn check_references(tx: &mut StoreTx<'_>, prior: &ScanSession) -> Result<(
             )?;
         }
     }
-    if overlaps(tx, prior.id).await? {
-        return Err(VoomError::database(
-            "overlapping completed inventory groups",
-        ));
-    }
     Ok(())
 }
 
@@ -393,7 +472,6 @@ pub(super) async fn prepare(
     session: &ScanSession,
     changed: Vec<InventoryEntryId>,
 ) -> Result<Option<Revision>, VoomError> {
-    check_previous(tx, session).await?;
     let staged = group_count(tx, session.id).await?;
     if !grouped(tx, session).await? {
         if staged != 0 {

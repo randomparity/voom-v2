@@ -433,7 +433,7 @@ const COMPLETION_SOURCES: &str = "
     )
     SELECT a.*, i.id AS incoming_ordinal, i.withheld_location_id,
            i.provider_relative_locator AS entry_locator, i.missing, i.verified_at,
-           g.session_id AS group_source, g.sidecars_json AS group_members,
+           lease.id AS source_lease, g.session_id AS group_source, g.sidecars_json AS group_members,
            prior.id AS previous_inventory, prior.scoped_lease_id AS previous_binding,
            binding.id AS previous_lease, sighting.scan_session_id AS previous_sighting,
            old.session_id AS previous_group, old.sidecars_json AS previous_members,
@@ -473,6 +473,7 @@ const COMPLETION_SOURCES: &str = "
     LEFT JOIN scan_sessions s ON s.id=x.source_id
     LEFT JOIN scan_observations a ON a.scan_session_id=x.source_id
         AND a.provider_relative_locator=i.provider_relative_locator
+    LEFT JOIN leases lease ON lease.id=s.scoped_lease_id
     LEFT JOIN inventory_groups g ON g.session_id=x.source_id
         AND g.primary_locator=i.provider_relative_locator
     LEFT JOIN scan_sessions prior ON prior.id=CASE WHEN s.scoped_lease_id IS NOT NULL THEN (
@@ -607,6 +608,7 @@ pub(super) async fn validate_completion(
     let boundary = indexed_from(tx, session.storage_root_id).await?;
     let mut chronology = Watermarks::default();
     let mut history = History {
+        revisions: BTreeSet::new(),
         changed: Vec::new(),
         boundary,
         oldest: session.id,
@@ -689,12 +691,14 @@ pub(super) async fn validate_completion(
         }
         comparisons = next;
     }
+    super::membership::check_previous(tx, session, history.revisions).await?;
     Ok(history.changed)
 }
 
 // A successful inventory cannot skip unread paths. A full walk can,
 // unless a location at this address was actually retired by the walk.
 struct History {
+    revisions: BTreeSet<ScanSessionId>,
     changed: Vec<InventoryEntryId>,
     boundary: (ScanSessionId, u64),
     oldest: ScanSessionId,
@@ -4108,7 +4112,7 @@ fn validate_source(
     let source = &history.source_session(row, session, missing)?;
     let id = source.id;
     let observed = super::decode_observation_row(row)?;
-    let changed = super::membership::changed(row, source, &observed)?;
+    let changed = super::membership::changed(row, source, &observed, &mut history.revisions)?;
     if changed && id == session.id {
         history.changed.push(entry);
     }
