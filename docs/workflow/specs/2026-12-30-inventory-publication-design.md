@@ -17,7 +17,8 @@ owner byte access, durable tickets and control-plane authority.
   on each completed grouped inventory consulted. Allow true omissions.
   Unbound inventories have no groups.
 - C2. Check previous overlap, lease links and latest references before
-  count conflicts. Preserve existing source and location checks.
+  count conflicts. Check that referenced batches fit one history
+  per session. Preserve existing source and location checks.
 - C3. Return a database error on damaged history even with wrong counts.
   A caller committing after rejection sees unchanged entries, holds,
   references and running status.
@@ -33,15 +34,27 @@ owner byte access, durable tickets and control-plane authority.
 
 Extend inventory completion validation in the caller's transaction.
 Use the existing paged history. Check both sides of a historical group
-comparison. Record earlier inventories reached through sightings,
+comparison. Resolve the previous successful inventory once per
+source across pages, including absence. Record earlier inventories reached through sightings,
 predecessors, gaps and the starts between sightings. Include the
 latest success even on an empty walk. Check each recorded inventory
 once across all paths. Without a binding it must have no groups.
 With a binding, validate the lease and every stored group against
 its observation. Interrupted staging allows partial coverage and
 requires nonempty groups. Only a completed grouped walk requires
-full ledger coverage, one group per observation and no overlap. Check references separately against the
-latest inventory, including primaries since verified or missing.
+full ledger coverage, one group per observation and no overlap.
+Check references separately against the latest inventory, including
+primaries since verified or missing.
+
+Use one ordered set of checked batch positions per preparation.
+Register ordinary sources, direct observations even without proof,
+and staged rows on interrupted inventories. Validate the individual
+row and its batch before sharing the position. Check actual ordinals,
+predecessor totals, acceptance metadata and the session frontier.
+Insert each distinct session and sequence once. Check both neighbors
+in that session across pages and deferred comparisons. Each intervening
+batch must account for one to a thousand observations. A missing stage
+on another primary does not imply a missing observation.
 
 Compare ordered sidecars by locator, identity, size, role and timestamp
 instant. Seek the latest direct observation for that path on the same
