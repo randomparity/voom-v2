@@ -112,11 +112,19 @@ pub(super) async fn finish_in_tx(
 const SELECT_ENTRY: &str =
     "SELECT i.id, i.storage_root_id, i.last_session_id, i.verified_at, i.missing, i.membership_session_id,
     (SELECT max(id) FROM scan_sessions WHERE storage_root_id=i.storage_root_id AND scope='inventory') AS latest_inventory,
-    s.scope, s.target_locator,
+    g.session_id AS grouped_revision, v.inventory_session_id AS verified_revision,
+    l.id AS verification_lease, s.scope, s.target_locator,
     o.provider_relative_locator, o.size_bytes, o.modified_at, s.storage_root_id AS observed_root,
     s.root_epoch AS observed_epoch, r.root_epoch AS current_epoch
     FROM inventory_entries i LEFT JOIN scan_sessions s ON s.id = i.last_session_id
     LEFT JOIN library_roots r ON r.id = i.storage_root_id
+    LEFT JOIN scan_sessions source ON source.id=i.membership_session_id
+        AND source.scope='inventory' AND source.status='succeeded'
+        AND source.storage_root_id=i.storage_root_id AND source.scoped_lease_id IS NOT NULL
+    LEFT JOIN inventory_groups g ON g.session_id=source.id
+        AND g.primary_locator=i.provider_relative_locator
+    LEFT JOIN verification_membership v ON v.session_id=i.last_session_id
+    LEFT JOIN leases l ON l.id=v.lease_id AND l.ticket_id=v.ticket_id
     LEFT JOIN scan_observations o ON o.scan_session_id = i.last_session_id
     AND o.provider_relative_locator = i.provider_relative_locator";
 
@@ -148,22 +156,41 @@ fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<InventoryEntry, VoomError> {
     let revision = super::optional_scan_session_id(row, "membership_session_id")?;
     let latest = super::optional_scan_session_id(row, "latest_inventory")?;
     let last_session_id = ScanSessionId(checked_u64(row, "last_session_id")?);
-    let scope = decode_scope(row)?;
-    let membership_session_id = revision.filter(|id| {
-        !stale
-            && !missing
-            && Some(*id) == latest
-            && last_session_id >= *id
-            && !matches!(scope, ScanScope::Full)
-    });
+    let locator = ProviderRelativeLocator::parse_database(
+        "inventory locator",
+        &string_column(row, "provider_relative_locator")?,
+    )?;
+    let grouped = super::optional_scan_session_id(row, "grouped_revision")?;
+    if revision != grouped || revision.is_some_and(|id| id > last_session_id) {
+        return Err(VoomError::database("invalid inventory revision reference"));
+    }
+    // A pre-upgrade verification performed a new walk. It could have
+    // followed a full sighting, so it cannot vouch for an earlier group.
+    let verified = super::optional_scan_session_id(row, "verified_revision")?;
+    let lease = super::optional_u64_column(row, "verification_lease")?;
+    let source = match (decode_scope(row)?, verified) {
+        (ScanScope::Inventory, None) => Some(last_session_id),
+        (ScanScope::Full, None) => None,
+        (ScanScope::Verify(target), pin) if target == locator => {
+            if pin.is_some() != lease.is_some()
+                || pin.is_some_and(|id| id >= last_session_id)
+                || pin.zip(revision).is_some_and(|(a, b)| a != b)
+            {
+                return Err(VoomError::database(
+                    "invalid verification membership reference",
+                ));
+            }
+            pin
+        }
+        _ => return Err(VoomError::database("invalid inventory sighting linkage")),
+    };
+    let membership_session_id =
+        revision.filter(|id| !stale && !missing && Some(*id) == latest && Some(*id) == source);
     Ok(InventoryEntry {
         membership_session_id,
         id: InventoryEntryId(checked_u64(row, "id")?),
         storage_root_id: root,
-        provider_relative_locator: ProviderRelativeLocator::parse_database(
-            "inventory locator",
-            &string_column(row, "provider_relative_locator")?,
-        )?,
+        provider_relative_locator: locator,
         size_bytes: checked_u64(row, "size_bytes")?,
         modified_at: iso8601(timestamp_column(row, "modified_at")?)?,
         last_session_id,

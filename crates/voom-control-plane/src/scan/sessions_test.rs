@@ -4897,6 +4897,62 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn legacy_verification_cannot_restore_membership_after_a_full_sighting() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        let revision = publish_inventory(&fixture, &["a"], vec![keyed_group()]).await;
+        let movie = || keyed("a.mkv", 'a', Some("film"));
+        whole_scan(&fixture, vec![movie()]).await;
+        // Protocol 23 could then verify with a tree walk, leaving a published
+        // batch but no verification_membership row after upgrade.
+        scan(&fixture, vec![movie()]).await;
+        sqlx::query(
+            "UPDATE scan_sessions SET scope='verify', target_locator='a.mkv'
+             WHERE id=(SELECT last_session_id FROM inventory_entries)",
+        )
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+        let entry = cp
+            .inventory_page(fixture.root_id, None, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(membership(cp).await, [Some(revision)]);
+        assert_eq!(entry.membership_session_id, None);
+        assert!(matches!(
+            cp.request_inventory_verification(entry.id, 30).await,
+            Err(voom_core::VoomError::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn wrong_scope_membership_is_corruption_even_when_selection_is_stale() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        publish_inventory(&fixture, &["a"], vec![keyed_group()]).await;
+        whole_scan(&fixture, vec![keyed("a.mkv", 'a', Some("film"))]).await;
+        let entry = cp
+            .inventory_page(fixture.root_id, None, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(entry.membership_session_id, None);
+        sqlx::query("UPDATE inventory_entries SET membership_session_id=last_session_id")
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert!(matches!(
+            cp.request_inventory_verification(entry.id, 30).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert!(matches!(
+            cp.inventory_page(fixture.root_id, None, 1).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn interrupted_reinventory_cannot_leave_an_older_group_selectable() {
         let fixture = fixture().await;
         let cp = &fixture.cp;
