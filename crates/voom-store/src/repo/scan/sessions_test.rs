@@ -4650,6 +4650,98 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_history_interrupted_comparison_starts() {
+        const REVERSAL: &str =
+            "UPDATE scan_sessions SET root_epoch=0 WHERE id=1 OR (id>2 AND status<>'running')";
+        for (baseline, stages, damage) in [
+            (true, 1, REVERSAL),
+            (true, 2, REVERSAL),
+            // No previous success or bundle to bring the interrupted
+            // sighting back into scope if the ordinary comparison loses it.
+            (false, 1, "UPDATE scan_sessions SET root_epoch=0 WHERE id=2"),
+            (
+                false,
+                1,
+                "UPDATE scan_sessions SET started_at=NULL, owner_incarnation_id=NULL,
+                location_high_watermark_id=NULL, next_sequence=0, batch_count=0,
+                observation_count=0 WHERE id=1",
+            ),
+            // Intact counts and no earlier watermark isolate the start binding.
+            (
+                false,
+                1,
+                "UPDATE scan_sessions SET started_at=NULL, owner_incarnation_id=NULL,
+                location_high_watermark_id=NULL WHERE id=1",
+            ),
+            // Walk 2 is now visible only through its stage in the ledger.
+            (
+                true,
+                2,
+                "UPDATE scan_sessions SET status='cancelled', started_at=NULL,
+                owner_incarnation_id=NULL, location_high_watermark_id=NULL WHERE id=2",
+            ),
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            if baseline {
+                w.legacy(film(2), false).await;
+            }
+            for _ in 0..stages {
+                let id = w.grouped(vec![film(1)]).await;
+                w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
+                w.interrupt(id).await;
+            }
+            let id = w.grouped(vec![film(1)]).await;
+            w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
+            w.revision(id).await;
+            w.hold_film().await;
+            if stages == 2 {
+                let cancelled = w
+                    .repo
+                    .insert_scoped_in_tx(&mut w.tx, new_session(w.root), &ScanScope::Inventory)
+                    .await
+                    .unwrap();
+                w.repo
+                    .terminalize_in_tx(
+                        &mut w.tx,
+                        cancelled.id,
+                        ScanSessionStatus::Cancelled,
+                        ScanTerminalReason::new("cancelled").unwrap(),
+                        T0,
+                    )
+                    .await
+                    .unwrap();
+            }
+            let empty = w.start(ScanScope::Inventory).await;
+            w.prepare(empty).await;
+            w.rejects_completion(&pool, empty, damage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_history_interrupted_comparison_starts_before_staging() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        // No stage brings the first sighting into the group ledger.
+        // The next listing changes, so inheritance stops there too.
+        let first = w.grouped(vec![film(1)]).await;
+        w.interrupt(first).await;
+        let next = w.grouped(vec![film(1)]).await;
+        w.stage(next, &[subtitled("film.mkv")]).await.unwrap();
+        w.revision(next).await;
+        w.hold_film().await;
+        let empty = w.start(ScanScope::Inventory).await;
+        w.prepare(empty).await;
+        w.rejects_completion(
+            &pool,
+            empty,
+            "UPDATE scan_sessions SET started_at=NULL, owner_incarnation_id=NULL,
+                location_high_watermark_id=NULL WHERE id=1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn inventory_history_damage_in_direct_sidecars_is_not_a_membership_change() {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;

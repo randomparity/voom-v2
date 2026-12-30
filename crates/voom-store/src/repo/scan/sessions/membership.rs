@@ -240,6 +240,7 @@ pub(super) async fn check_previous(
     current: &ScanSession,
     earliest: ScanSessionId,
     batches: &mut super::inventory::CheckedBatches,
+    starts: &mut std::collections::BTreeSet<ScanSessionId>,
 ) -> Result<(), VoomError> {
     let root = i64_from_u64(current.storage_root_id.0, "inventory root")?;
     let row = sqlx::query(
@@ -269,7 +270,8 @@ pub(super) async fn check_previous(
              LEFT JOIN node_incarnations c ON c.incarnation_id=s.owner_incarnation_id
              LEFT JOIN leases l ON l.id=s.scoped_lease_id
              WHERE s.storage_root_id=? AND s.scope='inventory'
-               AND (s.status='succeeded' OR (s.started_at IS NOT NULL AND s.id>=?))
+               AND (s.status='succeeded' OR (s.id>=? AND (s.started_at IS NOT NULL
+                   OR EXISTS (SELECT 1 FROM inventory_groups WHERE session_id=s.id))))
                AND s.id>=? AND s.id<?
              ORDER BY s.id DESC LIMIT ?",
         )
@@ -295,6 +297,11 @@ pub(super) async fn check_previous(
             }
             super::validate_completion_high_watermark_in_tx(tx, &prior).await?;
             let count = checked_u64(&row, "groups_count")?;
+            // Empty walks can date a move without supplying any group
+            // evidence. Keep those witnesses in the primary reader.
+            if count != 0 {
+                starts.insert(prior.id);
+            }
             if grouped(&row, &prior.scope)? {
                 check_groups(tx, &prior, count, batches).await?;
             } else if count != 0 {

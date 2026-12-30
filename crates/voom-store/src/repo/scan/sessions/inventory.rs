@@ -872,16 +872,16 @@ pub(super) async fn validate_completion(
         }
         history.include_walks(tx, session, &rows).await?;
         let keys = direct_history.sources(tx, &rows).await?;
-        // A change can end inheritance before either comparison source
-        // is visited. Their starts still constrain epoch and watermark order.
-        history
-            .chronology
-            .starts
-            .extend(sources.iter().filter_map(|s| s.previous));
-        history
-            .chronology
-            .starts
-            .extend(keys.iter().map(|&(_, id)| id));
+        // Keep every start before a change or deferral can cut off traversal.
+        let starts = &mut history.chronology.starts;
+        for source in &sources {
+            starts.insert(source.source);
+            starts.extend(source.previous);
+        }
+        for row in &rows {
+            starts.extend(super::optional_scan_session_id(row, "previous_id")?);
+        }
+        starts.extend(keys.iter().map(|&(_, id)| id));
         let mut direct = direct_evidence(tx, session, &keys, &mut history.batches).await?;
         let mut next = Vec::new();
         for (index, row) in rows.iter().enumerate() {
@@ -914,7 +914,15 @@ pub(super) async fn validate_completion(
         .next()
         .copied()
         .unwrap_or(session.id);
-    super::membership::check_previous(tx, session, first, &mut history.batches).await
+    // A superseded stage may be visible only in this ledger. Check
+    // those additional starts without extending the ledger again.
+    let starts = &mut history.chronology.starts;
+    let checked = starts.len();
+    super::membership::check_previous(tx, session, first, &mut history.batches, starts).await?;
+    if starts.len() != checked {
+        validate_watermarks(tx, session, &mut history.chronology).await?;
+    }
+    Ok(())
 }
 
 // A successful inventory cannot skip unread paths. A full walk can,
@@ -4419,7 +4427,6 @@ fn validate_source(
         &gap,
         next.is_some_and(|n| n.cleared) || !holds.lookups.is_empty(),
     )?;
-    history.chronology.starts.insert(source.id);
     history.marks.insert(id, source.location_high_watermark_id);
     let origin = if verified {
         if replaced {
@@ -4566,6 +4573,7 @@ const WATERMARK_PAGE: &str = "
     ORDER BY s.id";
 
 struct Start {
+    started: bool,
     epoch: u64,
     mark: Option<FileLocationId>,
     retired: bool,
@@ -4749,6 +4757,7 @@ impl Watermarks {
             )?;
         }
         Ok(Start {
+            started: super::has_start_bindings(walk),
             epoch: walk.root_epoch,
             mark,
             retired: retired.is_some(),
@@ -4770,7 +4779,8 @@ impl Watermarks {
             while live.last().is_some_and(|&(_, end)| end < source) {
                 live.pop();
             }
-            if start.epoch < epoch || start.mark < live.last().map(|&(id, _)| id) {
+            if !start.started || start.epoch < epoch || start.mark < live.last().map(|&(id, _)| id)
+            {
                 return Err(VoomError::database("inconsistent inventory start order"));
             }
             epoch = start.epoch;
