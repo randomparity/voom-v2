@@ -589,15 +589,18 @@ fn deinterlace_is_absent_from_the_payload_unless_it_is_on() {
     let read: TranscodeVideoProfile = serde_json::from_value(value).unwrap();
     assert_eq!(read, profile);
 
-    profile.deinterlace = DeinterlaceMode::Auto;
-    let value = serde_json::to_value(&profile).unwrap();
-    assert_eq!(value["deinterlace"], "auto");
-    let read: TranscodeVideoProfile = serde_json::from_value(value).unwrap();
-    assert_eq!(read, profile);
-
-    for mode in [DeinterlaceMode::Off, DeinterlaceMode::Auto] {
-        assert_eq!(DeinterlaceMode::parse(mode.as_str()), Ok(mode));
+    for (mode, text) in [
+        (DeinterlaceMode::Auto, "auto"),
+        (DeinterlaceMode::Film, "film"),
+    ] {
+        profile.deinterlace = mode;
+        let value = serde_json::to_value(&profile).unwrap();
+        assert_eq!(value["deinterlace"], text);
+        let read: TranscodeVideoProfile = serde_json::from_value(value).unwrap();
+        assert_eq!(read, profile);
+        assert_eq!(DeinterlaceMode::parse(text), Ok(mode));
     }
+    assert_eq!(DeinterlaceMode::parse("off"), Ok(DeinterlaceMode::Off));
     DeinterlaceMode::parse("on").unwrap_err();
 }
 
@@ -605,11 +608,15 @@ fn deinterlace_is_absent_from_the_payload_unless_it_is_on() {
 fn deinterlace_needs_frames_in_system_memory() {
     for decode in [VideoDecodeMode::default(), VideoDecodeMode::nvidia()] {
         validate_deinterlace(DeinterlaceMode::Auto, decode).unwrap();
+        validate_deinterlace(DeinterlaceMode::Film, decode).unwrap();
     }
     for decode in [VideoDecodeMode::vaapi(), VideoDecodeMode::video_toolbox()] {
         validate_deinterlace(DeinterlaceMode::Off, decode).unwrap();
-        let error = validate_deinterlace(DeinterlaceMode::Auto, decode).unwrap_err();
-        assert!(error.contains("use `decode: software`"), "{error}");
+        for mode in [DeinterlaceMode::Auto, DeinterlaceMode::Film] {
+            let error = validate_deinterlace(mode, decode).unwrap_err();
+            assert!(error.contains("use `decode: software`"), "{error}");
+            assert!(error.contains(mode.as_str()), "{error}");
+        }
     }
 
     let mut vaapi = vaapi_hevc_profile();

@@ -41,6 +41,7 @@ fn transcode_video_request_serializes_stable_snake_case_shape() {
 #[test]
 fn transcode_video_result_status_serializes_as_transcoded() {
     let result = TranscodeVideoResult::Transcoded(TranscodedVideo {
+        film: None,
         provider: "ffmpeg".to_owned(),
         provider_version: "ffmpeg version 7.0".to_owned(),
         input_pre: observed_facts("blake3:input-before"),
@@ -399,6 +400,14 @@ fn each_reason_for_a_kept_original_states_its_numbers() {
             missed(None),
             "the new file scored 90.12 of the wanted 94 on average and 80.01 in its worst scenes",
         ),
+        (
+            OriginalKeptReason::NotFilm(FilmCheck {
+                moving_groups: 143,
+                film_groups: 2,
+            }),
+            "the video is not clearly film: of 143 groups of five frames with enough motion, 2 \
+             have the repeated frame of film; film needs 75 % of at least 50",
+        ),
     ] {
         assert_eq!(reason.to_string(), text);
         let json = serde_json::to_value(&reason).unwrap();
@@ -406,5 +415,22 @@ fn each_reason_for_a_kept_original_states_its_numbers() {
             serde_json::from_value::<OriginalKeptReason>(json).unwrap(),
             reason
         );
+    }
+}
+
+#[test]
+fn film_needs_enough_motion_and_repeats_in_three_groups_of_four() {
+    for (moving_groups, film_groups, film) in [
+        (0, 0, false),
+        (49, 49, false),
+        (50, 50, true),
+        (100, 75, true),
+        (100, 74, false),
+    ] {
+        let check = FilmCheck {
+            moving_groups,
+            film_groups,
+        };
+        assert_eq!(check.is_film(), film, "{check:?}");
     }
 }

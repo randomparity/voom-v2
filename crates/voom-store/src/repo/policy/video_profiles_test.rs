@@ -337,9 +337,14 @@ async fn deinterlacing_is_stored_updated_and_off_for_seeded_profiles() {
         voom_core::DeinterlaceMode::Auto
     );
 
-    profile.deinterlace = voom_core::DeinterlaceMode::Off;
-    let updated = repo.update(profile).await.unwrap().unwrap();
-    assert!(updated.deinterlace.is_off());
+    for mode in [
+        voom_core::DeinterlaceMode::Film,
+        voom_core::DeinterlaceMode::Off,
+    ] {
+        profile.deinterlace = mode;
+        let updated = repo.update(profile.clone()).await.unwrap().unwrap();
+        assert_eq!(updated.deinterlace, mode);
+    }
 }
 
 #[tokio::test]

@@ -147,7 +147,7 @@ async fn migration_0042_applies_once_every_media_ticket_is_drainable() {
     .unwrap();
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 20);
+    assert_eq!(report.migrations_applied, 21);
 
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
@@ -157,7 +157,8 @@ async fn migration_0042_applies_once_every_media_ticket_is_drainable() {
     assert_eq!(
         applied,
         vec![
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+            25
         ]
     );
 }
@@ -284,7 +285,7 @@ async fn migration_0044_backfills_placement_for_populated_commit_records() {
     seed_commit_record(&pool, 5, "failed", "/root/.committed/audio/e.mka", None).await;
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 18);
+    assert_eq!(report.migrations_applied, 19);
 
     let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
         "SELECT id, placement_intent, placement_state FROM artifact_commit_records ORDER BY id",
@@ -351,7 +352,7 @@ async fn migration_0045_preserves_legacy_batches_and_checks_insert_time_publicat
     .unwrap();
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 17);
+    assert_eq!(upgrade.migrations_applied, 18);
     let repeat = crate::init::init_on(&pool).await.unwrap();
     assert_eq!(repeat.migrations_applied, 0);
     // Upgrading a running session must preserve its original reconciliation authority.
@@ -663,7 +664,7 @@ async fn migration_0047_releases_abandoned_targets_and_preserves_ledger() {
     }
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 15);
+    assert_eq!(upgrade.migrations_applied, 16);
 
     // Every pre-existing column of every row survives with its ID.
     for (table, before_sql) in EXTRACTION_FAMILY.iter().zip(&table_ddl) {
@@ -759,7 +760,7 @@ async fn migration_0048_drops_empty_destructive_commit_tables() {
     apply_through_version(&pool, 10).await;
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 14);
+    assert_eq!(upgrade.migrations_applied, 15);
     let remaining: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_schema WHERE name IN \
          ('commit_intents', 'commit_intent_scope_members')",
@@ -877,7 +878,7 @@ async fn migration_0050_indexes_every_workers_and_incarnation_foreign_key() {
     );
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 13);
+    assert_eq!(upgrade.migrations_applied, 14);
     let after = unindexed(probe_plans(url.clone()).await);
     assert!(after.is_empty(), "FK probes still scan: {after:?}");
 
@@ -972,7 +973,7 @@ async fn migration_0060_leaves_prior_inventory_ungrouped() {
             .await
             .unwrap()
             .migrations_applied,
-        3
+        4
     );
     let state: (String, String, Option<i64>, Option<i64>, i64) = sqlx::query_as(
         "SELECT i.provider_relative_locator,o.provider_object_identity,
@@ -1081,4 +1082,62 @@ async fn migration_0062_keeps_issues_with_their_links_and_admits_low_quality() {
             .await
             .unwrap();
     assert_eq!(old, (None, 0, None));
+}
+
+#[tokio::test]
+async fn migration_0063_keeps_video_profiles_and_admits_film() {
+    let tmp = TempDatabase::new().unwrap();
+    let url = crate::test_support::sqlite_url_for(tmp.path());
+    let pool = crate::test_support::create_uninitialized_pool(&url)
+        .await
+        .unwrap();
+    apply_through_version(&pool, 24).await;
+    let set = async |mode: &str| {
+        sqlx::query(
+            "UPDATE video_profiles SET deinterlace = ? \
+             WHERE id = (SELECT MIN(id) FROM video_profiles)",
+        )
+        .bind(mode)
+        .execute(&pool)
+        .await
+        .map(|done| done.rows_affected())
+    };
+    assert_eq!(set("auto").await.unwrap(), 1);
+    set("film").await.unwrap_err();
+    // The column is the last one afterwards, so the rows are compared by name.
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('video_profiles') ORDER BY name")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let rows = format!("SELECT {} FROM video_profiles", columns.join(", "));
+    sqlx::raw_sql(&format!("CREATE TABLE before_profiles AS {rows}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    apply_through_version(&pool, 25).await;
+
+    let differing: i64 = sqlx::query_scalar(&format!(
+        "SELECT (SELECT COUNT(*) FROM ({rows} EXCEPT SELECT * FROM before_profiles)) \
+              + (SELECT COUNT(*) FROM (SELECT * FROM before_profiles EXCEPT {rows}))"
+    ))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(differing, 0);
+    let kept: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM video_profiles WHERE deinterlace = 'auto'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, 1);
+    let columns_after: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('video_profiles') ORDER BY name")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(columns_after, columns);
+    assert_eq!(set("film").await.unwrap(), 1);
+    set("on").await.unwrap_err();
 }

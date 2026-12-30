@@ -95,12 +95,18 @@ impl ControlPlane {
             .owner_of_both_in_tx(&mut tx, &original, &finished)
             .await?;
         self.require_worker_in_tx(&mut tx, owner, OPERATION).await?;
+        let encodes = self
+            .file_history()
+            .encode_profiles_in_tx(&mut tx, finished.version.id)
+            .await?;
+        let film_rebuilt = encodes.iter().any(|encode| encode["deinterlace"] == "film");
         let dispatch = MediaDispatch::CheckFinishedFile(MediaCheckFinishedFileDispatch {
             schema: PROTOCOL_VERSION,
             source: finished.source(),
             expected: finished.facts(),
             original: original.source(),
             original_expected: original.facts(),
+            film_rebuilt,
         });
         let work = Comparison {
             operation: OPERATION,

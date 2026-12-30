@@ -45,6 +45,11 @@ fn a_goal_is_the_same_as_the_settings_it_stands_for() {
              on_conflict: favor_quality quality_target { average: 94 worst_scenes: 88 }",
         ),
         (
+            "goal: balanced deinterlace: film",
+            "encoder: libx265 preset: medium deinterlace: film max_size_percent: 80 \
+             quality_target { average: 94 worst_scenes: 88 }",
+        ),
+        (
             "goal: balanced b_frames: 3 pixel_format: yuv420p10le",
             "encoder: libx265 preset: medium deinterlace: auto max_size_percent: 80 \
              b_frames: 3 pixel_format: yuv420p10le \

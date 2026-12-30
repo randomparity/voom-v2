@@ -125,6 +125,11 @@ const MIGRATION_0061_SQL: &str = include_str!("../../../migrations/0061_quality_
 /// (issue #1399, ADR 0189). Rebuilds `issues`; see the file header.
 const MIGRATION_0062_SQL: &str = include_str!("../../../migrations/0062_quality_verdicts.sql");
 
+/// Migration 0063 (physical version 25): stored video profiles can ask for the pictures of a film
+/// (issue #1446, ADR 0191). See the file header.
+const MIGRATION_0063_SQL: &str =
+    include_str!("../../../migrations/0063_video_profile_deinterlace_film.sql");
+
 /// Embedded migration set, constructed without the `sqlx::migrate!` macro.
 ///
 /// We don't use sqlx's `macros` feature: it pulls `sqlx-macros-core`, which
@@ -306,6 +311,13 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
             Cow::Borrowed("quality_verdicts"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0062_SQL),
+            false,
+        ),
+        Migration::new(
+            25,
+            Cow::Borrowed("video_profile_deinterlace_film"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0063_SQL),
             false,
         ),
     ]),

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use voom_conformance::Harness;
 use voom_conformance::scorer_suite::{LONGEST_SILENCE, ScoredFiles, ScorerReport, run};
+use voom_core::DeinterlaceMode;
 use voom_core::LeaseId;
 use voom_worker_protocol::{
     ClientHandle, HttpClient, Hundredths, OperationKind, OperationRequest, PictureChanges,
@@ -21,7 +22,7 @@ use voom_worker_protocol::{
 };
 
 const PLAIN: PictureChanges = PictureChanges {
-    deinterlaced: false,
+    deinterlace: DeinterlaceMode::Off,
     new_size: None,
 };
 
@@ -172,7 +173,7 @@ async fn example_repeats_what_the_conversion_changed_on_purpose() {
     bench.ffmpeg(&["-i", "old.mkv", "-vf", filter], "new.mkv");
 
     let changes = PictureChanges {
-        deinterlaced: true,
+        deinterlace: DeinterlaceMode::Auto,
         new_size: Some(PictureSize {
             width: 160,
             height: 90,
@@ -182,6 +183,28 @@ async fn example_repeats_what_the_conversion_changed_on_purpose() {
 
     let [average, _] = values(&report);
     assert!(average > Hundredths(9_900), "{average}");
+}
+
+#[tokio::test]
+async fn example_compares_a_rebuilt_film_with_its_own_pictures() {
+    let bench = Bench::new();
+    let film = "testsrc2=size=320x180:rate=24000/1001:duration=9,telecine=pattern=23,setfield=tff";
+    bench.ffmpeg(
+        &["-f", "lavfi", "-i", film, "-pix_fmt", "yuv420p"],
+        "old.mkv",
+    );
+    let filter = "setpts=PTS-STARTPTS+0.008/TB,fps=30000/1001:round=down,\
+                  fieldmatch=order=auto:combmatch=full,\
+                  bwdif=mode=send_frame:parity=auto:deint=interlaced,decimate";
+    bench.ffmpeg(&["-i", "old.mkv", "-vf", filter], "new.mkv");
+
+    let changes = PictureChanges {
+        deinterlace: DeinterlaceMode::Film,
+        new_size: None,
+    };
+    let report = bench.example("new.mkv", changes).await;
+
+    assert_eq!(values(&report), [Hundredths(10_000); 2]);
 }
 
 #[tokio::test]

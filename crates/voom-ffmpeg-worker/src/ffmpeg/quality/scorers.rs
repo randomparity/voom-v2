@@ -3,14 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use voom_core::QualityMetric;
 use voom_core::quality_score::BuiltInScorer;
+use voom_core::{DeinterlaceMode, QualityMetric};
 use voom_worker_protocol::{
     Hundredths, PictureChanges, ScoreQualityRequest, ScoreQualityResult, ScorerFailure,
     ScorerResult, WeakScene,
 };
 
 use super::super::args::{deinterlace_filter, same_as_first};
+use super::super::film;
 use super::super::probe::probe_input;
 use super::super::{FfmpegConfig, FfmpegError, InputProbe};
 use super::file_error;
@@ -58,6 +59,8 @@ struct Pair {
     old_path: PathBuf,
     /// Does to the original what the conversion did on purpose.
     original_filters: String,
+    /// Whether these filters rebuild film.
+    film: bool,
     size: (u32, u32),
     duration_ms: Option<u64>,
 }
@@ -78,7 +81,14 @@ pub(crate) async fn score_files(
         probe_input(config, &old_path)
     )?;
     let pair = Pair {
-        original_filters: original_filters(config, &old, &new, &request.changes)?,
+        original_filters: original_filters(
+            config,
+            &old,
+            &new,
+            &request.changes,
+            film::filters((&old).into()),
+        )?,
+        film: request.changes.deinterlace.is_film(),
         new_path,
         old_path,
         size: (new.width, new.height),
@@ -148,7 +158,7 @@ async fn score_together(
     check_picture(&output)?;
     let mut total = 0;
     for (scores, every) in frames.lists() {
-        total = check_frames(&output, scores.len(), every, true)?;
+        total = check_frames(&output, scores.len(), every, pair.film, true)?;
     }
     let video = Video {
         frames: total,
@@ -179,21 +189,36 @@ pub(super) fn original_filters(
     old: &InputProbe,
     new: &InputProbe,
     changes: &PictureChanges,
+    film_filters: String,
 ) -> Result<String, FfmpegError> {
     let refused = |message: String| Err(FfmpegError::UnsupportedInput(message));
     if old.is_hdr || new.is_hdr {
         return refused("the scorers cannot judge HDR video".to_owned());
     }
     let mut filters = vec![same_as_first(old.into())];
-    if changes.deinterlaced {
-        if !config.has_deinterlace_filter() {
-            return refused(
-                "the video was deinterlaced, and this ffmpeg build has no `bwdif` filter to do the \
-                 same to the original"
-                    .to_owned(),
-            );
+    match changes.deinterlace {
+        DeinterlaceMode::Off => {}
+        DeinterlaceMode::Auto => {
+            if !config.has_deinterlace_filter() {
+                return refused(
+                    "the video was deinterlaced, and this ffmpeg build has no `bwdif` filter to do \
+                     the same to the original"
+                        .to_owned(),
+                );
+            }
+            filters.push(deinterlace_filter(old.into()));
         }
-        filters.push(deinterlace_filter(old.into()));
+        DeinterlaceMode::Film => {
+            let missing = config.missing_film_filters();
+            if !missing.is_empty() {
+                return refused(format!(
+                    "the pictures of a film were rebuilt, and this ffmpeg build has no `{}` filter \
+                     to do the same to the original",
+                    missing.join("`, `")
+                ));
+            }
+            filters.push(film_filters);
+        }
     }
     if let Some(size) = changes.new_size {
         filters.push(format!("scale={}:{}", size.width, size.height));

@@ -98,12 +98,12 @@ pub use operations::take_pictures::{
     JpegPicture, MOST_PICTURE_BYTES, TakePicturesRequest, TakePicturesResult,
 };
 pub use operations::transcode_video::{
-    EstimateOverSizeLimit, KeptOriginal, MissedTarget, OriginalKeptReason, OverSizeLimit,
-    TRANSCODE_VIDEO_CODEC, TRANSCODE_VIDEO_CODEC_ALIAS_H265, TRANSCODE_VIDEO_CODEC_AV1,
-    TRANSCODE_VIDEO_CONTAINER, TRANSCODE_VIDEO_CONTAINER_MP4, TRANSCODE_VIDEO_PROFILE,
-    TargetOutOfReach, TranscodeVideoExpectedFacts, TranscodeVideoInput, TranscodeVideoOutput,
-    TranscodeVideoProfile, TranscodeVideoRequest, TranscodeVideoResult, TranscodedVideo,
-    canonical_video_codec, is_supported_transcode_video_codec,
+    EstimateOverSizeLimit, FilmCheck, KeptOriginal, MissedTarget, OriginalKeptReason,
+    OverSizeLimit, TRANSCODE_VIDEO_CODEC, TRANSCODE_VIDEO_CODEC_ALIAS_H265,
+    TRANSCODE_VIDEO_CODEC_AV1, TRANSCODE_VIDEO_CONTAINER, TRANSCODE_VIDEO_CONTAINER_MP4,
+    TRANSCODE_VIDEO_PROFILE, TargetOutOfReach, TranscodeVideoExpectedFacts, TranscodeVideoInput,
+    TranscodeVideoOutput, TranscodeVideoProfile, TranscodeVideoRequest, TranscodeVideoResult,
+    TranscodedVideo, canonical_video_codec, is_supported_transcode_video_codec,
     is_supported_transcode_video_container, normalize_codec_token,
     validate_profile_against_descriptor,
 };

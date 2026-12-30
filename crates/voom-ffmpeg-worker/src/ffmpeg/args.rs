@@ -1,8 +1,10 @@
 use std::ffi::OsString;
-use voom_core::{DEFAULT_ADAPTIVE_QUANTIZATION_STRENGTH, EncoderTuning, VideoEncoderBackend};
+use voom_core::{
+    DEFAULT_ADAPTIVE_QUANTIZATION_STRENGTH, DeinterlaceMode, EncoderTuning, VideoEncoderBackend,
+};
 use voom_worker_protocol::TranscodeVideoProfile;
 
-use super::{FfmpegError, VAAPI_HEVC_ENCODER, VideoTranscodeInput};
+use super::{FfmpegError, VAAPI_HEVC_ENCODER, VideoTranscodeInput, film};
 
 /// Returns the video codec arguments for the given profile.
 ///
@@ -514,7 +516,11 @@ pub(super) fn cpu_filters(
     profile: &TranscodeVideoProfile,
     source: VideoTranscodeInput<'_>,
 ) -> Option<String> {
-    let deinterlace = (!profile.deinterlace.is_off()).then(|| deinterlace_filter(source));
+    let deinterlace = match profile.deinterlace {
+        DeinterlaceMode::Off => None,
+        DeinterlaceMode::Auto => Some(deinterlace_filter(source)),
+        DeinterlaceMode::Film => Some(film::filters(source)),
+    };
     let filters: Vec<String> = profile
         .quality_target
         .map(|_| same_as_first(source))
