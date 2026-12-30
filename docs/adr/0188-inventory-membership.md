@@ -224,6 +224,31 @@ error rolls back the reservation. A changed request needs a new key.
 Only successful counted completion installs membership. Stop or cancel
 older inventory sessions before upgrading. Selection still walks the root.
 
+#1353 replaces the verification walk. Its deployment steps supersede
+the earlier protocol and selection instructions. Drain outstanding
+work before changing versions. Back up SQLite and apply 0066
+(physical 26) with `voom init`. Deploy protocol 24 across CLI, API,
+agents, workers and custom scorers. Restore the backup to roll back.
+Re-inventory legacy roots before selecting.
+
+Pin the completed inventory and ticket during admission. Bind the
+original owner lease at authenticated start. Keep these links separate
+from the inventory-only lease in migration 0060. Preserve earlier
+sessions and membership history. A newer inventory attempt or a later
+full sighting of the selected path requires a completed re-inventory.
+Otherwise the saved assignment stands until re-inventory, including
+when a stronger match has appeared on disk.
+
+Check the named group on the owner before hashing and again after
+probing, without directory enumeration. Recheck root and read access
+before sending evidence. Fence batch publication on the revision,
+lease and member facts. Only full scans retire absent locations.
+
+- **Walk to refresh the selection.** verified: #1353 requires zero
+  targeted directory reads.
+- **Copy the group into the ticket.** judgment: a second durable
+  copy adds another source to reconcile with the revision at publication.
+
 ## Context
 
 A primary can appear before the walker finds a stronger match for its
