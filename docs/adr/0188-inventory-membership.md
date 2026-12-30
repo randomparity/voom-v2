@@ -127,6 +127,20 @@ waiting addresses and the order of the moves between sites.
   [allocation test](https://github.com/randomparity/voom-v2/blob/8e638beed746afcf30f7b1bd3eb9c61a0ba44b09/crates/voom-store/src/repo/scan/sessions_test.rs#L9236-L9286)
   shows primary 3 implies occupant 2 even when the mark is 1.
 
+#1437 requires a feasible first departure. Charge arrival after an
+immobile alias displaces an earlier occupant, including allocation
+proved only by a higher start. Reserve both moves for a required
+departure and return. A return to the same address still separates
+two stays. Charge any displacement before that departure separately.
+Check waiting sites before dropping alternatives.
+A start can release before its own retirement writer. Occupation through
+that writer precludes another arrival by then.
+
+- **Check move budgets independently.** verified:
+  [the forced swap](https://github.com/randomparity/voom-v2/issues/1433#issuecomment-8199812285)
+  cannot satisfy the unique live rooted address index in migration
+  0001. Neither location can leave first with one move each.
+
 #1422 combines eligible statements
 with the shared movement budget. #1423 reconciles conditional
 indexing and carried holds across earlier batches.
