@@ -88,6 +88,9 @@ pub async fn run_ffmpeg_transcode(
             command.arg("-metadata:s:v:0").arg(format!("{tag}="));
         }
     }
+    // FFmpeg marks the first sound and the first subtitle track as default when no track of that type
+    // is marked. It leaves the marks alone when any is stated, and `+0` changes none (#1438).
+    command.args(["-disposition:0", "+0"]);
     for ordinal in source.forced_subtitle_ordinals {
         command
             .arg(format!("-disposition:s:{ordinal}"))

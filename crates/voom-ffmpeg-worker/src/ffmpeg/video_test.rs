@@ -858,6 +858,8 @@ async fn vaapi_software_decode_uploads_nv12_to_the_bound_render_node() {
     copy
     -map_metadata
     0
+    -disposition:0
+    +0
     -f
     matroska
     <DIR>/out.mkv
@@ -923,6 +925,8 @@ async fn vaapi_software_decode_uploads_p010_and_names_main10_profile() {
     copy
     -map_metadata
     0
+    -disposition:0
+    +0
     -f
     matroska
     <DIR>/out.mkv
@@ -984,6 +988,8 @@ async fn vaapi_hardware_decode_stays_in_hardware_frames_with_no_filter() {
     copy
     -map_metadata
     0
+    -disposition:0
+    +0
     -f
     matroska
     <DIR>/out.mkv
@@ -1050,6 +1056,8 @@ async fn vaapi_hardware_decode_main10_names_profile_without_a_filter() {
     copy
     -map_metadata
     0
+    -disposition:0
+    +0
     -f
     matroska
     <DIR>/out.mkv
