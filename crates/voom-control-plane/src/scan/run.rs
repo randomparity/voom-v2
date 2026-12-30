@@ -9,7 +9,7 @@
 //! drives the session from there.
 
 use serde_json::json;
-use voom_core::{InventoryEntryId, ScanPatterns, ScanScope};
+use voom_core::{InventoryEntryId, ScanPatterns, ScanScope, ScanSessionStatus};
 use voom_store::repo::scan::sessions::{InventoryEntry, SqliteScanSessionRepo};
 
 use voom_core::{
@@ -122,6 +122,97 @@ impl ControlPlane {
         self.scan_session_repo()
             .inventory_page(root, after, limit)
             .await
+    }
+
+    /// Compare the entire canonical routing declaration with the session and
+    /// the active root, including the provider, scope and extension policy.
+    pub(super) async fn require_scan_lease_in_tx(
+        &self,
+        tx: &mut voom_store::StoreTx<'_>,
+        session: &super::ScanSession,
+        incarnation: voom_core::NodeIncarnationId,
+        starting: Option<voom_core::LeaseId>,
+        now: time::OffsetDateTime,
+    ) -> Result<(), VoomError> {
+        if session.scope != ScanScope::Inventory {
+            return if starting.is_some() {
+                Err(VoomError::Conflict("unexpected inventory lease".to_owned()))
+            } else {
+                Ok(())
+            };
+        }
+        let conflict =
+            || VoomError::Conflict("inventory requires its active owner lease".to_owned());
+        let repo = self.scan_session_repo();
+        let bound = repo.inventory_lease_in_tx(tx, session).await?;
+        let ((ScanSessionStatus::Requested, Some(lease_id), None)
+        | (ScanSessionStatus::Running, None, Some(lease_id))) = (session.status, starting, bound)
+        else {
+            return Err(conflict());
+        };
+        let lease = self
+            .leases()
+            .get_in_tx(tx, lease_id)
+            .await?
+            .ok_or_else(conflict)?;
+        let worker = self
+            .workers()
+            .get_in_tx(tx, lease.worker_id)
+            .await?
+            .ok_or_else(|| VoomError::database("scan lease references missing worker"))?;
+        let ticket_id = lease.ticket_id;
+        let ticket = self
+            .tickets()
+            .get_in_tx(tx, ticket_id)
+            .await?
+            .ok_or_else(|| VoomError::database("scan lease references missing ticket"))?;
+        if ticket.kind.as_str() != format!("{WORKFLOW_OPERATION_NAMESPACE}{SCAN_RUN_TICKET_KIND}") {
+            return Err(conflict());
+        }
+        let payload =
+            WorkflowTicketPayload::parse_ticket(ticket.kind.as_str(), ticket.payload.clone())
+                .map_err(|e| VoomError::database_context("inventory scan ticket", e))?;
+        let target = payload.rendered_payload["scan_session_id"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(ScanSessionId)
+            .ok_or_else(|| VoomError::database("inventory ticket has invalid scan session"))?;
+        if target != session.id {
+            return Err(conflict());
+        }
+        let effective = self
+            .libraries()
+            .effective_library_root_in_tx(tx, session.storage_root_id)
+            .await?
+            .ok_or_else(|| VoomError::database("missing storage root for scoped scan"))?;
+        let expected = scan_run_ticket_payload(
+            session,
+            session.owner_node_id,
+            session.storage_root_id,
+            session.idle_timeout_seconds,
+            effective.root.provider_locator.as_str(),
+            &effective.root.extension_allowlist,
+            &scan_patterns(&effective.root)?,
+        )?;
+        if ticket.payload != expected {
+            return Err(VoomError::database(format!(
+                "scan routing ticket {ticket_id} does not match session {}",
+                session.id
+            )));
+        }
+        if lease.state != voom_store::repo::execution::leases::LeaseState::Held
+            || lease.expires_at <= now
+            || worker.node_id != Some(session.owner_node_id)
+            || worker.node_incarnation_id != Some(incarnation)
+            || ticket.state != voom_store::repo::execution::tickets::TicketState::Leased
+        {
+            return Err(conflict());
+        }
+        if starting.is_some() {
+            repo.bind_inventory_lease_in_tx(tx, session.id, lease_id)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn request_selected_scan(

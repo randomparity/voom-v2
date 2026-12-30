@@ -153,6 +153,7 @@ fn slow_walk(root: std::path::PathBuf, moving: u64) -> OperationHandler {
                 OffsetDateTime::now_utc(),
                 request.progress_idle_deadline_ms,
                 Arc::clone(&progress),
+                false,
                 tokio::sync::mpsc::channel(1).1,
                 async move {
                     for elapsed in (0..2_200).step_by(100) {
@@ -187,6 +188,12 @@ async fn inventory_streams_primaries_and_targeted_verification_groups_sidecars()
             unreachable!("no successful terminal result")
         };
         assert_eq!(result["discovered_count"], count);
+        if count == 2 {
+            assert_eq!(
+                result["inventory_group_count"], 1,
+                "membership must follow streamed primaries"
+            );
+        }
         let mut candidates = Vec::new();
         for frame in &frames {
             if let ProgressFrame::Progress {
@@ -197,8 +204,15 @@ async fn inventory_streams_primaries_and_targeted_verification_groups_sidecars()
                 candidates.extend(decode_candidate_progress(value).unwrap());
             }
         }
-        assert_eq!(candidates.len(), count);
-        if count == 1 {
+        if count == 2 {
+            assert_eq!(candidates.len(), 3);
+            assert!(candidates[..2].iter().all(|c| c.sidecars.is_empty()));
+            assert_eq!(
+                candidates[2].sidecars[0].provider_relative_locator,
+                "movie/movie.srt"
+            );
+        } else {
+            assert_eq!(candidates.len(), 1);
             assert_eq!(
                 candidates[0].primary.provider_relative_locator,
                 "movie/movie.mkv"
@@ -291,7 +305,7 @@ fn frames_carry_decodable_candidates_then_the_result_counts() {
 
     let locked = voom_core::ProviderRelativeLocator::new("locked".to_owned()).unwrap();
     outcome.unread.push(locked);
-    let built = build_frames(LeaseId(42), 0, &outcome);
+    let built = build_frames(LeaseId(42), 0, &outcome, None);
     assert!(built.is_ok(), "frame build failed");
     let Some(frames) = built.ok() else {
         return;
@@ -358,7 +372,7 @@ fn empty_enumeration_terminates_with_only_a_zero_result_frame() {
         return;
     };
 
-    let built = build_frames(LeaseId(42), 0, &outcome);
+    let built = build_frames(LeaseId(42), 0, &outcome, None);
     let Some(frames) = built.ok() else {
         return;
     };
@@ -452,4 +466,58 @@ fn single_candidate_over_the_byte_budget_is_a_malformed_worker_result() {
         matches!(&batched, Err(ScanWorkerError::MalformedWorkerResult { .. })),
         "expected MalformedWorkerResult, got {batched:?}"
     );
+}
+
+#[tokio::test]
+async fn inventory_reassigns_the_cross_directory_tie_only_at_the_next_walk() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for folder in ["A", "B", "C", "D"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+    }
+    let mut payload = scan_request_payload(root.to_str().unwrap());
+    payload["scope"] = serde_json::json!("inventory");
+    for (primaries, added, winner) in [
+        (0, vec![], None),
+        (
+            2,
+            vec!["A/movie.mkv", "B/movie.en.srt", "D/movie.mkv"],
+            Some("A/movie.mkv"),
+        ),
+        (3, vec!["C/movie.en.mkv"], Some("C/movie.en.mkv")),
+    ] {
+        for file in added {
+            std::fs::write(root.join(file), b"dummy").unwrap();
+        }
+        let request = operation_request(OperationKind::ScanLibrary, payload.clone());
+        let frames = frames_in_time(operation_handler(), request).await;
+        let Some(ProgressFrame::Result {
+            payload: result, ..
+        }) = frames.last()
+        else {
+            unreachable!()
+        };
+        assert_eq!(result["discovered_count"], primaries);
+        assert_eq!(result["inventory_group_count"], u64::from(winner.is_some()));
+        let mut grouped = Vec::new();
+        for frame in &frames {
+            if let ProgressFrame::Progress {
+                payload: Some(value),
+                ..
+            } = frame
+            {
+                for candidate in decode_candidate_progress(value).unwrap() {
+                    if !candidate.sidecars.is_empty() {
+                        assert_eq!(candidate.sidecars.len(), 1);
+                        assert_eq!(
+                            candidate.sidecars[0].provider_relative_locator,
+                            "B/movie.en.srt"
+                        );
+                        grouped.push(candidate.primary.provider_relative_locator);
+                    }
+                }
+            }
+        }
+        assert_eq!(grouped, winner.into_iter().collect::<Vec<_>>());
+    }
 }

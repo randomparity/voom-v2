@@ -1,5 +1,5 @@
 //! Scan-session client methods over the node token envelope transport (ADR
-//! 0077). The pump drives four durable routes — start, batch, complete, fail —
+//! 0077). The pump drives five durable routes — start, batch, groups, complete, fail —
 //! with the same frozen-request retry discipline as every other control-plane
 //! call. Wire types mirror `voom-api`'s route contracts exactly; both ends
 //! reject unknown fields, so a drift between them fails loudly instead of
@@ -16,6 +16,8 @@ use crate::client::{ControlPlaneClient, RetryRequest};
 #[derive(Debug, Clone, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanStartRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<voom_core::LeaseId>,
     pub incarnation_id: NodeIncarnationId,
 }
 
@@ -42,10 +44,19 @@ pub struct ScanBatchRequest {
     pub observations: Vec<ScanObservationWire>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanGroupsRequest {
+    pub incarnation_id: NodeIncarnationId,
+    pub groups: Vec<voom_core::InventoryGroup>,
+}
+
 /// Wire body of `POST .../complete`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanCompleteRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inventory_group_count: Option<u64>,
     pub incarnation_id: NodeIncarnationId,
     pub last_sequence: Option<u64>,
     pub observation_count: u64,
@@ -120,6 +131,22 @@ impl ControlPlaneClient {
         self.send(
             &format!(
                 "/v1/scan/node/{node_id}/session/{}/start",
+                scan_session_id.0
+            ),
+            request,
+        )
+        .await
+    }
+
+    pub async fn stage_inventory_groups(
+        &self,
+        node_id: u64,
+        scan_session_id: ScanSessionId,
+        request: &RetryRequest<ScanGroupsRequest>,
+    ) -> Result<u64, VoomError> {
+        self.send(
+            &format!(
+                "/v1/scan/node/{node_id}/session/{}/groups",
                 scan_session_id.0
             ),
             request,

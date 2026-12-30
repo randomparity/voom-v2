@@ -156,6 +156,7 @@ async fn scan_session_routes_are_registered_at_the_approved_paths() {
 
     for (method, path) in [
         ("POST", "/v1/scan/node/1/session/1/start"),
+        ("POST", "/v1/scan/node/1/session/1/groups"),
         ("POST", "/v1/scan/node/1/session/1/batch/0"),
         ("POST", "/v1/scan/node/1/session/1/complete"),
         ("POST", "/v1/scan/node/1/session/1/fail"),
@@ -996,6 +997,7 @@ async fn scan_route_body_processing_uses_the_shared_request_deadline_envelope() 
 #[test]
 fn scan_start_hash_binds_method_node_session_and_body() {
     let request = StartRequest {
+        lease_id: None,
         incarnation_id: INCARNATION.parse().unwrap(),
     };
     let first = stable_request_hash("POST", "/v1/scan/node/1/session/7/start", &request).unwrap();
@@ -1014,6 +1016,7 @@ fn scan_start_hash_binds_method_node_session_and_body() {
     let other_method =
         stable_request_hash("PUT", "/v1/scan/node/1/session/7/start", &request).unwrap();
     let other_body = StartRequest {
+        lease_id: None,
         incarnation_id: OTHER_INCARNATION.parse().unwrap(),
     };
     let other_body =
@@ -1055,6 +1058,7 @@ fn scan_fail_hash_binds_node_session_and_every_body_field() {
 #[test]
 fn scan_complete_hash_binds_node_session_and_every_body_field() {
     let request = CompleteRequest {
+        inventory_group_count: None,
         incarnation_id: INCARNATION.parse().unwrap(),
         last_sequence: Some(3),
         observation_count: 4,
@@ -1069,6 +1073,7 @@ fn scan_complete_hash_binds_node_session_and_every_body_field() {
             "POST",
             "/v1/scan/node/1/session/7/complete",
             &CompleteRequest {
+                inventory_group_count: None,
                 incarnation_id: OTHER_INCARNATION.parse().unwrap(),
                 last_sequence: Some(3),
                 observation_count: 4,
@@ -1080,6 +1085,7 @@ fn scan_complete_hash_binds_node_session_and_every_body_field() {
             "POST",
             "/v1/scan/node/1/session/7/complete",
             &CompleteRequest {
+                inventory_group_count: None,
                 incarnation_id: INCARNATION.parse().unwrap(),
                 last_sequence: None,
                 observation_count: 4,
@@ -1091,6 +1097,7 @@ fn scan_complete_hash_binds_node_session_and_every_body_field() {
             "POST",
             "/v1/scan/node/1/session/7/complete",
             &CompleteRequest {
+                inventory_group_count: None,
                 incarnation_id: INCARNATION.parse().unwrap(),
                 last_sequence: Some(3),
                 observation_count: 5,
@@ -1232,6 +1239,11 @@ async fn assert_generic_unauthorized_with_secrets(
 
 fn scan_route_cases(session_id: u64, incarnation_id: &str) -> Vec<ScanRouteCase> {
     vec![
+        mutation_case(
+            format!("/v1/scan/node/{{node_id}}/session/{session_id}/groups"),
+            inventory_page(incarnation_id),
+            "scan.groups",
+        ),
         mutation_case(
             format!("/v1/scan/node/{{node_id}}/session/{session_id}/start"),
             json!({"incarnation_id": incarnation_id}),
@@ -1571,4 +1583,44 @@ impl HttpBody for OneFrameThenPending {
             Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"{")))))
         }
     }
+}
+
+fn inventory_page(incarnation: &str) -> Value {
+    let member = |path: &str| {
+        json!({
+            "provider_relative_locator":path, "provider_object_identity":"private-object",
+            "size_bytes":1, "modified_at":"2026-01-01T00:00:00Z"
+        })
+    };
+    let mut audio = member("private-locator.ogg");
+    audio["kind"] = json!("external_audio");
+    json!({"incarnation_id":incarnation, "groups":[{
+        "primary":member("private-locator.mkv"),"sidecars":[audio]}]})
+}
+
+#[tokio::test]
+async fn missing_group_session_replays_after_creation_and_binds_member_facts() {
+    let fixture = scan_fixture().await;
+    let path = "/v1/scan/node/{node_id}/session/1/groups";
+    let body = inventory_page(INCARNATION);
+    let first = fixture.post(path, "missing", body.clone()).await;
+    assert_route_error(first, StatusCode::NOT_FOUND, "NOT_FOUND", "scan.groups").await;
+    let session = fixture.request_session().await;
+    assert_eq!(session.id.0, 1);
+    let retry = fixture.post(path, "missing", body.clone()).await;
+    assert_route_error(retry, StatusCode::NOT_FOUND, "NOT_FOUND", "scan.groups").await;
+    let mut changed = body.clone();
+    changed["groups"][0]["sidecars"][0]["size_bytes"] = json!(2);
+    assert_error(
+        fixture.post(path, "missing", changed).await,
+        StatusCode::CONFLICT,
+        "CONFLICT",
+    )
+    .await;
+    assert_error(
+        fixture.post(path, "fresh", body).await,
+        StatusCode::CONFLICT,
+        "CONFLICT",
+    )
+    .await;
 }

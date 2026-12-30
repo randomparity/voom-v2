@@ -6,7 +6,7 @@ your own in any language, without a change in VOOM
 ([ADR 0189](adr/0189-scorers-are-workers.md)).
 
 A scorer is part of a worker: a program that the node agent starts and asks over HTTP. This guide
-describes **worker protocol 22**.
+describes **worker protocol 23**.
 
 > A scorer has all rights of the agent's user. VOOM does not put it in a sandbox. Only install
 > programs that you trust.
@@ -137,16 +137,16 @@ requests below must be answered within 10 seconds.
 
 ### `/v1/handshake`
 
-`{"offered": 22}` gets the answer `{"agreed": 22}`. For another version answer
-`{"code": "UNSUPPORTED_PROTOCOL_VERSION", "offered": 21, "expected": 22}`.
+`{"offered": 23}` gets the answer `{"agreed": 23}`. For another version answer
+`{"code": "UNSUPPORTED_PROTOCOL_VERSION", "offered": 22, "expected": 23}`.
 
 ### `/v1/identity`
 
 The program proves that it is the one that the agent started. The request is
-`{"offered": 22, "challenge": "<16 bytes in hex>"}` and the answer:
+`{"offered": 23, "challenge": "<16 bytes in hex>"}` and the answer:
 
 ```json
-{"worker_id": 7, "worker_epoch": 2, "protocol_version": 22, "proof": "<32 bytes in hex>"}
+{"worker_id": 7, "worker_epoch": 2, "protocol_version": 23, "proof": "<32 bytes in hex>"}
 ```
 
 The proof uses [BLAKE3](https://github.com/BLAKE3-team/BLAKE3). Numbers are big-endian:
@@ -154,7 +154,7 @@ The proof uses [BLAKE3](https://github.com/BLAKE3-team/BLAKE3). Numbers are big-
 ```text
 context = "voom-worker-identity-v1"
 key     = derive_key(context, VOOM_WORKER_SECRET)
-message = context ‖ u32(22) ‖ challenge ‖ u64(worker_id) ‖ u64(worker_epoch) ‖ u32(22)
+message = context ‖ u32(23) ‖ challenge ‖ u64(worker_id) ‖ u64(worker_epoch) ‖ u32(23)
 proof   = keyed_hash(key, message)
 ```
 
@@ -164,7 +164,7 @@ This is the request for work. Check these headers first:
 
 | Header | Value | Otherwise refuse with |
 |---|---|---|
-| `X-Voom-Protocol-Version` | `22` | `UNSUPPORTED_PROTOCOL_VERSION` with `offered` and `expected` |
+| `X-Voom-Protocol-Version` | `23` | `UNSUPPORTED_PROTOCOL_VERSION` with `offered` and `expected` |
 | `X-Voom-Worker-Id` | `VOOM_WORKER_ID` | 401 `UNKNOWN_WORKER_ID` with `presented` |
 | `X-Voom-Worker-Epoch` | `VOOM_WORKER_EPOCH` | 401 `STALE_WORKER_EPOCH` with `presented` and `current` |
 | `Authorization` | `Bearer <VOOM_WORKER_SECRET>` | 401 `UNAUTHORIZED_BEARER` |

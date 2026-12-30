@@ -226,3 +226,28 @@ async fn a_stored_pattern_that_can_match_nothing_stops_the_scan() {
     assert_eq!(session_count(&cp).await, 0);
     assert_eq!(ticket_count(&cp).await, 0);
 }
+
+#[tokio::test]
+async fn inventory_uses_the_scan_ticket_and_the_owners_read_grant() {
+    let (cp, _tmp) = cp().await;
+    let root = seeded_root(&cp, "inventory", "/tmp/unused-inventory").await;
+    let ScanRunOutcome::Requested(run) = cp.request_inventory(root, 30).await.unwrap() else {
+        unreachable!()
+    };
+    let ticket = cp.tickets().get(run.ticket_id).await.unwrap().unwrap();
+    let payload =
+        WorkflowTicketPayload::parse_ticket(ticket.kind.as_str(), ticket.payload).unwrap();
+    assert_eq!(payload.operation, voom_core::OperationKind::ScanLibrary);
+    assert_eq!(payload.rendered_payload["scope"], "inventory");
+    assert_eq!(payload.rendered_payload["source_storage_root_id"], root.0);
+    assert_eq!(
+        payload.rendered_payload["scan_session_id"],
+        run.scan_session_id.to_string()
+    );
+    let access = payload.declared_artifact_access.unwrap();
+    assert_eq!(access.entries().len(), 1);
+    assert_eq!(
+        access.entries()[0].rights,
+        [voom_core::ArtifactAccessRight::Read]
+    );
+}

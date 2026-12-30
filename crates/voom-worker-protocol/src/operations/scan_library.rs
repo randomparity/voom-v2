@@ -20,7 +20,7 @@ pub const MAX_PROGRESS_PAYLOAD_BYTES: usize = 32 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanLibraryRequest {
-    /// Inventory streams primaries immediately. Verification still groups all sidecars.
+    /// Inventory streams primaries before nonempty groups. Verification groups all sidecars.
     #[serde(default)]
     pub scope: voom_core::ScanScope,
     /// Canonical filesystem path of the storage root this run addresses.
@@ -59,6 +59,9 @@ pub struct ScanCandidateFile {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanLibraryResult {
+    /// Count of nonempty groups following the primary sightings (inventory only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_group_count: Option<u64>,
     pub discovered_count: u64,
     pub skipped_count: u64,
     /// Files and folders that are there but could not be read.
@@ -111,6 +114,11 @@ pub fn decode_candidate_progress(
     }
     let parsed: ProgressCandidates = serde_json::from_value(payload.clone())
         .map_err(|error| ScanProgressDecodeError::new(format!("decode: {error}")))?;
+    if parsed.candidates.len() > MAX_PROGRESS_CANDIDATES {
+        return Err(ScanProgressDecodeError::new(
+            "candidate frame bound exceeded",
+        ));
+    }
     Ok(parsed.candidates)
 }
 

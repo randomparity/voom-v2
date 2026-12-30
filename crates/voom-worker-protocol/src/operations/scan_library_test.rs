@@ -47,6 +47,7 @@ fn request_round_trips_and_rejects_unknown_fields() {
 fn result_round_trips() {
     let result = ScanLibraryResult {
         discovered_count: 3,
+        inventory_group_count: None,
         skipped_count: 1,
         unread: Vec::new(),
     };
@@ -120,4 +121,22 @@ fn sidecar_kind_rides_on_sidecar_entries_only() {
     };
     let payload = encode_candidate_progress(std::slice::from_ref(&group)).unwrap();
     assert_eq!(decode_candidate_progress(&payload).unwrap(), vec![group]);
+}
+
+#[test]
+fn inventory_distinguishes_a_completed_singleton_walk_from_unreported_membership() {
+    let wire = json!({"discovered_count":1,"skipped_count":0,"inventory_group_count":0});
+    let parsed = serde_json::from_value::<ScanLibraryResult>(wire.clone());
+    assert!(parsed.is_ok(), "{parsed:?}");
+    assert_eq!(serde_json::to_value(parsed.unwrap()).unwrap(), wire);
+}
+
+#[test]
+fn progress_decoder_enforces_count_even_when_the_bytes_fit() {
+    let mut item = candidate("a");
+    item.primary.modified_at.clear();
+    item.primary.provider_object_identity.clear();
+    let payload = json!({"candidates": vec![item; MAX_PROGRESS_CANDIDATES + 1]});
+    assert!(serde_json::to_vec(&payload).unwrap().len() <= MAX_PROGRESS_PAYLOAD_BYTES);
+    assert!(decode_candidate_progress(&payload).is_err());
 }

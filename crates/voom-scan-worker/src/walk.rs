@@ -354,10 +354,6 @@ impl Walker<'_> {
             .ok_or_else(|| io::Error::other("the file has no inode number"))?;
         let size_bytes = metadata.len();
         if let Some(kind) = sidecar {
-            // Associations need the complete primary set. Resolve them during verification.
-            if self.inventory.is_some() {
-                return Ok(());
-            }
             self.pending_sidecars.push((
                 relative.to_owned(),
                 WalkFile {
@@ -377,9 +373,9 @@ impl Walker<'_> {
                 kind: None,
             };
             if let Some(sender) = &self.inventory {
-                return sender
-                    .blocking_send(primary)
-                    .map_err(|_| io::Error::other("inventory receiver closed"));
+                sender
+                    .blocking_send(primary.clone())
+                    .map_err(|_| io::Error::other("inventory receiver closed"))?;
             }
             self.primary_locators.push(relative.to_owned());
             self.outcome.candidates.push(WalkCandidate {

@@ -10,6 +10,47 @@ use voom_core::{
 };
 
 impl SqliteScanSessionRepo {
+    /// Read the original lease without adopting another lease of the ticket.
+    pub async fn inventory_lease_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        session: &ScanSession,
+    ) -> Result<Option<LeaseId>, VoomError> {
+        let binding = sqlx::query(
+            "SELECT s.scoped_lease_id, l.id AS lease_id FROM scan_sessions s
+             LEFT JOIN leases l ON l.id=s.scoped_lease_id WHERE s.id=?",
+        )
+        .bind(i64_from_u64(session.id.0, "inventory session")?)
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("inventory binding", e))?;
+        binding_id(&binding, &session.scope)
+    }
+
+    /// Bind once, in the transaction that starts the authorized inventory.
+    pub async fn bind_inventory_lease_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        id: ScanSessionId,
+        lease: LeaseId,
+    ) -> Result<(), VoomError> {
+        let result = sqlx::query(
+            "UPDATE scan_sessions SET scoped_lease_id=? WHERE id=? AND scope='inventory'
+             AND status='requested' AND scoped_lease_id IS NULL",
+        )
+        .bind(i64_from_u64(lease.0, "inventory lease")?)
+        .bind(i64_from_u64(id.0, "inventory session")?)
+        .execute(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("bind inventory lease", e))?;
+        if result.rows_affected() != 1 {
+            return Err(VoomError::Conflict(
+                "inventory cannot bind this lease".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Stage 1–256 nonempty groups. The caller authorizes delivery and owns
     /// the outer transaction, which can still commit after a rejected page.
     pub async fn stage_inventory_groups_in_tx(
@@ -22,15 +63,7 @@ impl SqliteScanSessionRepo {
             .mutation_session_in_tx(tx, id)
             .await?
             .ok_or_else(mismatch)?;
-        let binding = sqlx::query(
-            "SELECT s.scoped_lease_id, l.id AS lease_id FROM scan_sessions s
-             LEFT JOIN leases l ON l.id=s.scoped_lease_id WHERE s.id=?",
-        )
-        .bind(i64_from_u64(id.0, "inventory session")?)
-        .fetch_one(tx.raw_conn())
-        .await
-        .map_err(|e| VoomError::database_context("inventory binding", e))?;
-        if binding_id(&binding, &session.scope)?.is_none()
+        if self.inventory_lease_in_tx(tx, &session).await?.is_none()
             || session.status != ScanSessionStatus::Running
             || !(1..=256).contains(&groups.len())
         {

@@ -30,6 +30,7 @@ use crate::{
     AppState, bad_args_response, ok_response, unauthorized_response, voom_route_error_response,
 };
 
+const GROUPS_COMMAND: &str = "scan.groups";
 const START_COMMAND: &str = "scan.start";
 const BATCH_COMMAND: &str = "scan.batch";
 const COMPLETE_COMMAND: &str = "scan.complete";
@@ -41,7 +42,16 @@ const MAX_PAGE_LIMIT: u32 = 100;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct GroupsRequest {
+    incarnation_id: NodeIncarnationId,
+    groups: Vec<voom_core::InventoryGroup>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct StartRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease_id: Option<voom_core::LeaseId>,
     incarnation_id: NodeIncarnationId,
 }
 
@@ -68,6 +78,8 @@ struct ScanObservationRequest {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct CompleteRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inventory_group_count: Option<u64>,
     incarnation_id: NodeIncarnationId,
     last_sequence: Option<u64>,
     observation_count: u64,
@@ -157,6 +169,10 @@ pub(crate) fn routes() -> axum::Router<AppState> {
             post(start),
         )
         .route(
+            "/v1/scan/node/{node_id}/session/{session_id}/groups",
+            post(groups),
+        )
+        .route(
             "/v1/scan/node/{node_id}/session/{session_id}/batch/{sequence}",
             post(batch),
         )
@@ -202,18 +218,66 @@ async fn start(
         Err(message) => return bad_args_response(START_COMMAND, message),
     };
     match control_plane
-        .start_scan_session(RemoteScanStartInput {
-            node_id,
-            scan_session_id: session_id,
-            incarnation_id: request.incarnation_id,
-            token,
-            idempotency_key,
-            request_hash,
-        })
+        .start_scoped_scan_session(
+            RemoteScanStartInput {
+                node_id,
+                scan_session_id: session_id,
+                incarnation_id: request.incarnation_id,
+                token,
+                idempotency_key,
+                request_hash,
+            },
+            request.lease_id,
+        )
         .await
     {
         Ok(outcome) => ok_response(START_COMMAND, ScanStartResponse::from(outcome)),
         Err(error) => voom_route_error_response(START_COMMAND, &error),
+    }
+}
+
+async fn groups(
+    State(state): State<AppState>,
+    path: Result<Path<(u64, u64)>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Json<JsonValue>, JsonRejection>,
+) -> Response {
+    let (token, idempotency_key) = match request_credentials(&headers) {
+        Ok(credentials) => credentials,
+        Err(error) => return credentials_error_response(GROUPS_COMMAND, error),
+    };
+    let Some(control_plane) = configured_control_plane(state) else {
+        return not_configured_response(GROUPS_COMMAND);
+    };
+    let (node_id, session_id) = match scan_path(path) {
+        Ok(path) => path,
+        Err(message) => return bad_args_response(GROUPS_COMMAND, message),
+    };
+    let request = match request_body::<GroupsRequest>(body) {
+        Ok(request) => request,
+        Err(response) => return request_error_response(GROUPS_COMMAND, response),
+    };
+    let route = format!("/v1/scan/node/{node_id}/session/{session_id}/groups");
+    let request_hash = match stable_request_hash("POST", &route, &request) {
+        Ok(hash) => hash,
+        Err(message) => return bad_args_response(GROUPS_COMMAND, message),
+    };
+    match control_plane
+        .stage_inventory_groups(
+            RemoteScanStartInput {
+                node_id,
+                scan_session_id: session_id,
+                incarnation_id: request.incarnation_id,
+                token,
+                idempotency_key,
+                request_hash,
+            },
+            request.groups,
+        )
+        .await
+    {
+        Ok(outcome) => ok_response(GROUPS_COMMAND, outcome),
+        Err(error) => voom_route_error_response(GROUPS_COMMAND, &error),
     }
 }
 
@@ -295,17 +359,20 @@ async fn complete(
         Err(message) => return bad_args_response(COMPLETE_COMMAND, message),
     };
     match control_plane
-        .complete_scan_session(RemoteScanCompleteInput {
-            node_id,
-            scan_session_id: session_id,
-            incarnation_id: request.incarnation_id,
-            token,
-            idempotency_key,
-            request_hash,
-            last_sequence: request.last_sequence,
-            observation_count: request.observation_count,
-            unread: request.unread,
-        })
+        .complete_scoped_scan_session(
+            RemoteScanCompleteInput {
+                node_id,
+                scan_session_id: session_id,
+                incarnation_id: request.incarnation_id,
+                token,
+                idempotency_key,
+                request_hash,
+                last_sequence: request.last_sequence,
+                observation_count: request.observation_count,
+                unread: request.unread,
+            },
+            request.inventory_group_count,
+        )
         .await
     {
         Ok(outcome) => ok_response(COMPLETE_COMMAND, outcome),

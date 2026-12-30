@@ -108,6 +108,7 @@ fn handle_operation(req: OperationRequest) -> OperationFuture {
             accepted_at,
             req.progress_idle_deadline_ms,
             Arc::clone(&progress),
+            inventory.is_some(),
             receiver,
             async move { run_scan(&payload, progress, inventory).await },
         ))
@@ -121,6 +122,7 @@ fn stream_operation<F>(
     accepted_at: OffsetDateTime,
     progress_idle_deadline_ms: u32,
     progress: Arc<AtomicU64>,
+    is_inventory: bool,
     mut receiver: tokio::sync::mpsc::Receiver<WalkFile>,
     walk: F,
 ) -> OperationDispatch
@@ -178,9 +180,7 @@ where
         };
         let frames = walked
             .and_then(|outcome| {
-                if streamed == 0 { return build_frames(lease_id, seq, &outcome); }
-                Ok(vec![ProgressFrame::Result {lease_id,seq,emitted_at:OffsetDateTime::now_utc(),
-                  payload:serde_json::json!({"discovered_count": streamed,"skipped_count": outcome.skipped_count})}])
+                build_frames(lease_id, seq, &outcome, is_inventory.then_some(streamed))
             })
             .unwrap_or_else(|error| vec![error_frame(lease_id, seq, &error)]);
         for frame in &frames {
@@ -231,10 +231,12 @@ fn build_frames(
     lease_id: voom_core::LeaseId,
     first_seq: u64,
     outcome: &WalkOutcome,
+    streamed: Option<u64>,
 ) -> Result<Vec<ProgressFrame>, ScanWorkerError> {
     let candidates: Vec<ScanCandidate> = outcome
         .candidates
         .iter()
+        .filter(|c| streamed.is_none() || !c.sidecars.is_empty())
         .map(|candidate| ScanCandidate {
             primary: wire_file(&candidate.primary),
             sidecars: candidate.sidecars.iter().map(wire_file).collect(),
@@ -250,7 +252,8 @@ fn build_frames(
         seq += 1;
     }
     let payload = serde_json::to_value(ScanLibraryResult {
-        discovered_count,
+        inventory_group_count: streamed.map(|_| discovered_count),
+        discovered_count: streamed.unwrap_or(discovered_count),
         skipped_count: outcome.skipped_count,
         unread: outcome.unread.clone(),
     })

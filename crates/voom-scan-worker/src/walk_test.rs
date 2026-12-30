@@ -859,3 +859,65 @@ fn a_file_that_is_left_out_cannot_be_verified() {
     assert!(error.message.contains("leave this file out"), "{error}");
     assert!(scan_with(dir.path(), &[], &["other"], &scope).is_ok());
 }
+
+#[test]
+fn inventory_respects_left_out_contenders_and_keeps_the_full_matchers_roles() {
+    let dir = TempDir::new().unwrap();
+    for path in [
+        "A/movie.mkv",
+        "A/movie.ogg",
+        "A/movie-trailer.mkv",
+        "A/movie.jpg",
+        "A/movie.nfo",
+        "A/movie.en.srt",
+        "B/movie.en.mkv",
+        "C/movie.mkv",
+        "C/movie.srt",
+        ".voom-held/movie.ass",
+    ] {
+        write_file(dir.path(), path, b"x");
+    }
+    let patterns = ScanPatterns {
+        include: vec![],
+        exclude: vec!["C/movie.mkv".to_owned()],
+    };
+    let (sender, mut files) = tokio::sync::mpsc::channel(8);
+    let outcome = walk_root(
+        dir.path(),
+        &[],
+        &patterns,
+        &AtomicU64::new(0),
+        &voom_core::ScanScope::Inventory,
+        Some(sender),
+    )
+    .unwrap();
+    assert_eq!(
+        files.blocking_recv().unwrap().locator.as_str(),
+        "A/movie.mkv"
+    );
+    assert_eq!(
+        files.blocking_recv().unwrap().locator.as_str(),
+        "B/movie.en.mkv"
+    );
+    assert!(files.blocking_recv().is_none());
+    assert_eq!(
+        primary_locators(&outcome),
+        ["A/movie.mkv", "B/movie.en.mkv"]
+    );
+    assert!(outcome.candidates[1].sidecars.is_empty());
+    let roles = outcome.candidates[0]
+        .sidecars
+        .iter()
+        .map(|s| s.kind.unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        roles,
+        [
+            "trailer",
+            "external_subtitle",
+            "poster",
+            "nfo",
+            "external_audio"
+        ]
+    );
+}
