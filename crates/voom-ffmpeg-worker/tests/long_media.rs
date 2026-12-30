@@ -30,11 +30,13 @@ struct Media {
 }
 
 impl Media {
-    /// Pictures of this many seconds with a little surround sound: encoding all of it takes long.
-    fn new(seconds: u32) -> Self {
+    /// Pictures of ten seconds each with a little surround sound. The time for the tools grows with
+    /// the stated length, and their work only with the number of pictures.
+    fn new(pictures: u32) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let tools = preflight_from_process_env().unwrap();
-        let video = format!("testsrc2=size=64x64:rate=1:duration={seconds}");
+        let seconds = pictures * 10;
+        let video = format!("testsrc2=size=64x64:rate=1/10:duration={seconds}");
         let sound = "anullsrc=channel_layout=5.1:sample_rate=48000:duration=2";
         let made = Command::new(&tools.ffmpeg_path)
             .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", &video])
@@ -156,7 +158,7 @@ async fn expected(path: &Path) -> serde_json::Value {
 
 #[tokio::test]
 async fn long_media_gets_more_time_in_every_operation() {
-    let media = Media::new(25 * 60);
+    let media = Media::new(25 * 60); // More than four hours: 50 times the limit.
     let (video, converted, added, extracted, checked) = tokio::join!(
         media.convert_video(),
         media.convert_audio("converted.mkv", None),
