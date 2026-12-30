@@ -589,6 +589,7 @@ pub(super) async fn validate_completion(
         retirements: BTreeSet::new(),
         witnesses: BTreeMap::new(),
         witness_sizes: BTreeMap::new(),
+        immobile_through: BTreeMap::new(),
         marks: BTreeMap::new(),
         sidecars: BTreeSet::new(),
         primaries: Primaries::load(tx, session, &mut chronology).await?,
@@ -675,6 +676,7 @@ struct History {
     retirements: BTreeSet<(InventoryEntryId, ScanSessionId)>,
     witnesses: BTreeMap<(InventoryEntryId, ScanSessionId), FileLocationId>,
     witness_sizes: BTreeMap<FileLocationId, u64>,
+    immobile_through: BTreeMap<FileLocationId, ScanSessionId>,
     marks: BTreeMap<ScanSessionId, Option<FileLocationId>>,
     sidecars: BTreeSet<(ScanSessionId, InventoryEntryId)>,
     primaries: Primaries,
@@ -971,6 +973,7 @@ impl History {
                 if checked_u64(row, "epoch")? == 1 {
                     let id = FileLocationId(checked_u64(row, "id")?);
                     self.witnesses.insert(key, id);
+                    self.immobile_through.insert(id, scan);
                     self.witness_sizes
                         .insert(id, required_version_size(row, "witness_size")?);
                 }
@@ -3718,18 +3721,11 @@ impl History {
         super::tests::INDEX_TRIALS.set(super::tests::INDEX_TRIALS.get() + 1);
         // An unmoved location has to remain on this root from
         // allocation through its last witness, even without a hold.
-        let mut through = BTreeMap::new();
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for (&entry, holds) in &self.holds {
             groups.entry(holds.held()).or_default().push((entry, holds));
-            if let Some((id, _)) = holds.live {
-                through.insert(id, current);
-            }
         }
-        for (&(_, scan), &id) in &self.witnesses {
-            through.insert(id, scan);
-        }
-        for &id in through.keys() {
+        for &id in self.immobile_through.keys() {
             groups.entry(Some(id)).or_default();
         }
         let minimum = groups.keys().flatten().next().copied();
@@ -3774,7 +3770,7 @@ impl History {
             }
             // Allocation can follow a scan's own start. A later
             // excluding start needs a move to reach this root.
-            if let Some(&end) = through.get(&id)
+            if let Some(&end) = self.immobile_through.get(&id)
                 && excluded
                     .range(..=end)
                     .next_back()
@@ -3922,17 +3918,20 @@ impl Holds {
     fn read(
         history: &mut History,
         row: &sqlx::sqlite::SqliteRow,
-        source: &ScanSession,
+        current: &ScanSession,
         position: BatchPosition,
         path: &ProviderRelativeLocator,
         held: Option<FileLocationId>,
     ) -> Result<Self, VoomError> {
         let delivery = held
-            .map(|id| history.hold(row, id, source.storage_root_id, path, position))
+            .map(|id| history.hold(row, id, current.storage_root_id, path, position))
             .transpose()?;
         let live = if let Some(id) = super::optional_file_location_id(row, "live_id")?
             && checked_u64(row, "live_epoch")? == 0
         {
+            // Verification clears the hold, but the live location still
+            // constrains higher allocations through the current scan.
+            history.immobile_through.insert(id, current.id);
             Some((id, required_version_size(row, "live_size")?))
         } else {
             None
@@ -4068,8 +4067,8 @@ fn validate_source(
         history.defer(position, newer)?;
         return Ok(None);
     }
-    let mut holds = if next.is_none() && !verified {
-        Holds::read(history, row, source, position, &path, held)?
+    let mut holds = if next.is_none() {
+        Holds::read(history, row, session, position, &path, held)?
     } else {
         history.holds.remove(&entry).unwrap_or_default()
     };

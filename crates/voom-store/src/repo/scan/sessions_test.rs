@@ -10805,7 +10805,13 @@ mod inventory {
 
     #[tokio::test]
     async fn inventory_hold_index_carried_id_dates_lower_delivery_before_empty_start() {
-        for (reverse, held) in [(false, true), (true, true), (true, false)] {
+        for (reverse, held, published) in [
+            (false, true, false),
+            (true, true, false),
+            (true, false, false),
+            (true, false, true),
+            (false, false, true),
+        ] {
             let (pool, db) = fresh_pool().await;
             let mut w = Walks::from_database(pool.clone(), db).await;
             w.retire(w.location).await;
@@ -10825,7 +10831,9 @@ mod inventory {
                 w.alias("z.mkv").await;
             } else {
                 w.alias("lower.mkv").await;
-                carry_files.push(observation("lower.mkv"));
+                if !published {
+                    carry_files.push(observation("lower.mkv"));
+                }
             }
             let later = w.alias("film.mkv").await;
             w.retire(later).await;
@@ -10836,6 +10844,21 @@ mod inventory {
             w.interrupt(empty).await;
             let carry = w.start(ScanScope::Full).await;
             w.record(carry, carry_files, false).await.unwrap();
+            if published {
+                let lower = ScanObservation {
+                    evidence: full(1).evidence,
+                    ..observation("lower.mkv")
+                };
+                w.record(carry, vec![lower], true).await.unwrap();
+                let verified: bool = sqlx::query_scalar(
+                    "SELECT verified_at IS NOT NULL AND withheld_location_id IS NULL
+                     FROM inventory_entries WHERE provider_relative_locator='lower.mkv'",
+                )
+                .fetch_one(w.tx.raw_conn())
+                .await
+                .unwrap();
+                assert!(verified);
+            }
             w.interrupt(carry).await;
 
             // z's equal-size hold forces the full batch to be indexed.
