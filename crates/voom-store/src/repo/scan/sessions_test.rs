@@ -9619,6 +9619,37 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_primary_pair_can_take_over_after_the_start() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let prior = w.alias("other.mkv").await;
+        let first = w.start(ScanScope::Inventory).await;
+        w.retire(prior).await;
+        w.tx.commit().await.unwrap();
+        // Marks 2, 3, 3. Primary 3 can be allocated directly at
+        // other after 2 releases it and before this inventory writes.
+        let primary = seed_rooted_location(&pool, w.root, "other.mkv").await;
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        let mut other = observation("other.mkv");
+        other.size_bytes = 2;
+        w.record(first, vec![film(1), other], false).await.unwrap();
+        w.finish(first).await;
+        let full = w.start(ScanScope::Full).await;
+        w.skip_both(full).await;
+        sqlx::query(
+            "UPDATE file_locations SET provider_relative_locator='final.mkv', epoch=1 WHERE id=?",
+        )
+        .bind(primary)
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        w.add_bundle(None).await;
+        w.accept_possible_hold().await;
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_primary_pair_acquired_after_start_must_cover_the_lookup() {
         for witnessed in [true, false] {
             for (moves, displaced) in [(3, true), (2, false), (2, true)] {

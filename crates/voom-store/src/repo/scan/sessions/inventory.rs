@@ -2217,7 +2217,7 @@ impl Primaries {
         }
         let paid = visit.initial.as_ref().filter(|v| seen < v.until).map(|v| {
             (
-                v.allocated.min(seen),
+                Endpoint(v.allocated, Phase::Start).min(Endpoint(seen, Phase::Writer)),
                 v.delayed.as_ref().and_then(WaitingMove::from_address),
             )
         });
@@ -2273,9 +2273,7 @@ impl Primaries {
             // even if no exact start gives it a compulsory stay.
             let successor = self.next_immobile(from, pin.id).map(|(_, start)| start);
             let displaced = successor.is_some_and(|start| start <= pin.seen)
-                || address.is_some_and(|a| {
-                    a.until_conflict(Endpoint(at, Phase::Start), pin.seen + 1) <= pin.seen
-                });
+                || address.is_some_and(|a| a.until_conflict(at, pin.seen + 1) <= pin.seen);
             if displaced {
                 let Some(movement) = paid else {
                     return;
@@ -2636,7 +2634,7 @@ struct PinnedVisit {
     last: Option<Endpoint>,
     retirement: Option<Endpoint>,
     movement: WaitingMove,
-    paid: Option<(usize, Option<WaitingMove>)>,
+    paid: Option<(Endpoint, Option<WaitingMove>)>,
 }
 
 struct Waiting {
