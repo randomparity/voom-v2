@@ -744,3 +744,76 @@ fn inventory_hold_path_primary_pair_prices_only_writers_before_release() {
         }
     }
 }
+
+#[test]
+fn inventory_hold_path_primary_pair_prices_a_trip_back_to_the_same_site() {
+    let film = FileLocationId(1);
+    let primary = FileLocationId(2);
+    let prior = FileLocationId(3);
+    let alias = FileLocationId(4);
+    let site = InventoryEntryId(2);
+    for away in [3, 8, 32] {
+        for displaced in [true, false] {
+            for (paid, moves) in [(false, 2), (false, 3), (true, 2), (true, 3), (true, 4)] {
+                let mut index = Primaries::default();
+                let mut starts = Starts {
+                    ordered: vec![Some(alias); away],
+                    ..Starts::default()
+                };
+                starts.ordered[0] = Some(if paid { prior } else { film });
+                starts.ordered.extend([Some(film), Some(primary)]);
+                let n = starts.ordered.len();
+                starts.high = vec![Some(alias); n];
+                starts.high[0] = starts.ordered[0];
+                starts.witnessed.insert(primary, vec![away + 1]);
+                starts.witnessed.insert(prior, vec![0]);
+                starts.witnessed.insert(alias, (1..away).collect());
+                starts.lookups.insert(primary, vec![0]);
+                for (pos, &mark) in starts.ordered.iter().enumerate() {
+                    starts.marks.insert((mark, pos));
+                    index.scans.insert(ScanSessionId(pos as u64), pos);
+                }
+                index.index_starts(&starts.ordered);
+                index.assets.insert(primary, FileAssetId(2));
+                index.assets.insert(prior, FileAssetId(1));
+                index.assets.insert(alias, FileAssetId(1));
+                index.fresh.insert(primary, vec![(0, site)]);
+                let mut locations = vec![starts.candidate(primary, moves, Some(n), Some(0))];
+                if paid {
+                    locations.push(starts.candidate(prior, 0, None, None));
+                }
+                if displaced {
+                    locations.push(starts.candidate(alias, 0, None, None));
+                }
+                let mut renames = Renames::default();
+                let mut addresses = [Address {
+                    entry: Some(site),
+                    locations,
+                }];
+                starts.price_trips(&index, &mut addresses);
+                for address in addresses {
+                    address.index(&mut index, &mut renames).unwrap();
+                }
+                renames.resolve(&mut index, &starts.ordered);
+                index.finish();
+                for pos in 0..n {
+                    let q = PrimaryLookup {
+                        entry: InventoryEntryId(1),
+                        id: film,
+                        asset: FileAssetId(1),
+                        pos,
+                        replacement: None,
+                    };
+                    // Reaching the fresh hold after 3 costs a move
+                    // for every lookup. Surviving 4 costs another
+                    // only for a lookup during its stay.
+                    let extra = displaced && (1..away).contains(&pos);
+                    let cost = 2 + u64::from(paid) + u64::from(extra);
+                    NODES.set(0);
+                    assert_eq!(index.fits(q, &HeldAddress::Free, None), cost <= moves);
+                    assert!(NODES.get() <= n.ilog2() as usize + 2);
+                }
+            }
+        }
+    }
+}

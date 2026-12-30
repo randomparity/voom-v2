@@ -1298,6 +1298,7 @@ impl PrimaryLookup {
 
 #[derive(Default)]
 struct Starts {
+    paid_trips: BTreeMap<FileLocationId, Candidate>,
     bound: BTreeMap<(FileLocationId, InventoryEntryId), (usize, bool)>,
     ordered: Vec<Option<FileLocationId>>,
     high: Vec<Option<FileLocationId>>,
@@ -1316,6 +1317,7 @@ struct Candidate {
     excluded: usize,
     immobile: bool,
     affordable: bool,
+    arrival_paid: bool,
     delayed: Option<VisitAddress>,
     conditional: Option<usize>,
     last: Option<Endpoint>,
@@ -1433,6 +1435,7 @@ impl Candidate {
             excluded,
             immobile: moves == 0,
             affordable: true,
+            arrival_paid: false,
             delayed: None,
             conditional: None,
             last: None,
@@ -1534,7 +1537,7 @@ impl Candidate {
     }
 
     fn initial_stay(&self, start: usize, delayed: Option<HeldAddress>) -> Option<InitialStay> {
-        (start < self.excluded).then_some(InitialStay {
+        (!self.arrival_paid && start < self.excluded).then_some(InitialStay {
             allocated: self.allocated,
             until: self.excluded,
             delayed,
@@ -1761,24 +1764,17 @@ impl Starts {
     // Locations arrive in ID order. A start joins the excluding set
     // only once. A higher mark proves allocation, but only an exact
     // mark witnesses the candidate on this root.
-    fn candidate(
+    fn take_witnesses(
         &mut self,
         id: FileLocationId,
-        moves: u64,
         through: Option<usize>,
-        bound: Option<usize>,
-    ) -> Candidate {
-        let n = self.high.len();
+    ) -> (Vec<usize>, Option<usize>) {
         while let Some(&(mark, pos)) = self.marks.first()
             && mark < Some(id)
         {
             self.marks.pop_first();
             self.lower.insert(pos);
         }
-        let next = |from| self.lower.range(from..).next().copied().unwrap_or(n);
-        let prior = |until| self.lower.range(..until).next_back().copied();
-        let allocated = self.high.partition_point(|&high| high < Some(id));
-        let excluded = next(allocated);
         let mut witnesses = self.witnessed.remove(&id).unwrap_or_default();
         let mut lookup = None;
         if let Some(lookups) = self.lookups.remove(&id) {
@@ -1788,6 +1784,22 @@ impl Starts {
             witnesses.dedup();
         }
         witnesses.extend(through);
+        (witnesses, lookup)
+    }
+
+    fn candidate(
+        &mut self,
+        id: FileLocationId,
+        moves: u64,
+        through: Option<usize>,
+        bound: Option<usize>,
+    ) -> Candidate {
+        let n = self.high.len();
+        let (witnesses, lookup) = self.take_witnesses(id, through);
+        let next = |from| self.lower.range(from..).next().copied().unwrap_or(n);
+        let prior = |until| self.lower.range(..until).next_back().copied();
+        let allocated = self.high.partition_point(|&high| high < Some(id));
+        let excluded = next(allocated);
         // When an active hold predates even the first exact mark,
         // a lower start after the listing proves a departure too.
         let departed = self.held.get(&id).map_or(n, |&at| next(at + 1));
@@ -1847,7 +1859,7 @@ impl Starts {
             candidate.affordable = false;
             return candidate;
         }
-        let mut from = before.unwrap_or(0);
+        let from = before.unwrap_or(0);
         let last = *witnesses.last().unwrap_or(&first);
         let after = next(last + 1);
         // No further departure is required. If the last arrival used
@@ -1868,27 +1880,91 @@ impl Starts {
                 candidate.offer_trip(start..from.min(end), left, returned, None, deadline);
             }
         }
-        for (away, back, until) in trips {
-            candidate.offer_trip(from..away, spare, returned, Some(until), deadline);
-            if let Some(left) = spare.checked_sub(2) {
-                candidate.offer_trip(away..back, left, returned, None, deadline);
+        let finish = |candidate: &mut Candidate, spare: u64| {
+            let mut from = from;
+            for &(away, back, until) in &trips {
+                candidate.offer_trip(from..away, spare, returned, Some(until), deadline);
+                if let Some(left) = spare.checked_sub(2) {
+                    candidate.offer_trip(away..back, left, returned, None, deadline);
+                }
+                from = back;
             }
-            from = back;
+            candidate.final_stay(from..until, returned, spare, bound);
+            if through.is_none() && spare > 0 {
+                // A single rename must precede the first exclusion.
+                // A round trip can reach the address after it.
+                candidate.window = Some((returned.through, if spare == 1 { after } else { n }));
+            }
+            // An undated retirement can follow another round trip, but
+            // that return may have used up the last rename.
+            if through.is_none()
+                && let Some(left) = spare.checked_sub(2)
+            {
+                candidate.offer(after..n, left);
+            }
+        };
+        // A compulsory move to reach the first fresh hold affects
+        // every visit, including protection after the return. Prepare
+        // its cost while the ordered witnesses are still available.
+        if arrival == 0 && !trips.is_empty() && lookup.is_some() {
+            let mut paid = Candidate::new(id, allocated, excluded, moves, retirement);
+            paid.arrival_paid = true;
+            if let Some(left) = spare.checked_sub(1) {
+                finish(&mut paid, left);
+            } else {
+                paid.affordable = false;
+            }
+            self.paid_trips.insert(id, paid);
         }
-        candidate.final_stay(from..until, returned, spare, bound);
-        if through.is_none() && spare > 0 {
-            // A single rename must precede the first exclusion.
-            // A round trip can reach the address after it.
-            candidate.window = Some((returned.through, if spare == 1 { after } else { n }));
-        }
-        // An undated retirement can follow another round trip, but
-        // that return may have used up the last rename.
-        if through.is_none()
-            && let Some(left) = spare.checked_sub(2)
-        {
-            candidate.offer(after..n, left);
-        }
+        finish(&mut candidate, spare);
         candidate
+    }
+
+    fn price_trips(&mut self, index: &Primaries, addresses: &mut [Address]) {
+        if self.paid_trips.is_empty() {
+            return;
+        }
+        // One current entry identifies one fresh holder. Visit its
+        // occupants once, before any destination can prune a choice.
+        let mut fresh = BTreeMap::new();
+        for (&id, paid) in &self.paid_trips {
+            if let Some(&(pos, site)) = index.fresh.get(&id).and_then(|v| v.first())
+                && pos < paid.excluded
+            {
+                let seen = Endpoint(pos, Phase::Writer);
+                let at = Endpoint(paid.allocated, Phase::Start).min(seen);
+                fresh.insert(site, (id, at, seen));
+            }
+        }
+        let mut charged = BTreeSet::new();
+        for address in addresses.iter() {
+            let Some(&(id, at, seen)) = address.entry.and_then(|e| fresh.get(&e)) else {
+                continue;
+            };
+            for other in &address.locations {
+                #[cfg(test)]
+                super::tests::count_primary_candidate();
+                if other.id != id
+                    && ((other.immobile && other.id > id && other.allocated <= seen.0)
+                        || other
+                            .required
+                            .is_some_and(|stay| stay.by <= seen && stay.through >= at)
+                        || other
+                            .window
+                            .is_some_and(|(last, deadline)| last >= at && deadline <= seen.0))
+                {
+                    charged.insert(id);
+                    break;
+                }
+            }
+        }
+        for c in addresses.iter_mut().flat_map(|a| &mut a.locations) {
+            if charged.contains(&c.id)
+                && let Some(paid) = self.paid_trips.remove(&c.id)
+            {
+                *c = paid;
+            }
+        }
     }
 }
 
@@ -1956,7 +2032,9 @@ impl Primaries {
             return Err(VoomError::database("missing inventory primary watermark"));
         }
         let mut renames = Renames::default();
-        for address in addresses.into_values() {
+        let mut addresses = addresses.into_values().collect::<Vec<_>>();
+        starts.price_trips(&index, &mut addresses);
+        for address in addresses {
             address.index(&mut index, &mut renames)?;
         }
         renames.resolve(&mut index, &starts.ordered);
@@ -2212,10 +2290,20 @@ impl Primaries {
         let lookups = self.fresh.get(&candidate.id)?;
         let i = lookups.partition_point(|&(at, _)| at < range.start);
         let &(seen, entry) = lookups.get(i)?;
-        if seen >= range.end || Some(entry) == destination {
+        if seen >= range.end {
             return None;
         }
-        let paid = visit.initial.as_ref().filter(|v| seen < v.until).map(|v| {
+        let initial = visit.initial.as_ref().filter(|v| seen < v.until);
+        // A witnessed departure splits two stays even when the return
+        // uses the very same site. A paid arrival can spend the only
+        // spare move and commit both remaining moves to that trip.
+        let trip = matches!(movement, WaitingMove::Trip(..))
+            || (initial.is_some()
+                && matches!(candidate.delayed, Some(VisitAddress::Return(_, Some(_)))));
+        if !trip && Some(entry) == destination {
+            return None;
+        }
+        let paid = initial.map(|v| {
             (
                 Endpoint(v.allocated, Phase::Start).min(Endpoint(seen, Phase::Writer)),
                 v.delayed.as_ref().and_then(WaitingMove::from_address),

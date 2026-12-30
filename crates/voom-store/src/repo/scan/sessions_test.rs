@@ -9743,8 +9743,54 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_primary_pair_keeps_the_arrival_cost_after_return() {
+        for (displaced, moves) in [(true, 3), (false, 2), (true, 2)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.tx.commit().await.unwrap();
+            let primary = seed_rooted_location(&pool, w.root, "temporary.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            let prior = w
+                .alias(if displaced { "other.mkv" } else { "away.mkv" })
+                .await;
+            let first = w.start(ScanScope::Inventory).await;
+            w.retire(prior).await;
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='other.mkv',epoch=? WHERE id=?")
+                .bind(moves).bind(primary).execute(w.tx.raw_conn()).await.unwrap();
+            let mut other = observation("other.mkv");
+            other.size_bytes = 2;
+            w.record(first, vec![film(1), other], false).await.unwrap();
+            w.finish(first).await;
+            w.retire(primary).await;
+            let lower = w.start(ScanScope::Inventory).await;
+            w.interrupt(lower).await;
+            sqlx::query("UPDATE file_locations SET retired_at=NULL,epoch=? WHERE id=?")
+                .bind(moves)
+                .bind(primary)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            // Marks 3,1,2,empty. The only full lookup is after the
+            // return. The move to reach other after 3 still counts.
+            w.unread_walk(&["film.mkv", "other.mkv"]).await;
+            w.retire(primary).await;
+            w.retire(w.location).await;
+            w.add_bundle(None).await;
+            if displaced && moves == 2 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_primary_pair_acquired_after_start_must_cover_the_lookup() {
-        for witnessed in [true, false] {
+        for (witnessed, destination) in
+            [(true, "film.mkv"), (false, "film.mkv"), (true, "other.mkv")]
+        {
             for (moves, displaced) in [(3, true), (2, false), (2, true)] {
                 let (pool, db) = fresh_pool().await;
                 let mut w = Walks::from_database(pool.clone(), db).await;
@@ -9798,8 +9844,17 @@ mod inventory {
                     w.interrupt(back).await;
                     w.retire(primary).await;
                 }
-                sqlx::query("UPDATE file_locations SET provider_relative_locator='film.mkv',epoch=? WHERE id=?")
-                    .bind(moves+1).bind(primary).execute(w.tx.raw_conn()).await.unwrap();
+                // A return to other still needs both moves after
+                // displacement. The primary's own return is no rival.
+                sqlx::query(
+                    "UPDATE file_locations SET provider_relative_locator=?,epoch=? WHERE id=?",
+                )
+                .bind(destination)
+                .bind(moves + 1)
+                .bind(primary)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
                 w.add_bundle(None).await;
                 if moves == 2 && displaced {
                     w.reject_forged_hold(&pool).await;
