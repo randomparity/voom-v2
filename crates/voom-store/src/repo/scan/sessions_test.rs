@@ -9447,6 +9447,62 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_primary_pair_must_wait_through_the_selected_writer() {
+        for moves in [2, 1] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let primary = w.location;
+            w.move_film("other.mkv").await;
+            let first = w.start(ScanScope::Inventory).await;
+            let mut other = observation("other.mkv");
+            other.size_bytes = 2;
+            w.record(first, vec![film(1), other], false).await.unwrap();
+            w.finish(first).await;
+
+            w.tx.commit().await.unwrap();
+            let alias = seed_rooted_location(&pool, w.root, "final.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.location = alias;
+            w.location = w.alias("film.mkv").await;
+            let high = w.alias("high.mkv").await;
+            w.unread_walk(&["film.mkv", "other.mkv", "final.mkv", "high.mkv"])
+                .await;
+            w.retire(high).await;
+            w.retire(w.location).await;
+            let middle = w.start(ScanScope::Inventory).await;
+            w.interrupt(middle).await;
+            w.retire(alias).await;
+            w.retire(primary).await;
+            // Marks 1, 4, 2, empty. Primary 1 must survive the full
+            // writer at mark 4. It cannot release other before mark 2
+            // with one move because 2 still occupies final.
+            let place = "UPDATE file_locations SET provider_relative_locator=?, epoch=? WHERE id=?";
+            sqlx::query(place)
+                .bind("other.mkv")
+                .bind(2)
+                .bind(w.location)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            sqlx::query(place)
+                .bind("final.mkv")
+                .bind(moves + 1)
+                .bind(primary)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            w.add_bundle(None).await;
+            if moves == 1 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_primary_pair_must_reserve_the_primary_round_trip() {
         for (film_moves, primary_moves) in [(2, 2), (1, 3), (1, 2)] {
             let (pool, db) = fresh_pool().await;

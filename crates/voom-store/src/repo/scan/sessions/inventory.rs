@@ -2529,7 +2529,7 @@ impl Primaries {
             let wait = self.waiting.get(&site).filter(|w| w.range.contains(&pos))?;
             let reciprocal =
                 !wait.round_trip && self.sites[&wait.id] == lookup && arrival.is_none();
-            (reciprocal || !early(wait.release)).then_some(wait.id)
+            (reciprocal || !early(wait.release_at(self, writer))).then_some(wait.id)
         });
         let mut node = pos + self.scans.len();
         while node > 0 {
@@ -2642,6 +2642,22 @@ struct Waiting {
     range: std::ops::Range<usize>,
     release: Endpoint,
     round_trip: bool,
+}
+
+impl Waiting {
+    fn release_at(&self, index: &Primaries, writer: Endpoint) -> Endpoint {
+        // A single rename must follow occupants that would otherwise
+        // displace this primary before its selected lookup. A round
+        // trip can leave the waiting site before the destination clears.
+        if self.round_trip || writer <= self.release {
+            return self.release;
+        }
+        index
+            .addresses
+            .get(&index.sites[&self.id])
+            .and_then(|address| address.release_before(self.id, writer))
+            .map_or(self.release, |end| end.max(self.release))
+    }
 }
 
 type PendingRename = (FileLocationId, std::ops::Range<usize>);
