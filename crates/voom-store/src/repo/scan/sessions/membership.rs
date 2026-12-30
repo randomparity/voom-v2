@@ -238,7 +238,8 @@ pub(super) fn changed(
                 "published sidecar",
                 &member.provider_relative_locator,
             )?;
-            i64_from_u64(member.size_bytes, "published sidecar size")?;
+            i64::try_from(member.size_bytes)
+                .map_err(|e| VoomError::database_context("published sidecar size", e))?;
             differs |= !next.get(index).is_some_and(|m| {
                 m.provider_relative_locator == path
                     && m.kind.as_deref() == Some(member.role.as_str())

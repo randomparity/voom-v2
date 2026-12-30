@@ -802,7 +802,13 @@ async fn direct_evidence(
         let source = historical_session(&row, session)?;
         batches.include(&row, &source)?;
         timestamp_column(&row, "accepted_at")?;
-        let observed = super::decode_observation_row(&row)?;
+        // Evidence decoding can include invalid provider values in its errors.
+        let observed = super::decode_observation_row(&row).map_err(|_| {
+            VoomError::database(format!(
+                "invalid direct observation in session {}",
+                source.id
+            ))
+        })?;
         if !super::observation_matches_scope(
             &source.scope,
             &observed,
@@ -816,7 +822,12 @@ async fn direct_evidence(
             if checked_u64(&row, "invalid_proof_shape")? != 0 {
                 return Err(VoomError::database("invalid inventory direct proof shape"));
             }
-            validate_evidence_metadata(&proof)?;
+            validate_evidence_metadata(&proof).map_err(|_| {
+                VoomError::database(format!(
+                    "invalid direct proof metadata in session {}",
+                    source.id
+                ))
+            })?;
             evidence.insert(
                 InventoryEntryId(checked_u64(&row, "incoming_ordinal")?),
                 proof,

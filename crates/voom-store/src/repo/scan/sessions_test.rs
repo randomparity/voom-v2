@@ -4006,6 +4006,26 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn publication_checks_direct_evidence_without_echoing_an_invalid_role() {
+        let mut w = Walks::new().await;
+        w.legacy(with_subtitle(), true).await;
+        w.legacy(film(2), false).await;
+        let id = w.grouped(vec![film(3)]).await;
+        sqlx::query(
+            "UPDATE scan_observations SET evidence_json=json_set(evidence_json,
+                '$.sidecars[0].role','private-role') WHERE scan_session_id=1",
+        )
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        let error = w.publish(id, 0).await.unwrap_err();
+        assert!(matches!(error, VoomError::Database { .. }));
+        let message = error.to_string();
+        assert!(!message.contains("private-role"), "{message}");
+        assert!(message.contains("session 1"), "{message}");
+    }
+
+    #[tokio::test]
     async fn publication_atomic_even_if_success_fails_after_installing_singletons() {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;
