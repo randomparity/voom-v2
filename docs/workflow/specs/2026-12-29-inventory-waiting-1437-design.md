@@ -29,7 +29,17 @@ Compare the remaining budget with a direct rename and with leaving
 the root before an excluding start and returning later. Two moves
 reserved for a late return cannot also pay to yield before the last
 required presence. Apply that test at the selected writer too.
-Keep the last sighting before a witnessed departure with the trip.
+A witnessed departure separates two stays even when the primary
+returns to the same address. Price the first stay through the last
+pre-departure sighting and selected writer. An extra move can pay
+for displacement. Paying for an earlier arrival may consume that
+move first. Carry that compulsory cost through every interval, even
+after the return. A displacement forced by the selected writer alone
+affects only that choice. A primary's own return follows the excluding start and
+does not compete with its first stay. Other occupants still do.
+For visits without that trip, keep the existing same-site check
+on the final stay. Fixed visits cannot move. Renames and optional
+returns to a different destination still need a first departure.
 A fresh acquisition proves allocation by that writer even when it
 follows the start. If the primary must move before lookup, its final
 address must also allow it to survive through the selected writer.
@@ -52,7 +62,10 @@ the scan of candidates at each lookup.
 Reproduce #1433 finding 4.1 and #1435 findings 2.1, 3.1, 4.1 and 4.2
 using isolated SQLite fixtures. Vary both movement budgets, alternative
 primaries, displacement and release phase. Include marks 4, 2, 1, empty
-and 2, 2, 2, empty. Retain earlier negative and positive cases.
+and 2, 2, 2, empty. For 1, 3, 3, 1, 2, empty compare return to the
+fresh address with another destination, vary the alias address and
+try two and three moves. Include a later lookup after 3, 1, 2 and
+a second displacement before a trip with marks 3, 4, 4, 1, 2. Retain earlier negative and positive cases.
 **C3.** Reject corruption before either request count can cause a
 conflict. Check the previous state after the caller commits.
 Compare indexed choices against direct filtering of generated cases,

@@ -130,7 +130,9 @@ waiting addresses and the order of the moves between sites.
 #1437 requires a feasible first departure. Charge arrival after an
 immobile alias displaces an earlier occupant, including allocation
 proved only by a higher start. Reserve both moves for a required
-departure and return. Check waiting sites before dropping alternatives.
+departure and return. A return to the same address still separates
+two stays. Charge any displacement before that departure separately.
+Check waiting sites before dropping alternatives.
 A start can release before its own retirement writer. Occupation through
 that writer precludes another arrival by then.
 
