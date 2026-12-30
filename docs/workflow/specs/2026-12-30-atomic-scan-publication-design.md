@@ -36,7 +36,8 @@ owner byte access, durable tickets and control-plane authority.
 
 Extend the store’s existing history pass. Include the bound current
 source in both the previous-success and direct comparisons. Treat an
-unstaged primary as empty only for this walk. Decode present stages
+unstaged primary as empty only for this walk. Validate that singleton
+under the same primary rules, including held directories. Decode stages
 as nonempty. Record changed entry IDs separately from the earlier
 changes used to explain holds. Incoming differences cannot excuse
 damage to the pre-publication state. Compare validated stages against

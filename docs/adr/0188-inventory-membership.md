@@ -206,7 +206,8 @@ no groups. Earlier groups remain historical.
 
 Deploy the checked readers and writer together before enabling
 authenticated delivery in #1354. Until then, existing callers send
-no tally. No migration is needed beyond 0060. Stop grouped delivery
+no tally. Use `voom init` for the binary’s current schema. This writer
+uses the tables from 0060 and adds no migration. Stop grouped delivery
 before rolling back and restore the pre-rollout backup if returning
 to a writer that cannot maintain membership.
 
