@@ -777,6 +777,10 @@ async fn direct_evidence(
     // scan, but cannot stand in for a verification of the selected path.
     let sql = proof_sql(
         "SELECT d.*, i.id AS incoming_ordinal,
+                json_type(d.evidence_json) IS NOT 'object' OR EXISTS (
+                    SELECT 1 FROM json_each(d.evidence_json,'$.sidecars') s
+                    WHERE s.type <> 'object'
+                ) AS invalid_proof_shape,
                 EXISTS (SELECT 1 FROM inventory_groups WHERE session_id=d.scan_session_id) AS has_groups
          FROM json_each(?) k
          CROSS JOIN inventory_entries i ON i.id=json_extract(k.value,'$[0]')
@@ -804,6 +808,11 @@ async fn direct_evidence(
             return Err(VoomError::database("invalid inventory direct observation"));
         }
         if let Some(proof) = observed.evidence {
+            // Positional structs decode in Serde but hide named fields
+            // from SQLite's sidecar and retirement queries.
+            if checked_u64(&row, "invalid_proof_shape")? != 0 {
+                return Err(VoomError::database("invalid inventory direct proof shape"));
+            }
             validate_evidence_metadata(&proof)?;
             evidence.insert(
                 InventoryEntryId(checked_u64(&row, "incoming_ordinal")?),

@@ -4605,6 +4605,16 @@ mod inventory {
                 '$.modified_at','bad-time') WHERE scan_session_id=1",
             "UPDATE scan_observations SET evidence_json=json_set(evidence_json,
                 '$.size_bytes',json('9223372036854775808')) WHERE scan_session_id=1",
+            // Serde can read both arrays as structs, but SQLite needs
+            // named fields to find the sidecars and their locators.
+            "UPDATE scan_observations SET evidence_json=json_array(
+                json_extract(evidence_json,'$.content_hash'),1,
+                json_extract(evidence_json,'$.modified_at'),NULL,
+                json_extract(evidence_json,'$.sidecars'),json('{}'),NULL)
+                WHERE scan_session_id=1",
+            "UPDATE scan_observations SET evidence_json=json_set(evidence_json,
+                '$.sidecars[0]',json_array('B/film.en.srt','external_subtitle',
+                lower(hex(zeroblob(32))),1)) WHERE scan_session_id=1",
         ] {
             let (pool, db) = fresh_pool().await;
             let mut w = Walks::from_database(pool.clone(), db).await;
