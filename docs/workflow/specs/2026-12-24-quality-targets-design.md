@@ -142,7 +142,7 @@ Measured on the test machine at 1080p with 24 frames per second:
 - With NVENC the check takes longer than the encode. More jobs at once (`max_parallel_jobs`) use the
   waiting time. The node agent tells the worker this limit, and each job uses its share of the
   processor threads for scoring. Commands of policies without a target stay as they are.
-- A second encode, when the first one missed, doubles the time for that file.
+- Each further encode, when one missed, takes as long as the first one.
 - Progress shows the current part and keeps the job alive. Cancelling works in each part.
 
 ## 4. When target and limit conflict
@@ -154,8 +154,8 @@ limit. The finished file can also miss, although the samples looked good.
 |---|---|---|---|
 | No setting reaches the target | original kept | original kept | best setting within the size limit |
 | Estimate over the limit | original kept | limit ignored | best setting within the size limit |
-| Finished file misses its score | encode once more, better quality; missed again: original kept | same | used |
-| Finished file is over the limit | original kept | limit ignored | encode once more, smaller; over again: original kept |
+| Finished file misses its score | encode once more, better quality; missed again: original kept (1) | same | used |
+| Finished file is over the limit | original kept | limit ignored | encode once more, smaller; over again: original kept (1) |
 
 - If the finished file misses both, the row for the size applies; with `favor_quality` only the rows
   for the score apply.
@@ -163,7 +163,9 @@ limit. The finished file can also miss, although the samples looked good.
   the setting moves by at least one. Beyond the curve, the next setting that was not tried is used.
 - For `favor_size` the search goes on by estimated size, within the same eight tries: the
   best-quality setting whose estimate is within the limit. If none fits, the original is kept.
-- A file is encoded at most twice.
+- (1) A file was encoded at most twice. Since #1442 the two results can lead to a third encode before
+  the original is kept, see the later decision in
+  [ADR 0176](../../adr/0176-find-the-setting-for-a-wanted-quality.md).
 - `favor_size` needs a `max_size_percent`. It has no lower limit for quality; the score is recorded.
 - A score that cannot be calculated is a failure, not a conflict.
 

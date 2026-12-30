@@ -286,9 +286,10 @@ impl<'a> Job<'a> {
         let encoded = Encoded {
             setting,
             size_bytes: file_size(&path).await?,
-            is_second: !self.report.encodes.is_empty(),
         };
-        let mut verdict = self.plan.judge_size(&self.report.tries, encoded);
+        let mut verdict = self
+            .plan
+            .judge_size(&self.report.tries, &self.report.encodes, encoded);
         let mut scores = None;
         if verdict == Verdict::Accept {
             self.config
@@ -299,9 +300,9 @@ impl<'a> Job<'a> {
                 score::check_rotation(self.config, &self.source_path),
             )?;
             let measured = score::summary(&frames, self.duration_ms);
-            verdict = self
-                .plan
-                .judge_scores(&self.report.tries, encoded, measured);
+            verdict =
+                self.plan
+                    .judge_scores(&self.report.tries, &self.report.encodes, encoded, measured);
             scores = Some(measured);
         }
         let folder = self.folder.path().file_name().unwrap_or_default();
