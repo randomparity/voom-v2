@@ -10735,6 +10735,60 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_index_carried_id_dates_lower_delivery_before_empty_start() {
+        for (reverse, held) in [(false, true), (true, true), (true, false)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.retire(w.location).await;
+            let first = w.start(ScanScope::Full).await;
+            let mut files = separated_listings(2);
+            if reverse {
+                files.reverse();
+            }
+            w.record(first, files, false).await.unwrap();
+            w.finish(first).await;
+            w.omit(ScanScope::Inventory).await;
+            let empty = w.start(ScanScope::Inventory).await;
+            let mut carry_files = vec![film(2)];
+            let mut rest = separated_listings(1);
+            rest.remove(0);
+            if held {
+                w.alias("z.mkv").await;
+            } else {
+                w.alias("lower.mkv").await;
+                carry_files.push(observation("lower.mkv"));
+            }
+            let later = w.alias("film.mkv").await;
+            w.retire(later).await;
+            if !held {
+                w.alias("z.mkv").await;
+            }
+            w.record(empty, rest, false).await.unwrap();
+            w.interrupt(empty).await;
+            let carry = w.start(ScanScope::Full).await;
+            w.record(carry, carry_files, false).await.unwrap();
+            w.interrupt(carry).await;
+
+            // z's equal-size hold forces the full batch to be indexed.
+            // A carried film hold could only come from omission 2. A
+            // higher ID then proves the lower live location already
+            // existed at the empty start, even if it has no hold.
+            assert_eq!(w.proof().await, (None, None));
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!(
+                    "UPDATE inventory_entries SET withheld_location_id={later}
+                          WHERE provider_relative_locator='film.mkv'"
+                ),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_index_earlier_batch_makes_the_return_unnecessary() {
         for reverse in [false, true] {
             let (pool, db) = fresh_pool().await;

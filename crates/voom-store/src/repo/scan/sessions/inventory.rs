@@ -3335,12 +3335,6 @@ impl Movement {
             self.visit(at, excluded.range(..=at.0).next_back().copied())?;
         }
         if let Some(scan) = witness {
-            // A witnessed immobile location cannot have arrived
-            // again after a lower start, even if its retirement
-            // has no attribution and the lookup is later.
-            if self.paths == 1 && self.destination.is_some() && self.remaining == 0 {
-                self.by = self.by.min(scan);
-            }
             self.visit(
                 (scan, Visit::Witness),
                 excluded.range(..=scan).next_back().copied(),
@@ -3713,16 +3707,25 @@ impl History {
     fn consistent(&self, current: ScanSessionId) -> Result<bool, VoomError> {
         #[cfg(test)]
         super::tests::INDEX_TRIALS.set(super::tests::INDEX_TRIALS.get() + 1);
-        let minimum = self
-            .holds
-            .values()
-            .filter_map(|h| h.live.map(|(id, _)| id))
-            .chain(self.witnesses.values().copied())
-            .min();
+        // An unmoved location has to remain on this root from
+        // allocation through its last witness, even without a hold.
+        let mut through = BTreeMap::new();
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for (&entry, holds) in &self.holds {
             groups.entry(holds.held()).or_default().push((entry, holds));
+            if let Some((id, _)) = holds.live {
+                through.insert(id, current);
+            }
         }
+        for (&(_, scan), &id) in &self.witnesses {
+            through.insert(id, scan);
+        }
+        for &id in through.keys() {
+            groups.entry(Some(id)).or_default();
+        }
+        let minimum = groups.keys().flatten().next().copied();
+        let mut allocated_by = current;
+        let mut lookup_by = current;
         // Higher IDs can imply the presence of lower, unmoved occupants.
         // For each ID take the latest feasible first lookup. This leaves
         // the most freedom to every lower group.
@@ -3757,7 +3760,21 @@ impl History {
                 && mark >= Some(id)
             {
                 marks.pop();
+                allocated_by = allocated_by.min(scan);
                 excluded.remove(&scan);
+            }
+            // Allocation can follow a scan's own start. A later
+            // excluding start needs a move to reach this root.
+            if let Some(&end) = through.get(&id)
+                && excluded
+                    .range(..=end)
+                    .next_back()
+                    .is_some_and(|&s| s > allocated_by)
+            {
+                return Ok(false);
+            }
+            if entries.is_empty() {
+                continue;
             }
             let mut moves = self
                 .chronology
@@ -3765,30 +3782,18 @@ impl History {
                 .get(&id)
                 .ok_or_else(|| VoomError::database("missing inventory hold history"))?
                 .clone();
-            moves.by = current;
+            // Propagate the selected high lookups to lower holds. We
+            // also know where an immobile ID was when a mark proved
+            // its allocation, even after an unattributed retirement.
+            moves.by = if moves.paths == 1 && moves.destination.is_some() && moves.remaining == 0 {
+                allocated_by
+            } else {
+                lookup_by
+            };
             for (entry, h) in entries {
-                let delivery = h
-                    .delivery
-                    .as_ref()
-                    .ok_or_else(|| VoomError::database("missing inventory delivery"))?;
-                let mut latest = None;
-                for (at, first) in h.options() {
-                    if moves.retirement.is_some_and(|end| end <= at.0)
-                        || !self.available(entry, h, at, first, &known)
-                    {
-                        continue;
-                    }
-                    moves
-                        .offers
-                        .entry(at)
-                        .or_default()
-                        .push(delivery.path_index);
-                    latest = latest.max(Some(at.0));
-                }
-                let Some(by) = latest else {
+                if !self.offer_path(entry, h, &known, &mut moves)? {
                     return Ok(false);
-                };
-                moves.by = moves.by.min(by);
+                }
             }
             let witness = if moves.here && moves.live {
                 Some(current)
@@ -3802,9 +3807,43 @@ impl History {
                 return Ok(false);
             };
             if needs_bound {
+                lookup_by = lookup_by.min(first.0);
+                allocated_by = allocated_by.min(first.0);
                 record_allocation(&mut known, first, id);
             }
         }
+        Ok(true)
+    }
+
+    fn offer_path(
+        &self,
+        entry: InventoryEntryId,
+        h: &Holds,
+        known: &BTreeMap<Point, FileLocationId>,
+        moves: &mut Movement,
+    ) -> Result<bool, VoomError> {
+        let delivery = h
+            .delivery
+            .as_ref()
+            .ok_or_else(|| VoomError::database("missing inventory delivery"))?;
+        let mut latest = None;
+        for (at, first) in h.options() {
+            if moves.retirement.is_some_and(|end| end <= at.0)
+                || !self.available(entry, h, at, first, known)
+            {
+                continue;
+            }
+            moves
+                .offers
+                .entry(at)
+                .or_default()
+                .push(delivery.path_index);
+            latest = latest.max(Some(at.0));
+        }
+        let Some(by) = latest else {
+            return Ok(false);
+        };
+        moves.by = moves.by.min(by);
         Ok(true)
     }
 
