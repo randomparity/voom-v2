@@ -231,16 +231,23 @@ pub(super) fn changed(
         .try_get("direct_evidence")
         .map_err(|e| VoomError::database_context("inventory direct evidence", e))?;
     if let Some(json) = proof {
-        let proof = ScanObservationEvidence::parse_database(&json)
+        let mut proof = ScanObservationEvidence::parse_database(&json)
             .map_err(|e| VoomError::database_context("inventory direct evidence", e))?;
+        super::inventory::validate_evidence_metadata(&proof)?;
+        // Direct evidence can arrive in discovery order. Compare one to
+        // one so a repeated locator cannot stand in for a missing member.
+        proof.sidecars.sort_unstable_by(|a, b| {
+            a.provider_relative_locator
+                .cmp(&b.provider_relative_locator)
+        });
         differs |= proof.sidecars.len() != next.len();
-        for member in proof.sidecars {
+        for (index, member) in proof.sidecars.into_iter().enumerate() {
             let path = ProviderRelativeLocator::parse_database(
                 "published sidecar",
                 &member.provider_relative_locator,
             )?;
             i64_from_u64(member.size_bytes, "published sidecar size")?;
-            differs |= !next.iter().any(|m| {
+            differs |= !next.get(index).is_some_and(|m| {
                 m.provider_relative_locator == path
                     && m.kind.as_deref() == Some(member.role.as_str())
                     && m.size_bytes == member.size_bytes

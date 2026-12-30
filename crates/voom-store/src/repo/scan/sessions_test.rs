@@ -3984,6 +3984,60 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn publication_direct_evidence_must_cover_each_distinct_member_once() {
+        for duplicate in [false, true] {
+            let mut w = Walks::new().await;
+            let mut group = subtitled("film.mkv");
+            group
+                .sidecars
+                .push(member("B/film.fr.srt", Some("external_subtitle")));
+            let id = w.grouped(vec![film(1)]).await;
+            w.stage(id, std::slice::from_ref(&group)).await.unwrap();
+            w.publish(id, 1).await.unwrap();
+            let mut direct = with_subtitle();
+            let members = &mut direct.evidence.as_mut().unwrap().sidecars;
+            let mut second = members[0].clone();
+            if !duplicate {
+                second.provider_relative_locator = "B/film.fr.srt".to_owned();
+            }
+            members.insert(0, second);
+            w.legacy(direct, true).await;
+            let proof = w.proof().await;
+            assert!(proof.0.is_some());
+            let next = w.grouped(vec![film(1)]).await;
+            w.stage(next, &[group]).await.unwrap();
+            w.publish(next, 1).await.unwrap();
+            assert_eq!(
+                w.proof().await,
+                if duplicate {
+                    (None, Some(w.location))
+                } else {
+                    proof
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn publication_direct_evidence_checks_metadata_beyond_the_last_hold_lookup() {
+        for damage in [
+            "UPDATE scan_observations SET evidence_json=json_set(evidence_json,
+                '$.modified_at','bad-time') WHERE scan_session_id=1",
+            "UPDATE scan_observations SET evidence_json=json_set(evidence_json,
+                '$.size_bytes',json('9223372036854775808')) WHERE scan_session_id=1",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.legacy(with_subtitle(), true).await;
+            // The new listing acquired a fresh hold. The previous proof
+            // is consulted only for its membership, outside that hold chain.
+            w.legacy(film(2), false).await;
+            let id = w.grouped(vec![film(3)]).await;
+            w.rejects_completion(&pool, id, damage).await;
+        }
+    }
+
+    #[tokio::test]
     async fn publication_damage_in_direct_sidecars_is_not_a_membership_change() {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;

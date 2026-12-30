@@ -289,7 +289,7 @@ fn supports_discovery(
     Ok(modified_at == prior.modified_at && proof.size_bytes == prior.size_bytes)
 }
 
-fn validate_evidence_metadata(
+pub(super) fn validate_evidence_metadata(
     proof: &voom_core::ScanObservationEvidence,
 ) -> Result<OffsetDateTime, VoomError> {
     let modified_at = parse_iso8601(&proof.modified_at)?;
