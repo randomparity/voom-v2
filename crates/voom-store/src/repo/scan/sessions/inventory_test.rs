@@ -817,3 +817,200 @@ fn inventory_hold_path_primary_pair_prices_a_trip_back_to_the_same_site() {
         }
     }
 }
+
+#[test]
+fn inventory_hold_assignment_matches_direct_two_path_histories() {
+    // Three offers allow nested and non-contiguous choices. Enumerate
+    // the two orders directly, charging after each intervening lower
+    // start and once if we must leave the destination.
+    let scan = ScanSessionId;
+    for a in 1..8 {
+        for b in 1..8 {
+            for drops in 0..8 {
+                let excluded = |n: u64| {
+                    (2..=n)
+                        .rev()
+                        .find(|i| drops & (1 << (i - 2)) != 0)
+                        .map(scan)
+                };
+                for fixed in [None, Some(2)] {
+                    for destination in [None, Some(0), Some(1)] {
+                        let mut movement = Movement {
+                            remaining: 0,
+                            here: true,
+                            live: true,
+                            retirement: None,
+                            by: scan(1),
+                            destination: destination.map(Destination::Missing),
+                            paths: 2,
+                            offers: BTreeMap::new(),
+                            visits: Vec::new(),
+                        };
+                        for n in 1..=3 {
+                            if fixed == Some(n) {
+                                movement
+                                    .visit((scan(n), Visit::Lookup(0)), excluded(n))
+                                    .unwrap();
+                            }
+                            let choices: Vec<_> = [a, b]
+                                .into_iter()
+                                .enumerate()
+                                .filter_map(|(p, mask)| (mask & (1 << (n - 1)) != 0).then_some(p))
+                                .collect();
+                            if !choices.is_empty() {
+                                movement.offers.insert(scan(n), choices);
+                                movement
+                                    .visit((scan(n), Visit::Omission), excluded(n))
+                                    .unwrap();
+                            }
+                        }
+                        movement
+                            .visit((scan(4), Visit::Witness), excluded(4))
+                            .unwrap();
+                        let mut best = u64::MAX;
+                        for x in 1..=3 {
+                            for y in 1..=3 {
+                                if x == y || a & (1 << (x - 1)) == 0 || b & (1 << (y - 1)) == 0 {
+                                    continue;
+                                }
+                                let mut stops = vec![1, x, y, 4];
+                                stops.extend(fixed);
+                                stops.sort_unstable();
+                                let trips = stops
+                                    .windows(2)
+                                    .filter(|pair| excluded(pair[0]) != excluded(pair[1]))
+                                    .count();
+                                let leaves = destination.is_some_and(|index| {
+                                    let last = [x, y][index];
+                                    last < x.max(y)
+                                        || fixed.is_some_and(|n| n > last)
+                                        || excluded(4) != excluded(last)
+                                });
+                                best = best.min(u64::try_from(trips).unwrap() + u64::from(leaves));
+                            }
+                        }
+                        movement.remaining = best;
+                        assert_eq!(movement.possible(), best != u64::MAX);
+                        if best > 0 {
+                            movement.remaining -= 1;
+                            assert!(!movement.possible());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn inventory_hold_assignment_counts_overlapping_trips() {
+    use super::super::tests::{ASSIGNMENT_BUDGET, ASSIGNMENT_EDGES, ASSIGNMENT_GROUPS};
+    // Each group allows one of ten adjacent pairs in each half.
+    // The second block repeats those overlapping choices. Ten trips
+    // suffice, nine cannot account for twenty paths.
+    let runs: Vec<_> = (0..20)
+        .map(|i| Run {
+            early: true,
+            required: false,
+            slots: vec![
+                vec![i % 10, (i + 1) % 10],
+                vec![10 + i % 10, 10 + (i + 1) % 10],
+            ],
+        })
+        .collect();
+    // Nineteen identical pairs cannot cover two paths pinned to
+    // separate trips. And with one narrow slot per pair, only eight
+    // of twenty paths can use the second slot.
+    let mut forced: Vec<_> = (0..19)
+        .map(|_| Run {
+            early: true,
+            required: false,
+            slots: vec![(0..18).collect(); 2],
+        })
+        .collect();
+    for path in 18..20 {
+        forced.push(Run {
+            early: true,
+            required: false,
+            slots: vec![vec![path]],
+        });
+    }
+    let narrow: Vec<_> = (0..20)
+        .map(|_| Run {
+            early: true,
+            required: false,
+            slots: vec![(0..20).collect(), (0..8).collect()],
+        })
+        .collect();
+    // Different second slots still compete for the same eight paths.
+    let varied: Vec<_> = (0..20)
+        .map(|i| Run {
+            early: true,
+            required: false,
+            slots: vec![
+                (0..20).collect(),
+                (0..8)
+                    .filter(|j| (i + 1) & (1 << j) != 0 || *j == i % 8)
+                    .collect(),
+            ],
+        })
+        .collect();
+    for (name, mut graph, minimum) in [
+        ("overlap", runs, 9),
+        ("forced", forced, 10),
+        ("narrow", narrow, 11),
+        ("varied", varied, 11),
+    ] {
+        for (budget, expected) in [(minimum, true), (minimum - 1, false)] {
+            let limit = 9 * 21 * 41;
+            ASSIGNMENT_GROUPS.set(0);
+            ASSIGNMENT_EDGES.set(0);
+            ASSIGNMENT_BUDGET.set(Some(limit));
+            assert_eq!(
+                affordable(&mut graph, 20, budget),
+                expected,
+                "{name} {budget}"
+            );
+            let used = limit - ASSIGNMENT_BUDGET.replace(None).unwrap();
+            let groups = ASSIGNMENT_GROUPS.get();
+            let edges = ASSIGNMENT_EDGES.get();
+            assert_eq!(groups + edges, used);
+            assert!(groups > 0 && edges > 0);
+        }
+    }
+}
+
+#[test]
+fn inventory_hold_assignment_shares_permuted_trips() {
+    use super::super::tests::{ASSIGNMENT_BUDGET, ASSIGNMENT_EDGES, ASSIGNMENT_GROUPS};
+
+    // Sixty orders of the same five statements. Twelve trips would
+    // need twelve different paths on the narrow slot, but it only
+    // offers eleven. A thirteenth trip allows an extra wide slot.
+    let mut runs: Vec<_> = (0..60)
+        .map(|mut order| {
+            let mut widths = vec![11, 60, 59, 58, 57];
+            let mut slots = Vec::new();
+            while !widths.is_empty() {
+                let next = order % widths.len();
+                order /= widths.len();
+                slots.push((0..widths.remove(next)).collect());
+            }
+            Run {
+                early: true,
+                required: false,
+                slots,
+            }
+        })
+        .collect();
+
+    for (budget, expected) in [(11, false), (12, true)] {
+        ASSIGNMENT_GROUPS.set(0);
+        ASSIGNMENT_EDGES.set(0);
+        ASSIGNMENT_BUDGET.set(Some(9 * 61 * 301));
+        assert_eq!(affordable(&mut runs, 60, budget), expected);
+        ASSIGNMENT_BUDGET.set(None);
+        // One branch per number of trips paid for, plus backtracking.
+        assert!(ASSIGNMENT_GROUPS.get() <= 2 * (usize::try_from(budget).unwrap() + 1) + 1);
+    }
+}

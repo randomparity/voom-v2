@@ -972,11 +972,11 @@ impl History {
         active: bool,
         missing: bool,
         held: Option<FileLocationId>,
-    ) -> Result<Gap, VoomError> {
+    ) -> Result<(Gap, Vec<ScanSessionId>), VoomError> {
         use std::ops::Bound::{Excluded, Included};
         let (source, newer) = sightings;
         if source == newer {
-            return Ok(Gap::None);
+            return Ok((Gap::None, Vec::new()));
         }
         if source > newer {
             return Err(VoomError::database("reversed inventory sighting interval"));
@@ -997,7 +997,7 @@ impl History {
         // Only definite absence contradicts a latest active entry.
         // A possible omission matters when comparing two sightings.
         if active && deadline.is_none() {
-            return Ok(Gap::None);
+            return Ok((Gap::None, Vec::new()));
         }
 
         // A readable omission would retire a surviving pre-start
@@ -1020,6 +1020,7 @@ impl History {
             return Err(VoomError::database("reversed inventory omission window"));
         }
 
+        let mut offers = Vec::new();
         if missing {
             let end = if held.is_some()
                 && checked_u64(row, "held_root")? == checked_u64(row, "storage_root_id")?
@@ -1028,27 +1029,36 @@ impl History {
             } else {
                 None
             };
-            // Individual evidence only. Keep the shared assignment and
-            // its movement budget independent of page and entry order.
-            let mut candidates = first_full
+            let candidates = first_full
                 .into_iter()
                 .chain(full)
                 .chain(inventory.filter(|&id| Some(id) == deadline));
-            if !candidates.any(|scan| {
-                end.is_none_or(|last| scan < last) && self.can_acquire(entry, scan, live, held)
-            }) {
+            for scan in candidates {
+                if end.is_some_and(|last| scan >= last) {
+                    break;
+                }
+                if self.can_acquire(entry, scan, live, held) {
+                    offers.push(scan);
+                    // Empty holds compete for no location.
+                    if held.is_none() {
+                        break;
+                    }
+                }
+            }
+            if offers.is_empty() {
                 return Err(VoomError::database(
                     "inventory absence has no eligible lookup",
                 ));
             }
         }
-        Ok(if deadline.is_some() {
+        let gap = if deadline.is_some() {
             Gap::Definite
         } else if first_full.is_some() {
             Gap::Possible
         } else {
             Gap::None
-        })
+        };
+        Ok((gap, offers))
     }
 
     fn can_acquire(
@@ -3244,43 +3254,12 @@ enum Visit {
     Witness,
 }
 
-// For one ID, later listings cannot have earlier deadlines. The first
-// inventory ends a window and local retirement is common to every path.
-// Out-of-order ordinary assignments can therefore exchange walks without
-// changing eligibility or cost. Only the final address has a special cost.
-type Window = (ScanSessionId, ScanSessionId);
+type Point = (ScanSessionId, Visit);
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-enum Presence {
-    #[default]
-    Unseen,
-    Here,
-    Away,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy)]
 enum Destination {
-    #[default]
-    Pending,
-    Visited,
-    Departed,
-}
-
-// At the same point in the walk, equal states permit exactly the same
-// continuations. Keep the greatest budget for each of at most 9(N+1)
-// states, regardless of the number of walks offering those N addresses.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct Progress {
-    ordinary: usize,
-    presence: Presence,
-    destination: Destination,
-}
-
-impl Progress {
-    fn keep(self, states: &mut BTreeMap<Self, u64>, left: u64) {
-        let best = states.entry(self).or_default();
-        *best = (*best).max(left);
-    }
+    Fixed(Point),
+    Missing(usize),
 }
 
 struct Movement {
@@ -3289,98 +3268,300 @@ struct Movement {
     live: bool,
     retirement: Option<ScanSessionId>,
     by: ScanSessionId,
-    destination: Option<(ScanSessionId, Visit)>,
-    ordinary: Vec<Window>,
-    final_window: Option<Window>,
-    previous: Option<ScanSessionId>,
-    states: BTreeMap<Progress, u64>,
+    destination: Option<Destination>,
+    paths: usize,
+    offers: BTreeMap<ScanSessionId, Vec<usize>>,
+    visits: Vec<(Point, Option<ScanSessionId>)>,
+}
+
+// Consecutive visits with the same last excluding start share one
+// trip. Only the first occupied run can be free, and only if it
+// starts by the earliest bound on presence.
+#[derive(Default, PartialEq, Eq)]
+struct Run {
+    early: bool,
+    required: bool,
+    slots: Vec<Vec<usize>>,
 }
 
 impl Movement {
-    fn spend(&mut self) -> Result<(), VoomError> {
-        self.remaining = self.remaining.checked_sub(1).ok_or_else(|| {
-            VoomError::database("inventory holds require more moves than the location epoch")
-        })?;
-        Ok(())
-    }
-
-    fn visit(
-        &mut self,
-        at: (ScanSessionId, Visit),
-        excluded: Option<ScanSessionId>,
-    ) -> Result<(), VoomError> {
-        let lookup = at.1 != Visit::Witness;
-        if lookup && self.retirement.is_some_and(|scan| scan <= at.0) {
+    fn visit(&mut self, at: Point, excluded: Option<ScanSessionId>) -> Result<(), VoomError> {
+        if at.1 != Visit::Witness && self.retirement.is_some_and(|scan| scan <= at.0) {
             return Err(VoomError::database(
                 "inventory hold acquired after retirement",
             ));
         }
-
-        // A fixed destination may be inherited. Only a lookup beyond its
-        // bound or an excluding start after it proves a departure.
-        let left_fixed = self
-            .destination
-            .is_some_and(|by| (lookup && by < at) || excluded.is_some_and(|scan| scan > by.0));
-        let eligible = |&(first, last): &Window| first <= at.0 && at.0 <= last;
-        let previous = self.previous.replace(at.0);
-        for (mut step, left) in std::mem::take(&mut self.states) {
-            #[cfg(test)]
-            super::tests::count_assignment_step();
-
-            // A lower start forces one extra move over a direct change.
-            // Passing up a walk must remember the trip but not charge it
-            // until another visit or witness actually requires a return.
-            if excluded > previous && (step.presence == Presence::Here || excluded > Some(self.by))
-            {
-                step.presence = Presence::Away;
-            }
-            if at.1 == Visit::Omission {
-                step.keep(&mut self.states, left);
-            }
-
-            let trip = step.presence == Presence::Away;
-            let departure = match step.destination {
-                Destination::Pending => left_fixed,
-                Destination::Visited => lookup || trip,
-                Destination::Departed => false,
-            };
-            let Some(left) = left.checked_sub(u64::from(trip) + u64::from(departure)) else {
-                continue;
-            };
-            if departure {
-                step.destination = Destination::Departed;
-            }
-            if lookup || trip {
-                step.presence = Presence::Here;
-            }
-            if at.1 != Visit::Omission {
-                step.keep(&mut self.states, left);
-                continue;
-            }
-            // The writer looks up every omitted address in one statement.
-            // Both alternatives start from the same unadvanced state.
-            if self.ordinary.get(step.ordinary).is_some_and(eligible) {
-                Progress {
-                    ordinary: step.ordinary + 1,
-                    ..step
-                }
-                .keep(&mut self.states, left);
-            }
-            if step.destination == Destination::Pending
-                && self.final_window.as_ref().is_some_and(eligible)
-            {
-                step.destination = Destination::Visited;
-                step.keep(&mut self.states, left);
-            }
-        }
+        self.visits.push((at, excluded));
         Ok(())
     }
 
     fn possible(&self) -> bool {
-        self.states.keys().any(|step| {
-            step.ordinary == self.ordinary.len()
-                && (self.final_window.is_none() || step.destination != Destination::Pending)
-        })
+        let Some(destination) = self.destination else {
+            return self.fits(None, self.remaining);
+        };
+        // Paying for a departure allows either order. Otherwise no
+        // lookup or compulsory trip can follow the destination.
+        if self.remaining > 0 && self.fits(None, self.remaining - 1) {
+            return true;
+        }
+        match destination {
+            Destination::Fixed(at) => self.fits(Some(at), self.remaining),
+            Destination::Missing(path) => self.offers.iter().rev().any(|(&scan, paths)| {
+                paths.contains(&path) && self.fits(Some((scan, Visit::Omission)), self.remaining)
+            }),
+        }
+    }
+
+    fn fits(&self, end: Option<Point>, budget: u64) -> bool {
+        let mut runs = Vec::<Run>::new();
+        let mut previous = None;
+        let mut after_witness = None;
+        for &(at, excluded) in &self.visits {
+            #[cfg(test)]
+            super::tests::count_assignment_step();
+            if runs.is_empty() || previous != excluded {
+                previous = excluded;
+                runs.push(Run {
+                    early: excluded <= Some(self.by),
+                    ..Run::default()
+                });
+            }
+            let Some(run) = runs.last_mut() else {
+                return false;
+            };
+            match at.1 {
+                Visit::Lookup(_) => {
+                    if end.is_some_and(|last| at > last) {
+                        return false;
+                    }
+                    run.required = true;
+                }
+                Visit::Witness => {
+                    if end.is_some_and(|last| excluded > Some(last.0)) {
+                        return false;
+                    }
+                    // Before the first lookup a witness only forces
+                    // a return after an exclusion beyond the bound.
+                    if run.early && !runs.iter().any(|r| r.required) {
+                        after_witness =
+                            Some((runs.len() - 1, runs.last().map_or(0, |r| r.slots.len())));
+                    }
+                    if let Some(last) = runs.last_mut() {
+                        last.required = true;
+                    }
+                }
+                Visit::Omission => {
+                    if end.is_some_and(|last| at > last) {
+                        continue;
+                    }
+                    let mut paths = self.offers[&at.0].clone();
+                    if let (Some(last), Some(Destination::Missing(final_path))) =
+                        (end, self.destination)
+                    {
+                        // Reserve the destination statement for this path.
+                        paths.retain(|&path| (path == final_path) == (at == last));
+                    }
+                    if !paths.is_empty() {
+                        run.slots.push(paths);
+                    }
+                }
+            }
+        }
+        if affordable(&mut runs, self.paths, budget) {
+            return true;
+        }
+        if let Some((index, count)) = after_witness {
+            runs[index].required = false;
+            runs[index].slots.drain(..count);
+            return affordable(&mut runs[index..], self.paths, budget);
+        }
+        false
+    }
+}
+
+// Extend a maximum matching by one statement. Search through owners
+// of already covered paths and flip an alternating path iteratively.
+struct Matching<'a> {
+    owners: Vec<Option<&'a [usize]>>,
+    matched: usize,
+}
+
+impl<'a> Matching<'a> {
+    fn offer(&mut self, slot: &'a [usize]) {
+        let mut parents = vec![None; self.owners.len()];
+        let mut queue = std::collections::VecDeque::from([(None, slot)]);
+        while let Some((from, choices)) = queue.pop_front() {
+            for &path in choices {
+                #[cfg(test)]
+                super::tests::count_assignment_edge();
+                if parents[path].is_some() {
+                    continue;
+                }
+                parents[path] = Some((from, choices));
+                if let Some(owner) = self.owners[path] {
+                    queue.push_back((Some(path), owner));
+                } else {
+                    let mut next = Some(path);
+                    while let Some(index) = next {
+                        let Some((prior, owner)) = parents[index] else {
+                            return;
+                        };
+                        self.owners[index] = Some(owner);
+                        next = prior;
+                    }
+                    self.matched += 1;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// A path with a single possible run makes the whole trip compulsory,
+// even if there are many statements for it within that run.
+fn required_runs(runs: &[Run], paths: usize) -> Vec<bool> {
+    let mut first = vec![None; paths];
+    let mut last = vec![None; paths];
+    let mut required: Vec<_> = runs.iter().map(|run| run.required).collect();
+    for (i, run) in runs.iter().enumerate() {
+        for &path in run.slots.iter().flatten() {
+            first[path].get_or_insert(i);
+            last[path] = Some(i);
+        }
+    }
+    for (start, end) in first.into_iter().zip(last) {
+        if let Some(index) = start
+            && end == start
+        {
+            required[index] = true;
+        }
+    }
+    required
+}
+
+// Allow one statement per trip without sharing. Each additional
+// statement must cover a distinct path from the other slots. Set
+// aside the widest slot in each run to tighten this upper bound.
+fn shared_capacity(runs: &[Run], groups: &[usize]) -> Vec<usize> {
+    let mut shared = BTreeSet::<usize>::new();
+    let mut capacity = vec![0; groups.len() + 1];
+    for (index, &group) in groups.iter().enumerate().rev() {
+        let slots = &runs[group].slots;
+        // Optional groups have at least two slots, widest last.
+        shared.extend(slots[..slots.len() - 1].iter().flatten());
+        capacity[index] = shared.len();
+    }
+    capacity
+}
+
+fn affordable(runs: &mut [Run], paths: usize, budget: u64) -> bool {
+    let budget = usize::try_from(budget).unwrap_or(usize::MAX);
+    let mut paid = required_runs(runs, paths);
+    let mandatory = paid.iter().filter(|&&v| v).count();
+    let mut groups: Vec<_> = runs
+        .iter()
+        .enumerate()
+        .filter(|(i, run)| !paid[*i] && run.slots.len() > 1)
+        .map(|(i, _)| i)
+        .collect();
+    // Within a trip, the order of eligible statements no longer
+    // matters after filtering by destination. Only sort optional
+    // runs: the witness run still needs its prefix for the retry.
+    for &index in &groups {
+        runs[index]
+            .slots
+            .sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    }
+    groups.sort_unstable_by_key(|&i| {
+        let run = &runs[i];
+        (std::cmp::Reverse(run.slots.len()), run.early, &run.slots)
+    });
+
+    let shared = shared_capacity(runs, &groups);
+
+    // Try paying once for each multiply used run. Everything else
+    // may be charged by statement. This covers the optimal grouping
+    // without enumerating assignments, even for non-convex choices.
+    let mut selected: Vec<(usize, usize)> = Vec::new();
+    let mut next = 0;
+    let mut complete = false;
+    loop {
+        #[cfg(test)]
+        super::tests::count_assignment_group();
+        let fixed = mandatory + selected.len();
+        let mut early = false;
+        let mut matching = Matching {
+            owners: vec![None; paths],
+            matched: 0,
+        };
+        for (run, &open) in runs.iter().zip(&paid) {
+            if open {
+                early |= run.early;
+                for slot in &run.slots {
+                    if matching.matched == paths {
+                        break;
+                    }
+                    matching.offer(slot);
+                }
+            }
+        }
+        let extra = paths - matching.matched;
+        // Once a full matching exists, every maximum on prepaid
+        // statements extends to one. Try early individual slots first
+        // when one of them could still earn the first-trip refund.
+        if !complete || (!early && fixed + extra == budget.saturating_add(1)) {
+            for (run, &open) in runs.iter().zip(&paid) {
+                if !open {
+                    for slot in &run.slots {
+                        if matching.matched == paths {
+                            break;
+                        }
+                        let before = matching.matched;
+                        matching.offer(slot);
+                        early |= run.early && matching.matched > before;
+                    }
+                }
+            }
+            if matching.matched < paths {
+                return false;
+            }
+            complete = true;
+        }
+        if fixed + extra <= budget.saturating_add(usize::from(early)) {
+            return true;
+        }
+
+        // Even with a refund, only this many further trips fit.
+        // A trip gains at most its slot count over the current rank.
+        let left = budget.saturating_add(1).saturating_sub(fixed);
+        let capacity = groups[next..]
+            .iter()
+            .take(left)
+            .map(|&i| runs[i].slots.len() - 1)
+            .sum::<usize>();
+        // Adding more slots cannot increase this group's marginal
+        // rank. A single extra match can be bought individually.
+        let useful = selected.last().is_none_or(|&(_, prior)| prior >= extra + 2);
+        if useful
+            && next < groups.len()
+            && left > 0
+            && extra <= left.saturating_add(capacity.min(shared[next]))
+        {
+            paid[groups[next]] = true;
+            selected.push((next, extra));
+            next += 1;
+        } else if let Some((prior, _)) = selected.pop() {
+            paid[groups[prior]] = false;
+            // A later identical run can take the same assignments.
+            // Try each multiplicity just once.
+            let removed = &runs[groups[prior]];
+            next = prior + 1;
+            while next < groups.len() && runs[groups[next]] == *removed {
+                next += 1;
+            }
+        } else {
+            return false;
+        }
     }
 }
 
@@ -3392,7 +3573,7 @@ impl History {
         root: StorageRootId,
         path: &ProviderRelativeLocator,
         at: BatchPosition,
-        missing: bool,
+        offers: &[ScanSessionId],
     ) -> Result<u64, VoomError> {
         // The root join requires a complete rooted address even after a move.
         let destination = super::optional_u64_column(row, "held_root")?
@@ -3418,18 +3599,7 @@ impl History {
         // Scans on different roots can overlap. B may start before A's
         // lookup, then retire the location after it has moved from A to B.
         let retirement = retirement.filter(|_| here);
-        let window = if missing {
-            let (first, last) = self.omission_bounds(at.0, retirement)?;
-            self.chronology
-                .openings
-                .entry(first)
-                .or_default()
-                .push((id, last));
-            Some((first, last))
-        } else {
-            None
-        };
-        let by = window.map_or(at.0, |(_, last)| last);
+        let by = offers.last().copied().unwrap_or(at.0);
         let moves = self.chronology.movements.entry(id).or_insert(Movement {
             remaining: epoch
                 .checked_sub(u64::from(retired.is_some()))
@@ -3439,23 +3609,35 @@ impl History {
             retirement,
             by,
             destination: None,
-            ordinary: Vec::new(),
-            final_window: None,
-            previous: None,
-            states: BTreeMap::new(),
+            paths: 0,
+            offers: BTreeMap::new(),
+            visits: Vec::new(),
         });
         moves.by = moves.by.min(by);
         if here && &address == path {
-            if missing {
-                moves.final_window = window;
+            moves.destination = Some(if offers.is_empty() {
+                Destination::Fixed((at.0, Visit::Lookup(at.1)))
             } else {
-                moves.destination = Some((at.0, Visit::Lookup(at.1)));
-            }
+                Destination::Missing(moves.paths)
+            });
         } else {
-            moves.spend()?;
-            if let Some(window) = window {
-                moves.ordinary.push(window);
+            moves.remaining = moves.remaining.checked_sub(1).ok_or_else(|| {
+                VoomError::database("inventory holds require more moves than the location epoch")
+            })?;
+        }
+        if !offers.is_empty() {
+            for &scan in offers {
+                let slot = moves.offers.entry(scan).or_default();
+                if slot.is_empty() {
+                    self.chronology
+                        .visits
+                        .entry((scan, Visit::Omission))
+                        .or_default()
+                        .push(id);
+                }
+                slot.push(moves.paths);
             }
+            moves.paths += 1;
         }
         Ok(size)
     }
@@ -3476,38 +3658,9 @@ impl History {
             .ok_or_else(|| VoomError::database("missing inventory hold history"))?;
         moves.by = moves.by.min(position.0);
         if moves.here && string_column(row, "held_locator")? == path.as_str() {
-            moves.destination = Some((position.0, Visit::Lookup(position.1)));
+            moves.destination = Some(Destination::Fixed((position.0, Visit::Lookup(position.1))));
         }
         required_version_size(row, "held_size")
-    }
-
-    // An omission must postdate the listing and precede local retirement.
-    // The first successful inventory ends the window. Earlier full walks
-    // could have skipped unread paths, so keep the latest possible bound.
-    fn omission_bounds(
-        &self,
-        source: ScanSessionId,
-        retirement: Option<ScanSessionId>,
-    ) -> Result<(ScanSessionId, ScanSessionId), VoomError> {
-        use std::ops::Bound::{Excluded, Unbounded};
-        let before = retirement.map_or(Unbounded, Excluded);
-        if retirement.is_none_or(|scan| scan > source) {
-            let range = (Excluded(source), before);
-            let mut full = self.full.range(range);
-            let first_full = full.next().copied();
-            if let Some(&inventory) = self.inventories.range(range).next() {
-                return Ok((
-                    first_full.map_or(inventory, |scan| scan.min(inventory)),
-                    inventory,
-                ));
-            }
-            if let Some(first) = first_full {
-                return Ok((first, full.next_back().copied().unwrap_or(first)));
-            }
-        }
-        Err(VoomError::database(
-            "inventory hold has no omission before retirement",
-        ))
     }
 }
 
@@ -3709,7 +3862,7 @@ fn validate_source(
         .transpose()?;
     let newer = next.map_or(session.id, |n| n.newer);
     let active = unchanged.is_none() && !missing;
-    let gap = history.gap(row, entry, (id, newer), active, missing, held)?;
+    let (gap, offers) = history.gap(row, entry, (id, newer), active, missing, held)?;
     let verified = verified_at.is_some();
     // An indexed source may be valid but supply no matching verification.
     // Only failures specific to the indexed explanation allow a fallback.
@@ -3763,7 +3916,7 @@ fn validate_source(
     }
     let held_size = match (held, next) {
         (Some(id), None) => {
-            Some(history.hold(row, id, source.storage_root_id, &path, position, missing)?)
+            Some(history.hold(row, id, source.storage_root_id, &path, position, &offers)?)
         }
         (Some(id), Some(_)) if source.scope == ScanScope::Inventory => {
             Some(history.inherit(row, id, &path, position)?)
@@ -3814,7 +3967,6 @@ struct Start {
     retired: bool,
     retirement: Option<ScanSessionId>,
     full_completion: Option<OffsetDateTime>,
-    can_omit: bool,
 }
 
 async fn validate_watermarks(
@@ -3886,8 +4038,6 @@ struct Watermarks {
     retiring: BTreeMap<ScanSessionId, (StorageRootId, OffsetDateTime)>,
     movements: BTreeMap<FileLocationId, Movement>,
     visits: BTreeMap<(ScanSessionId, Visit), Vec<FileLocationId>>,
-    openings: BTreeMap<ScanSessionId, Vec<(FileLocationId, ScanSessionId)>>,
-    active: BTreeMap<FileLocationId, ScanSessionId>,
     lower: Vec<(ScanSessionId, Option<FileLocationId>)>,
     last_start: BTreeMap<FileLocationId, ScanSessionId>,
 }
@@ -3994,8 +4144,6 @@ impl Watermarks {
             mark,
             retired: retired.is_some(),
             retirement,
-            can_omit: walk.status == super::ScanSessionStatus::Succeeded
-                && matches!(walk.scope, ScanScope::Full | ScanScope::Inventory),
             full_completion: walk.terminal_at.filter(|_| {
                 walk.scope == ScanScope::Full && walk.status == super::ScanSessionStatus::Succeeded
             }),
@@ -4003,9 +4151,7 @@ impl Watermarks {
     }
 
     fn include_witnesses(&mut self, current: ScanSessionId) {
-        for (&id, moves) in &mut self.movements {
-            moves.ordinary.sort_unstable();
-            moves.states.insert(Progress::default(), moves.remaining);
+        for (&id, moves) in &self.movements {
             if !moves.here {
                 continue;
             }
@@ -4091,29 +4237,10 @@ impl Watermarks {
         };
         for (&(_, visit), ids) in self
             .visits
-            .range((source, Visit::Lookup(0))..(source, Visit::Omission))
+            .range((source, Visit::Lookup(0))..=(source, Visit::Witness))
         {
             for &id in ids {
                 apply(id, visit)?;
-            }
-        }
-        // Overlapping windows for one ID still offer just one slot.
-        // A failed or selected scan constrains trips but offers no slot.
-        if start.can_omit {
-            if let Some(openings) = self.openings.remove(&source) {
-                for (id, last) in openings {
-                    let end = self.active.entry(id).or_insert(last);
-                    *end = (*end).max(last);
-                }
-            }
-            for &id in self.active.keys() {
-                apply(id, Visit::Omission)?;
-            }
-            self.active.retain(|_, end| source < *end);
-        }
-        if let Some(ids) = self.visits.get(&(source, Visit::Witness)) {
-            for &id in ids {
-                apply(id, Visit::Witness)?;
             }
         }
         Ok(())
