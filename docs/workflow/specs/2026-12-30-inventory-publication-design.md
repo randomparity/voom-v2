@@ -35,8 +35,9 @@ owner byte access, durable tickets and control-plane authority.
 Extend inventory completion validation in the caller's transaction.
 Use the existing paged history. Check both sides of a historical group
 comparison. Resolve the previous successful inventory once per
-source across pages, including absence. Record earlier inventories reached through sightings,
-predecessors, gaps and the starts between sightings. Include the
+grouped source across pages, including absence. Record earlier
+inventories reached through sightings, predecessors, gaps and the
+starts between sightings. Include the
 latest success even on an empty walk. Check each recorded inventory
 once across all paths. Without a binding it must have no groups.
 With a binding, validate the lease and every stored group against
@@ -50,7 +51,10 @@ Use one ordered set of checked batch positions per preparation.
 Register ordinary sources, direct observations even without proof,
 and staged rows on interrupted inventories. Validate the individual
 row and its batch before sharing the position. Check actual ordinals,
-predecessor totals, acceptance metadata and the session frontier.
+predecessor totals and the session frontier. Direct and interrupted
+staged sightings require valid acceptance times. Ordinary sightings
+retain their existing checks. A pre-index full batch that need never
+have supplied an indexed observation need not supply its timestamp.
 Insert each distinct session and sequence once. Check both neighbors
 in that session across pages and deferred comparisons. Each intervening
 batch must account for one to a thousand observations. A missing stage
