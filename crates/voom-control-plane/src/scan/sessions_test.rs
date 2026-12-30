@@ -4228,6 +4228,96 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_filter_changes_are_replayable_even_after_restoring_the_root() {
+        use voom_store::repo::library::library_roots::LibraryRootUpdate;
+
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        let (id, _) = start_reinventory(&fixture).await;
+        cp.accept_scan_observation_batch(batch_of(
+            &fixture,
+            id,
+            0,
+            "first",
+            vec![seen("a.mkv", 'a', None)],
+        ))
+        .await
+        .unwrap();
+        let key = start_input(&fixture, id, "policy-page");
+        for exclude in [vec!["a.mkv".to_owned()], Vec::new()] {
+            cp.libraries()
+                .update_library_root(
+                    fixture.root_id,
+                    LibraryRootUpdate {
+                        exclude_globs: Some(exclude),
+                        ..Default::default()
+                    },
+                    cp.clock().now(),
+                )
+                .await
+                .unwrap();
+            let err = cp
+                .stage_inventory_groups(key.clone(), vec![inventory_group("a")])
+                .await
+                .unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::Conflict, "{err}");
+            assert_eq!(replay_rows_for_key(cp, "policy-page").await, 1);
+        }
+        cp.stage_inventory_groups(
+            start_input(&fixture, id, "fresh"),
+            vec![inventory_group("a")],
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn inventory_ticket_damage_can_be_repaired_without_consuming_the_page_key() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        let (id, lease) = start_reinventory(&fixture).await;
+        cp.accept_scan_observation_batch(batch_of(
+            &fixture,
+            id,
+            0,
+            "first",
+            vec![seen("a.mkv", 'a', None)],
+        ))
+        .await
+        .unwrap();
+        let key = start_input(&fixture, id, "damaged-page");
+        let ticket = i64::try_from(lease.ticket_id.0).unwrap();
+        let original: String = sqlx::query_scalar("SELECT payload FROM tickets WHERE id=?")
+            .bind(ticket)
+            .fetch_one(cp.pool_for_test())
+            .await
+            .unwrap();
+        for target in ["2", "0", "01", "9223372036854775808"] {
+            sqlx::query("UPDATE tickets SET payload=json_set(?, '$.rendered_payload.scan_session_id', ?) WHERE id=?")
+                .bind(&original).bind(target).bind(ticket)
+                .execute(cp.pool_for_test()).await.unwrap();
+            let err = cp
+                .stage_inventory_groups(key.clone(), vec![inventory_group("a")])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, voom_core::VoomError::Database { .. }),
+                "{err}"
+            );
+            assert_eq!(replay_rows_for_key(cp, "damaged-page").await, 0);
+        }
+        sqlx::query("UPDATE tickets SET payload=? WHERE id=?")
+            .bind(original)
+            .bind(ticket)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        cp.stage_inventory_groups(key, vec![inventory_group("a")])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn expired_lease_rejections_outlive_the_current_lease_state() {
         let fixture = fixture().await;
         let cp = &fixture.cp;

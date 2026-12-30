@@ -102,7 +102,7 @@ impl ControlPlane {
     }
 }
 
-fn canonical_text_id(value: Option<&str>, context: &str) -> Result<u64, VoomError> {
+pub(super) fn canonical_text_id(value: Option<&str>, context: &str) -> Result<u64, VoomError> {
     value
         .and_then(|value| {
             value
