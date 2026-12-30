@@ -302,6 +302,7 @@ fn ffmpeg_config_from_preflight(
     .with_pcm_wavex(preflight.pcm_wavex)
     .with_audio_duration(preflight.audio_duration)
     .with_deinterlace_filter(preflight.deinterlace_filter)
+    .with_missing_film_filters(preflight.missing_film_filters)
     .with_quality_metrics(preflight.quality_metrics)
     .with_scorers(preflight.scorers)
     .with_scoring_threads(scoring_threads(

@@ -4908,6 +4908,85 @@ fn interlaced_video_must_be_4_2_0_to_be_deinterlaced() {
     }
 }
 
+fn plan_film(
+    source: MediaSnapshotInput,
+    frame_rate: &str,
+    interlaced: Option<bool>,
+) -> crate::ExecutionPlan {
+    let mut profile = voom_core::TranscodeVideoProfile::default_hevc();
+    profile.deinterlace = voom_core::DeinterlaceMode::Film;
+    let mut source = with_interlaced(source, interlaced);
+    source.stream_summary["streams"][0]["avg_frame_rate"] = serde_json::json!(frame_rate);
+    plan_transcode_with_container(profile, source, "mkv")
+}
+
+/// The mark of a file is often wrong, so the worker looks at every video with this frame rate.
+#[test]
+fn every_video_with_the_rate_of_such_film_is_looked_at() {
+    for interlaced in [true, false] {
+        for rate in ["30000/1001", "2997/100"] {
+            let plan = plan_film(h264_source("yuv420p", None), rate, Some(interlaced));
+            let reason = blocked_reason(&plan);
+            assert_eq!(node_status(&plan), NodeStatus::Planned, "{reason}");
+            let node = &plan.nodes[0];
+            assert_eq!(
+                node.operation_payload["resolved_profile"]["deinterlace"],
+                "film"
+            );
+            let notes = &node.resource_estimates.notes;
+            assert!(notes.contains(&"deinterlace=film".to_owned()), "{notes:?}");
+        }
+    }
+    let older_scan = plan_film(h264_source("yuv420p", None), "30000/1001", None);
+    assert_eq!(node_status(&older_scan), NodeStatus::Blocked);
+    let reason = blocked_reason(&older_scan);
+    assert!(reason.contains("rescan this file"), "{reason}");
+}
+
+#[test]
+fn film_settings_leave_other_frame_rates_alone() {
+    for rate in ["24000/1001", "25/1", "30/1", "60000/1001"] {
+        let plan = plan_film(h264_source("yuv420p", None), rate, Some(false));
+        assert_eq!(node_status(&plan), NodeStatus::Planned, "{rate}");
+        let profile = &plan.nodes[0].operation_payload["resolved_profile"];
+        assert!(profile.get("deinterlace").is_none(), "{profile}");
+
+        // Nothing here can deinterlace it, and it must not be encoded as it is.
+        let plan = plan_film(h264_source("yuv420p", None), rate, Some(true));
+        assert_eq!(node_status(&plan), NodeStatus::NoOp, "{rate}");
+        let reason = blocked_reason(&plan);
+        assert!(reason.contains(rate), "{reason}");
+    }
+}
+
+#[test]
+fn film_settings_need_the_frame_rate_and_8_bits() {
+    let plan = plan_film(h264_source("yuv420p", None), "0/0", Some(true));
+    assert_eq!(node_status(&plan), NodeStatus::Blocked);
+    let reason = blocked_reason(&plan);
+    assert!(reason.contains("rescan this file"), "{reason}");
+    for pixel_format in ["yuv420p10le", "yuv422p"] {
+        let source = h264_source(pixel_format, Some("none"));
+        let plan = plan_film(source, "30000/1001", Some(true));
+        assert_eq!(node_status(&plan), NodeStatus::Blocked, "{pixel_format}");
+        let reason = blocked_reason(&plan);
+        assert!(reason.contains("only 8-bit 4:2:0"), "{reason}");
+    }
+}
+
+/// A finished file with this frame rate is only done when nothing says that it is interlaced.
+#[test]
+fn film_settings_do_not_convert_a_finished_file_again() {
+    for (rate, interlaced, status) in [
+        ("24000/1001", false, NodeStatus::NoOp),
+        ("30000/1001", false, NodeStatus::NoOp),
+        ("30000/1001", true, NodeStatus::Planned),
+    ] {
+        let plan = plan_film(source_hevc_8bit(), rate, Some(interlaced));
+        assert_eq!(node_status(&plan), status, "{rate} {interlaced}");
+    }
+}
+
 #[test]
 fn codec_level_is_compared_by_meaning() {
     let mut profile = profile_hevc_mp4();

@@ -6,7 +6,7 @@ your own in any language, without a change in VOOM
 ([ADR 0189](adr/0189-scorers-are-workers.md)).
 
 A scorer is part of a worker: a program that the node agent starts and asks over HTTP. This guide
-describes **worker protocol 21**.
+describes **worker protocol 22**.
 
 > A scorer has all rights of the agent's user. VOOM does not put it in a sandbox. Only install
 > programs that you trust.
@@ -33,7 +33,7 @@ cargo run -p voom-conformance --bin check-scorer -- \
 
 This starts the program as the agent does, sends good and bad requests, and prints the scores and the
 result of each check. The exit code is 0 if all checks passed, 2 if one failed, and 1 if the checks
-could not run. Use `--deinterlaced` and `--new-size 1280x720` for a video that was converted that way.
+could not run. Use `--deinterlace auto` (or `film`) and `--new-size 1280x720` for a video that was converted that way.
 The checks cannot tell whether a score is right. `works_once_for_one_key` sends a second request while the
 first one is worked on, so it proves nothing for a scorer that answers at once. They fail a program that sends nothing for 30 seconds
 while it works. `--longest-silence` changes this limit.
@@ -137,16 +137,16 @@ requests below must be answered within 10 seconds.
 
 ### `/v1/handshake`
 
-`{"offered": 21}` gets the answer `{"agreed": 21}`. For another version answer
-`{"code": "UNSUPPORTED_PROTOCOL_VERSION", "offered": 20, "expected": 21}`.
+`{"offered": 22}` gets the answer `{"agreed": 22}`. For another version answer
+`{"code": "UNSUPPORTED_PROTOCOL_VERSION", "offered": 21, "expected": 22}`.
 
 ### `/v1/identity`
 
 The program proves that it is the one that the agent started. The request is
-`{"offered": 21, "challenge": "<16 bytes in hex>"}` and the answer:
+`{"offered": 22, "challenge": "<16 bytes in hex>"}` and the answer:
 
 ```json
-{"worker_id": 7, "worker_epoch": 2, "protocol_version": 21, "proof": "<32 bytes in hex>"}
+{"worker_id": 7, "worker_epoch": 2, "protocol_version": 22, "proof": "<32 bytes in hex>"}
 ```
 
 The proof uses [BLAKE3](https://github.com/BLAKE3-team/BLAKE3). Numbers are big-endian:
@@ -154,7 +154,7 @@ The proof uses [BLAKE3](https://github.com/BLAKE3-team/BLAKE3). Numbers are big-
 ```text
 context = "voom-worker-identity-v1"
 key     = derive_key(context, VOOM_WORKER_SECRET)
-message = context ‖ u32(21) ‖ challenge ‖ u64(worker_id) ‖ u64(worker_epoch) ‖ u32(21)
+message = context ‖ u32(22) ‖ challenge ‖ u64(worker_id) ‖ u64(worker_epoch) ‖ u32(22)
 proof   = keyed_hash(key, message)
 ```
 
@@ -164,7 +164,7 @@ This is the request for work. Check these headers first:
 
 | Header | Value | Otherwise refuse with |
 |---|---|---|
-| `X-Voom-Protocol-Version` | `21` | `UNSUPPORTED_PROTOCOL_VERSION` with `offered` and `expected` |
+| `X-Voom-Protocol-Version` | `22` | `UNSUPPORTED_PROTOCOL_VERSION` with `offered` and `expected` |
 | `X-Voom-Worker-Id` | `VOOM_WORKER_ID` | 401 `UNKNOWN_WORKER_ID` with `presented` |
 | `X-Voom-Worker-Epoch` | `VOOM_WORKER_EPOCH` | 401 `STALE_WORKER_EPOCH` with `presented` and `current` |
 | `Authorization` | `Bearer <VOOM_WORKER_SECRET>` | 401 `UNAUTHORIZED_BEARER` |
@@ -206,7 +206,7 @@ work.
   "original_path": "/media/.voom-held/episode.mkv",
   "original_expected": {"size_bytes": 2, "content_hash": "blake3:…"},
   "scorers": ["example.ssim"],
-  "changes": {"deinterlaced": false, "new_size": {"width": 1280, "height": 720}}
+  "changes": {"deinterlace": "off", "new_size": {"width": 1280, "height": 720}}
 }
 ```
 
@@ -214,8 +214,15 @@ work.
   scores if a file changed. You do not need the `…_expected` fields.
 - `scorers` are the ones to use. Do not run the others.
 - `changes` is what the conversion did on purpose. Do the same to the original before you compare.
-  VOOM deinterlaces with FFmpeg's `bwdif=mode=send_frame:parity=auto:deint=interlaced`. `new_size` is `null`
-  if the size is the same.
+  `new_size` is `null` if the size is the same. `deinterlace` is one of:
+  - `off`: nothing.
+  - `auto`: FFmpeg's `bwdif=mode=send_frame:parity=auto:deint=interlaced`.
+  - `film`: the pictures of a film were rebuilt, so the converted video has four frames for every five
+    of the original. VOOM uses these filters, one after the other:
+    `setpts=PTS+0.008/TB,fps=30000/1001:round=down`, `fieldmatch=order=auto:combmatch=full`,
+    `bwdif=mode=send_frame:parity=auto:deint=interlaced`, `decimate`. If the original is interlaced
+    HEVC, AV1, VP8 or VP9, put `setfield=tff` before `fieldmatch`, or `setfield=bff` if ffprobe states
+    the `field_order` `bb` or `bt`.
 
 ## Result
 

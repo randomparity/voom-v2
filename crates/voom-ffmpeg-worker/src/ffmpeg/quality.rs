@@ -135,6 +135,7 @@ impl<'a> Job<'a> {
         let scoring = Scoring {
             metric: target.metric,
             source_filters: cpu_filters(profile, input.into()),
+            film: profile.deinterlace.is_film(),
             pixel_format,
             threads: config.scoring_threads,
             model: score::vmaf_model(width, height),

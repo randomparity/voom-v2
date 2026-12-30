@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use voom_core::quality_score::{QualityLimit, QualityVerdict};
 use voom_core::{
-    FileAssetId, FileVersionId, JobId, NodeId, OperationKind, PROTOCOL_VERSION, StorageRootId,
-    TicketId, TicketOperation, VoomError, WorkerId, format_iso8601,
+    DeinterlaceMode, FileAssetId, FileVersionId, JobId, NodeId, OperationKind, PROTOCOL_VERSION,
+    StorageRootId, TicketId, TicketOperation, VoomError, WorkerId, format_iso8601,
 };
 use voom_store::StoreTx;
 use voom_store::repo::execution::tickets::{Ticket, TicketState};
@@ -708,9 +708,16 @@ impl ControlPlane {
             .encode_profiles_in_tx(tx, finished.version.id)
             .await?;
         // An earlier encode can have done it. `auto` leaves a progressive video alone.
-        let wanted = encodes.iter().any(|encode| encode["deinterlace"] == "auto");
+        let wanted = |mode| encodes.iter().any(|encode| encode["deinterlace"] == mode);
+        let deinterlace = if wanted("film") {
+            DeinterlaceMode::Film
+        } else if wanted("auto") && before["interlaced"] != false {
+            DeinterlaceMode::Auto
+        } else {
+            DeinterlaceMode::Off
+        };
         Ok(PictureChanges {
-            deinterlaced: wanted && before["interlaced"] != false,
+            deinterlace,
             new_size: (new_size != size(&before)?).then_some(new_size),
         })
     }

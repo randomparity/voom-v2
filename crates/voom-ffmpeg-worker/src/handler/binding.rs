@@ -1,5 +1,5 @@
 use crate::ffmpeg::{FfmpegConfig, InputProbe, VaapiDeviceBinding};
-use voom_core::{nvidia_decoder_for_video_codec, video_pixel_format_depth};
+use voom_core::{DeinterlaceMode, nvidia_decoder_for_video_codec, video_pixel_format_depth};
 use voom_worker_protocol::{TranscodeVideoRequest, VideoHardwareAssignment, vaapi_hardware_token};
 
 use super::copy_checks::codec_tokens_match;
@@ -15,7 +15,18 @@ pub(super) fn validate_encoder_available(
     if request.copy_video {
         return Ok(());
     }
-    if !request.profile.deinterlace.is_off() && !config.has_deinterlace_filter() {
+    let missing = config.missing_film_filters();
+    if request.profile.deinterlace.is_film() && !missing.is_empty() {
+        return Err(config_invalid(
+            "transcode_video",
+            format!(
+                "this ffmpeg build has no `{}` filter, so it cannot rebuild film; use a worker \
+                 with an FFmpeg build that has it",
+                missing.join("`, `")
+            ),
+        ));
+    }
+    if request.profile.deinterlace == DeinterlaceMode::Auto && !config.has_deinterlace_filter() {
         return Err(config_invalid(
             "transcode_video",
             "this ffmpeg build has no `bwdif` filter, so it cannot deinterlace; use a worker \

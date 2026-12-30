@@ -138,6 +138,7 @@ impl Media {
             "finished_path": source,
             "original_path": source,
             "original_expected": expected(&source).await,
+            "film_rebuilt": false,
         }))
         .unwrap();
         let result = handle_check_finished_file(&request, &self.config).await?;

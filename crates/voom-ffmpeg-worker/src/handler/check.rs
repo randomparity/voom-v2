@@ -2,8 +2,8 @@ use std::path::Path;
 
 use time::OffsetDateTime;
 use voom_worker_protocol::{
-    CheckFinishedFileRequest, CheckFinishedFileResult, OperationDispatch, OperationRequest,
-    ProtocolError, ToolRunReports,
+    CheckFinishedFileRequest, CheckFinishedFileResult, FileContent, OperationDispatch,
+    OperationRequest, ProtocolError, ToolRunReports,
 };
 
 use super::stream::{decode_payload, stream_operation};
@@ -13,6 +13,7 @@ use crate::ffmpeg::content::{
     decode_original, finished_content, finished_problems, needs_decoded_original, original_content,
     original_problems,
 };
+use crate::ffmpeg::film;
 use crate::observe::observe_file_facts;
 
 pub(super) fn run(
@@ -74,11 +75,18 @@ pub async fn handle_check_finished_file(
     result.problems = original_problems(&original);
     if result.problems.is_empty() {
         let finished = finished_content(config, Path::new(&request.finished_path)).await?;
-        if needs_decoded_original(&finished, &original) {
+        let expected = |original: &FileContent| {
+            if request.film_rebuilt {
+                film::expected_content(original)
+            } else {
+                original.clone()
+            }
+        };
+        if needs_decoded_original(&finished, &expected(&original)) {
             decode_original(config, path, &mut original).await?;
             result.problems = original_problems(&original);
         }
-        let problems = finished_problems(&finished, &original);
+        let problems = finished_problems(&finished, &expected(&original));
         result.problems.extend(problems);
         result.finished = Some(finished);
     }

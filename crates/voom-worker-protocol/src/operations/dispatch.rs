@@ -147,6 +147,7 @@ pub struct MediaCheckFinishedFileDispatch {
     pub expected: VerifyArtifactExpectedFacts,
     pub original: MediaSourceRef,
     pub original_expected: VerifyArtifactExpectedFacts,
+    pub film_rebuilt: bool,
 }
 
 /// `source` is the converted file.

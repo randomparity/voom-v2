@@ -117,6 +117,32 @@ pub enum OriginalKeptReason {
     TargetOutOfReach(TargetOutOfReach),
     /// The finished file did not have the wanted quality.
     MissedTarget(MissedTarget),
+    /// The policy asks for the pictures of a film, and the video is not clearly film.
+    NotFilm(FilmCheck),
+}
+
+/// How much of a video looks like film spread over 29.97 frames per second (ADR 0191).
+///
+/// Film gives five frames for every four pictures, so one frame of five is a repeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilmCheck {
+    /// Groups of five frames with enough motion to tell.
+    pub moving_groups: u32,
+    /// Those with one clear repeat.
+    pub film_groups: u32,
+}
+
+impl FilmCheck {
+    const LEAST_MOVING: u32 = 50;
+    const LEAST_PERCENT: u32 = 75;
+
+    #[must_use]
+    pub fn is_film(self) -> bool {
+        self.moving_groups >= Self::LEAST_MOVING
+            && u64::from(self.film_groups) * 100
+                >= u64::from(self.moving_groups) * u64::from(Self::LEAST_PERCENT)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +223,17 @@ impl std::fmt::Display for OriginalKeptReason {
                 }
                 f.write_str(" in its worst scenes")
             }
+            Self::NotFilm(FilmCheck {
+                moving_groups,
+                film_groups,
+            }) => write!(
+                f,
+                "the video is not clearly film: of {moving_groups} groups of five frames with \
+                 enough motion, {film_groups} have the repeated frame of film; film needs {} % of \
+                 at least {}",
+                FilmCheck::LEAST_PERCENT,
+                FilmCheck::LEAST_MOVING
+            ),
         }
     }
 }
@@ -216,6 +253,9 @@ pub struct TranscodedVideo {
     pub output_pixel_format: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<QualityReport>,
+    /// What was found before film was rebuilt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film: Option<FilmCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hardware_assignment: Option<VideoHardwareAssignment>,
     #[serde(default, skip_serializing_if = "is_false")]

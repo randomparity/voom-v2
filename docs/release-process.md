@@ -193,6 +193,15 @@ agent and every bundled worker together. Quality scorers that you added must use
 until then the agent goes on without them. There is no migration. The pictures of a report need
 `take_pictures` in the operations of the FFmpeg worker; an older agent refuses that configuration.
 
+**Pictures of a film / protocol 22 (ADR 0191).** Persisted `media_dispatch.schema` advances from 21 to
+22 with the worker protocol, so let running jobs finish, then drain or operator-disposition unfinished
+media work of older schemas exactly as for protocol 5 above. Upgrade the control plane, every node
+agent and every bundled worker together. Quality scorers that you added must use protocol 22 as well:
+`changes.deinterlaced` is now `changes.deinterlace`, with `off`, `auto` or `film`. Until then the agent
+goes on without them. Migration 0063 lets a stored video profile have `deinterlace` `film`; existing
+profiles keep their value. An older binary refuses the migrated database with `DB_SCHEMA_TOO_NEW`, so
+rolling back needs the pre-upgrade database snapshot.
+
 `tickets.payload` carries a breaking change under this contract (ADR 0069): a
 byte-touching workflow ticket now requires a `declared_artifact_access` declaration, and a
 row written before that binary no longer decodes. No backfill is possible — the

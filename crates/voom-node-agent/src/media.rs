@@ -673,6 +673,7 @@ fn child_request(
                 finished_path: source,
                 original_path: original_text(plan)?,
                 original_expected: dispatch.original_expected.clone(),
+                film_rebuilt: dispatch.film_rebuilt,
             }),
         ),
         MediaDispatch::ScoreQuality(dispatch) => (

@@ -629,10 +629,40 @@ transcode video to hevc {
 - The mark can be wrong. An interlaced file marked progressive is not treated. In MPEG-2, H.264 and
   other older codecs each frame has its own mark, and unmarked frames stay as they are. In HEVC, AV1,
   VP8 and VP9 files the filter runs over every frame when the file is marked interlaced. Film transferred to
-  29.97 frames per second becomes watchable, but less smooth than with inverse telecine, which
-  VOOM does not have.
+  29.97 frames per second becomes watchable, but not smooth. The next section is for such files.
 
 See [ADR 0169](../adr/0169-deinterlace-files-marked-interlaced.md).
+
+#### Film stored with 29.97 frames per second
+
+Films and many older series were shot with 24 pictures per second. For American television and DVDs
+these were spread over 29.97 interlaced frames. `deinterlace: film`, or `--deinterlace film`, puts the
+pictures together again. The result has 23.976 frames per second, the same length, and no comb lines:
+
+```
+transcode video to hevc { goal: balanced  deinterlace: film }
+```
+
+Use it for a folder that you know was shot on film. VOOM does not choose it by itself, and it does not
+replace `auto`:
+
+- Before each encode, the worker looks at twelve pieces of 5 seconds. The original stays when fewer
+  than three quarters of the moving parts repeat a frame as film does, or when too little moves to
+  tell. The result says "the video is not clearly film" with the numbers. Later runs leave the file
+  alone unless you add `--retest`.
+- The worker looks at every video with 29.97 frames per second, because the interlaced mark of such
+  files is often wrong.
+- An interlaced file with another frame rate is skipped, and the plan says why. A progressive file with
+  another frame rate is handled as without the setting.
+- Only 8-bit 4:2:0 video works. The result can still have 10 bits (`pixel_format: yuv420p10le`).
+- Parts that were recorded on videotape, such as the titles of some series, lose one frame of five and
+  move less smoothly. A file that is mostly videotape keeps its original.
+- Scores, the check before an original is replaced, and the pictures of the quality report compare the
+  new file with the rebuilt original.
+- The decoders are limited as for `auto`. A worker whose FFmpeg lacks one of the filters `bwdif`,
+  `decimate`, `fieldmatch`, `fps`, `setpts` or `signalstats` refuses the jobs and names the filter.
+
+See [ADR 0191](../adr/0191-rebuild-film-pictures.md).
 
 #### Encoder settings
 

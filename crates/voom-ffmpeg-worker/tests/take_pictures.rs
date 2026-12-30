@@ -10,6 +10,7 @@ use std::process::Command;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use voom_core::DeinterlaceMode;
 use voom_ffmpeg_worker::handler::{TranscodeVideoError, handle_take_pictures};
 use voom_ffmpeg_worker::{DEFAULT_PROCESS_TIMEOUT, FfmpegConfig, preflight_from_process_env};
 use voom_worker_protocol::{
@@ -18,7 +19,7 @@ use voom_worker_protocol::{
 };
 
 const PLAIN: PictureChanges = PictureChanges {
-    deinterlaced: false,
+    deinterlace: DeinterlaceMode::Off,
     new_size: None,
 };
 /// Picture `n` has the brightness `16 + n * 9 % 200`.
@@ -229,7 +230,11 @@ async fn the_original_gets_the_changes_that_were_made_on_purpose() {
     bench.encode(&["-f", "lavfi", "-i", source], "null", "old.mkv");
     bench.encode(&["-i", "old.mkv"], "scale=360:240", "new.mkv");
     let changes = PictureChanges {
-        deinterlaced: bench.config.has_deinterlace_filter(),
+        deinterlace: if bench.config.has_deinterlace_filter() {
+            DeinterlaceMode::Auto
+        } else {
+            DeinterlaceMode::Off
+        },
         new_size: Some(PictureSize {
             width: 360,
             height: 240,

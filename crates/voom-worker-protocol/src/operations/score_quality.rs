@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use voom_core::DeinterlaceMode;
 pub use voom_core::quality_score::{Better, Hundredths, MeasureDescription, ScorerDescription};
 
 use crate::operations::verify_artifact::VerifyArtifactExpectedFacts;
@@ -18,7 +19,9 @@ const LONGEST_REASON: usize = 4 * 1024;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PictureChanges {
-    pub deinterlaced: bool,
+    /// Never `film` for an original that was not rebuilt (ADR 0191), nor `auto` for one that was
+    /// left alone.
+    pub deinterlace: DeinterlaceMode,
     /// Absent when the size is that of the original.
     pub new_size: Option<PictureSize>,
 }

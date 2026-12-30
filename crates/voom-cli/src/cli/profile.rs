@@ -75,7 +75,8 @@ pub struct VideoProfileFields {
     pub copy_compatible: bool,
     #[arg(long, value_enum, default_value_t = VideoDecodeBackendArg::Software)]
     pub decode: VideoDecodeBackendArg,
-    /// `auto` makes a file that is marked interlaced progressive.
+    /// `auto` makes a file that is marked interlaced progressive. `film` gives film that was spread
+    /// over 29.97 frames per second its own 23.976 pictures per second back.
     #[arg(long, value_enum, default_value_t = DeinterlaceArg::Off)]
     pub deinterlace: DeinterlaceArg,
     #[command(flatten)]
@@ -153,6 +154,7 @@ pub enum DeinterlaceArg {
     #[default]
     Off,
     Auto,
+    Film,
 }
 
 impl From<DeinterlaceArg> for voom_core::DeinterlaceMode {
@@ -160,6 +162,7 @@ impl From<DeinterlaceArg> for voom_core::DeinterlaceMode {
         match value {
             DeinterlaceArg::Off => Self::Off,
             DeinterlaceArg::Auto => Self::Auto,
+            DeinterlaceArg::Film => Self::Film,
         }
     }
 }

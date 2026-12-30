@@ -1055,6 +1055,8 @@ fn inline_deinterlace_is_checked_against_the_decoder() {
     for settings in [
         "encoder: libx265 crf: 23 preset: medium deinterlace: auto",
         "encoder: libx265 crf: 23 preset: medium deinterlace: off",
+        "encoder: libx265 crf: 23 preset: medium deinterlace: film",
+        "encoder: hevc_nvenc cq: 23 preset: p4 decode: nvidia deinterlace: film",
         "encoder: hevc_nvenc cq: 23 preset: p4 decode: nvidia deinterlace: auto",
         "encoder: hevc_vaapi qp: 23 deinterlace: auto",
         "encoder: hevc_vaapi qp: 23 decode: vaapi deinterlace: off",
@@ -1065,6 +1067,7 @@ fn inline_deinterlace_is_checked_against_the_decoder() {
         "encoder: libx265 crf: 23 preset: medium deinterlace: on",
         "encoder: libx265 crf: 23 preset: medium deinterlace: true",
         "encoder: hevc_vaapi qp: 23 decode: vaapi deinterlace: auto",
+        "encoder: hevc_vaapi qp: 23 decode: vaapi deinterlace: film",
     ] {
         assert_eq!(
             codes(&inline(settings)),

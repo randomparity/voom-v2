@@ -737,7 +737,7 @@ async fn schema_mismatch_fails_before_child_dispatch() {
 
     assert!(matches!(outcome,
         super::LeaseOutcome::Failure(FailureClass::MalformedWorkerResult, reason, _)
-            if reason.contains("media dispatch schema 3 does not match protocol version 21")
+            if reason.contains("media dispatch schema 3 does not match protocol version 22")
     ));
     assert!(recorded_requests(&worker).await.is_empty());
 }
@@ -1428,13 +1428,17 @@ async fn a_kept_original_completes_without_an_output() {
 }
 
 fn check_payload(original: &str) -> JsonValue {
-    comparison_payload(OperationKind::CheckFinishedFile, original, json!({}))
+    comparison_payload(
+        OperationKind::CheckFinishedFile,
+        original,
+        json!({"film_rebuilt": true}),
+    )
 }
 
 fn score_payload(original: &str) -> JsonValue {
     let scoring = json!({
         "scorers": ["acme.faces"],
-        "changes": {"deinterlaced": true, "new_size": null},
+        "changes": {"deinterlace": "auto", "new_size": null},
     });
     comparison_payload(OperationKind::ScoreQuality, original, scoring)
 }
@@ -1512,6 +1516,7 @@ async fn a_check_hands_both_files_to_the_worker() {
     };
     same("finished_path", &finished);
     same("original_path", &original);
+    assert_eq!(requests[0].1["film_rebuilt"], true);
 }
 
 #[tokio::test]
@@ -1567,7 +1572,7 @@ async fn a_scorer_gets_both_files_and_what_was_changed_on_purpose() {
     assert_eq!(requests[0].0, OperationKind::ScoreQuality);
     let sent = &requests[0].1;
     assert_eq!(sent["scorers"], json!(["acme.faces"]));
-    assert_eq!(sent["changes"]["deinterlaced"], true);
+    assert_eq!(sent["changes"]["deinterlace"], "auto");
     let original = sent["original_path"].as_str().unwrap();
     assert!(original.ends_with(".voom-held/original.mkv"), "{original}");
 }
@@ -1622,7 +1627,7 @@ fn pictures_payload() -> JsonValue {
         "source_bytes": SOURCE_BYTES.len(),
         "original": source("original.mkv"),
         "original_bytes": b"original".len(),
-        "changes": {"deinterlaced": true, "new_size": null},
+        "changes": {"deinterlace": "auto", "new_size": null},
         "at_ms": 6000,
     });
     payload
@@ -1661,7 +1666,7 @@ async fn pictures_come_from_both_files() {
     assert_eq!(requests[0].0, OperationKind::TakePictures);
     let sent = &requests[0].1;
     assert_eq!(sent["at_ms"], 6000);
-    assert_eq!(sent["changes"]["deinterlaced"], true);
+    assert_eq!(sent["changes"]["deinterlace"], "auto");
     for (field, end) in [
         ("converted_path", "media/source.mkv"),
         ("original_path", "original.mkv"),

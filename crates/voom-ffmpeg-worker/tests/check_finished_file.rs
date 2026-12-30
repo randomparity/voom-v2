@@ -115,6 +115,7 @@ impl Files {
             finished_path: text("finished.mkv"),
             original_path: text("original.mkv"),
             original_expected,
+            film_rebuilt: false,
         };
         handle_check_finished_file(&request, &self.config).await
     }

@@ -8,6 +8,7 @@ use voom_worker_protocol::{
     JpegPicture, MOST_PICTURE_BYTES, TakePicturesRequest, TakePicturesResult, ToolRunPurpose,
 };
 
+use super::super::film;
 use super::super::probe::probe_input;
 use super::super::process::run_ffmpeg_command;
 use super::super::{FfmpegConfig, FfmpegError};
@@ -49,13 +50,23 @@ pub(crate) async fn take_pictures(
         probe_input(config, &new_path),
         probe_input(config, &old_path)
     )?;
-    let old_filters = original_filters(config, &old, &new, &request.changes)?;
     let folder = tempfile::tempdir().map_err(file_error)?;
     let paths = [("new", new_path.as_path()), ("old", old_path.as_path())];
     let offset = offset_us(request.at_ms, new.frame_rate.or(old.frame_rate));
     let jumps = time_jumps(new.duration_ms, old.duration_ms);
     let first = first_pictures(config, folder.path(), &paths, jumps).await?;
-    let wanted = first.map(|time| time + offset);
+    let film_start = film::frame_at(first[1]);
+    let old_filters = original_filters(
+        config,
+        &old,
+        &new,
+        &request.changes,
+        film::Start::InStepWith(film_start),
+    )?;
+    let mut wanted = first.map(|time| time + offset);
+    if request.changes.deinterlace.is_film() {
+        wanted[1] = film::time_of(film_start) + offset;
+    }
     let old_filters = format!("{old_filters},");
     let filters = ["", old_filters.as_str()];
     // A seek in a transport stream can end up behind the picture. Reading all of the file takes long,
