@@ -9,14 +9,14 @@
 //! drives the session from there.
 
 use serde_json::json;
-use voom_core::{InventoryEntryId, ScanPatterns, ScanScope};
+use voom_core::{InventoryEntryId, ScanPatterns, ScanScope, ScanSessionStatus};
 use voom_store::repo::scan::sessions::{InventoryEntry, SqliteScanSessionRepo};
 
 use voom_core::{
     LibraryId, OperationKind, ScanSessionId, StorageRootId, TicketId, TicketOperation, VoomError,
     WORKFLOW_OPERATION_NAMESPACE,
 };
-use voom_store::repo::execution::tickets::NewTicket;
+use voom_store::repo::execution::tickets::{NewTicket, Ticket};
 use voom_store::repo::library::library_roots::LibraryRoot;
 use voom_store::repo::scan::sessions::NewScanSession;
 
@@ -122,6 +122,69 @@ impl ControlPlane {
         self.scan_session_repo()
             .inventory_page(root, after, limit)
             .await
+    }
+
+    /// Compare the entire canonical routing declaration with the session and
+    /// the active root, including the provider, scope and extension policy.
+    pub(super) async fn require_scan_lease_in_tx(
+        &self,
+        tx: &mut voom_store::StoreTx<'_>,
+        session: &super::ScanSession,
+        incarnation: voom_core::NodeIncarnationId,
+        starting: Option<voom_core::LeaseId>,
+        now: time::OffsetDateTime,
+    ) -> Result<(), VoomError> {
+        if session.scope != ScanScope::Inventory {
+            return if starting.is_some() {
+                Err(VoomError::Conflict("unexpected inventory lease".to_owned()))
+            } else {
+                Ok(())
+            };
+        }
+        let conflict =
+            || VoomError::Conflict("inventory requires its active owner lease".to_owned());
+        let repo = self.scan_session_repo();
+        let bound = repo.inventory_lease_in_tx(tx, session).await?;
+        let ((ScanSessionStatus::Requested, Some(lease_id), None)
+        | (ScanSessionStatus::Running, None, Some(lease_id))) = (session.status, starting, bound)
+        else {
+            return Err(conflict());
+        };
+        let lease = self
+            .leases()
+            .get_in_tx(tx, lease_id)
+            .await?
+            .ok_or_else(conflict)?;
+        let worker = self
+            .workers()
+            .get_in_tx(tx, lease.worker_id)
+            .await?
+            .ok_or_else(|| VoomError::database("scan lease references missing worker"))?;
+        let ticket_id = lease.ticket_id;
+        let ticket = self
+            .tickets()
+            .get_in_tx(tx, ticket_id)
+            .await?
+            .ok_or_else(|| VoomError::database("scan lease references missing ticket"))?;
+        let effective = self
+            .libraries()
+            .effective_library_root_in_tx(tx, session.storage_root_id)
+            .await?
+            .ok_or_else(|| VoomError::database("missing storage root for scoped scan"))?;
+        validate_inventory_ticket(&ticket, session, &effective.root, starting.is_some())?;
+        if lease.state != voom_store::repo::execution::leases::LeaseState::Held
+            || lease.expires_at <= now
+            || worker.node_id != Some(session.owner_node_id)
+            || worker.node_incarnation_id != Some(incarnation)
+            || ticket.state != voom_store::repo::execution::tickets::TicketState::Leased
+        {
+            return Err(conflict());
+        }
+        if starting.is_some() {
+            repo.bind_inventory_lease_in_tx(tx, session.id, lease_id)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn request_selected_scan(
@@ -278,6 +341,74 @@ impl RootBlockReason {
             RootAvailabilityReason::OwnerRetired => Some(Self::OwnerRetired),
         }
     }
+}
+
+fn validate_inventory_ticket(
+    ticket: &Ticket,
+    session: &super::ScanSession,
+    root: &LibraryRoot,
+    proposed: bool,
+) -> Result<(), VoomError> {
+    // A caller can propose a different lease. A stored binding cannot point elsewhere.
+    let wrong_ticket = || {
+        if proposed {
+            VoomError::Conflict("lease does not belong to this inventory".to_owned())
+        } else {
+            VoomError::database("bound inventory lease references a different ticket")
+        }
+    };
+    if ticket.kind.as_str() != format!("{WORKFLOW_OPERATION_NAMESPACE}{SCAN_RUN_TICKET_KIND}") {
+        return Err(wrong_ticket());
+    }
+    let payload = WorkflowTicketPayload::parse_ticket(ticket.kind.as_str(), ticket.payload.clone())
+        .map_err(|e| VoomError::database_context("inventory scan ticket", e))?;
+    if payload.workflow_id != "scan-run" {
+        return Err(wrong_ticket());
+    }
+    let rendered = &payload.rendered_payload;
+    let target = ScanSessionId(super::recovery::canonical_text_id(
+        rendered["scan_session_id"].as_str(),
+        "inventory scan ticket",
+    )?);
+    if payload.plan_id != target.to_string() || payload.branch_id != format!("scan-run-{target}") {
+        return Err(VoomError::database("incoherent inventory ticket linkage"));
+    }
+    if target != session.id {
+        return Err(wrong_ticket());
+    }
+    // Filters can change without a root epoch change. Validate the original
+    // declaration before comparing its settings to the current root.
+    let patterns: ScanPatterns = serde_json::from_value(rendered["patterns"].clone())
+        .map_err(|e| VoomError::database_context("inventory ticket patterns", e))?;
+    patterns
+        .validate()
+        .map_err(|e| VoomError::database_context("inventory ticket patterns", e))?;
+    let extensions: Vec<String> =
+        serde_json::from_value(rendered["extension_allowlist"].clone())
+            .map_err(|e| VoomError::database_context("inventory ticket extensions", e))?;
+    let expected = scan_run_ticket_payload(
+        session,
+        session.owner_node_id,
+        session.storage_root_id,
+        session.idle_timeout_seconds,
+        root.provider_locator.as_str(),
+        &extensions,
+        &patterns,
+    )?;
+    if ticket.payload != expected {
+        return Err(VoomError::database(format!(
+            "scan routing ticket {} does not match session {}",
+            ticket.id, session.id
+        )));
+    }
+    let active_patterns = scan_patterns(root)
+        .map_err(|e| VoomError::database_context("inventory root patterns", e))?;
+    if extensions != root.extension_allowlist || patterns != active_patterns {
+        return Err(VoomError::Conflict(
+            "inventory root filters changed".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn scan_patterns(root: &LibraryRoot) -> Result<ScanPatterns, VoomError> {

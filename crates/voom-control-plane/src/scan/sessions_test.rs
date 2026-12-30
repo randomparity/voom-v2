@@ -2184,20 +2184,11 @@ fn replay_outcomes_reject_unknown_fields() {
     });
 }
 
-/// A scan run that its agent has started, with the lease of its ticket.
-async fn leased_scan(
+async fn acquire_scan_lease(
     fixture: &Fixture,
-    idle_seconds: u32,
+    ticket_id: voom_core::TicketId,
     ttl: Duration,
-) -> (ScanSessionId, Lease) {
-    let ScanRunOutcome::Requested(run) = fixture
-        .cp
-        .request_scan_run(fixture.root_id, idle_seconds)
-        .await
-        .unwrap()
-    else {
-        unreachable!("the root is available");
-    };
+) -> Lease {
     let worker = sqlx::query_scalar::<_, i64>("SELECT id FROM workers WHERE node_id IS NOT NULL")
         .fetch_one(fixture.cp.pool_for_test())
         .await
@@ -2216,22 +2207,81 @@ async fn leased_scan(
         })
         .await
         .unwrap();
-    let lease = fixture
+    fixture
         .cp
         .acquire_lease(NewLease {
-            ticket_id: run.ticket_id,
+            ticket_id,
             worker_id,
             ttl,
-            now: T0,
+            now: fixture.cp.clock().now(),
         })
         .await
-        .unwrap();
+        .unwrap()
+}
+
+/// A scan run that its agent has started, with the lease of its ticket.
+async fn leased_scan(
+    fixture: &Fixture,
+    idle_seconds: u32,
+    ttl: Duration,
+) -> (ScanSessionId, Lease) {
+    let ScanRunOutcome::Requested(run) = fixture
+        .cp
+        .request_scan_run(fixture.root_id, idle_seconds)
+        .await
+        .unwrap()
+    else {
+        unreachable!("the root is available");
+    };
+    let lease = acquire_scan_lease(fixture, run.ticket_id, ttl).await;
     fixture
         .cp
         .start_scan_session(start_input(fixture, run.scan_session_id, "start-leased"))
         .await
         .unwrap();
     (run.scan_session_id, lease)
+}
+
+#[tokio::test]
+async fn inventory_lease_cannot_route_another_root_on_the_same_owner() {
+    let fixture = fixture().await;
+    let cp = &fixture.cp;
+    let other = create_root(cp, fixture.node_id, "second").await;
+    let ScanRunOutcome::Requested(first) = cp.request_inventory(fixture.root_id, 30).await.unwrap()
+    else {
+        unreachable!()
+    };
+    let ScanRunOutcome::Requested(second) = cp.request_inventory(other, 30).await.unwrap() else {
+        unreachable!()
+    };
+    let lease = acquire_scan_lease(&fixture, first.ticket_id, Duration::seconds(30)).await;
+    let target = second.scan_session_id;
+    let start = start_input(&fixture, target, "foreign-ticket");
+    let err = cp
+        .start_scoped_scan_session(start, Some(lease.id))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, voom_core::VoomError::Conflict(_)), "{err}");
+    sqlx::query("UPDATE tickets SET payload=json_set(payload, '$.rendered_payload.scan_session_id', ?,'$.plan_id',?,'$.branch_id',?) WHERE id=?")
+        .bind(target.to_string()).bind(target.to_string()).bind(format!("scan-run-{target}"))
+        .bind(i64::try_from(first.ticket_id.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
+    let err = cp
+        .start_scoped_scan_session(
+            start_input(&fixture, target, "check-payload"),
+            Some(lease.id),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, voom_core::VoomError::Database { .. }),
+        "{err}"
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM scan_sessions WHERE id=?")
+        .bind(i64::try_from(target.0).unwrap())
+        .fetch_one(cp.pool_for_test())
+        .await
+        .unwrap();
+    assert_eq!(status, "requested");
 }
 
 #[tokio::test]
@@ -3655,6 +3705,12 @@ mod batch_publication {
             assert_eq!(missing, 0);
             let kept = files(&fixture.cp).await == before;
             assert_eq!(kept, state != "deleted", "{state}");
+            if state == "replacing" {
+                publish_inventory(&fixture, &["a"], vec![]).await;
+                let held:Option<i64> = sqlx::query_scalar("SELECT withheld_location_id FROM inventory_entries WHERE provider_relative_locator='a.mkv'").fetch_one(fixture.cp.pool_for_test()).await.unwrap();
+                assert_eq!(held, Some(2));
+                assert_eq!(files(&fixture.cp).await, before);
+            }
         }
     }
 
@@ -4094,6 +4150,426 @@ mod batch_publication {
         }
     }
 
+    async fn membership(cp: &crate::ControlPlane) -> Vec<Option<ScanSessionId>> {
+        let ids: Vec<Option<i64>> = sqlx::query_scalar(
+            "SELECT membership_session_id FROM inventory_entries ORDER BY provider_relative_locator",
+        ).fetch_all(cp.pool_for_test()).await.unwrap();
+        ids.into_iter()
+            .map(|id| id.map(|v| ScanSessionId(u64::try_from(v).unwrap())))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn missing_inventory_page_replays_even_after_the_session_can_accept_it() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        let key = start_input(&fixture, ScanSessionId(1), "too-soon");
+        let page = vec![inventory_group("a")];
+        let error = cp
+            .stage_inventory_groups(key.clone(), page.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::NotFound);
+        let (id, _) = start_reinventory(&fixture).await;
+        assert_eq!(id, key.scan_session_id);
+        cp.accept_scan_observation_batch(batch_of(
+            &fixture,
+            id,
+            0,
+            "sighting",
+            vec![seen("a.mkv", 'a', None)],
+        ))
+        .await
+        .unwrap();
+        let retry = cp
+            .stage_inventory_groups(key.clone(), page.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(retry.to_string(), error.to_string());
+        let mut changed = key;
+        changed.request_hash = "changed".to_owned();
+        assert_eq!(
+            cp.stage_inventory_groups(changed, vec![inventory_group("b")])
+                .await
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::Conflict
+        );
+        let input = start_input(&fixture, id, "fresh-page");
+        sqlx::query("CREATE TRIGGER forced_abort BEFORE INSERT ON inventory_groups BEGIN SELECT RAISE(ABORT,'test'); END")
+            .execute(cp.pool_for_test()).await.unwrap();
+        assert!(matches!(
+            cp.stage_inventory_groups(input.clone(), page.clone()).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert_eq!(replay_rows_for_key(cp, "fresh-page").await, 0);
+        drop_trigger(cp, "forced_abort").await;
+        for _ in 0..2 {
+            assert_eq!(
+                cp.stage_inventory_groups(input.clone(), page.clone())
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+        let partial = complete_input(&fixture, id, "wrong-count", Some(0), 1);
+        assert_eq!(
+            cp.complete_scoped_scan_session(partial, Some(0))
+                .await
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::Conflict
+        );
+        assert_eq!(membership(cp).await, [None]);
+        cp.fail_scan_session(fail_input(&fixture, id, "interrupted"))
+            .await
+            .unwrap();
+        assert_eq!(membership(cp).await, [None]);
+    }
+
+    #[tokio::test]
+    async fn inventory_filter_changes_are_replayable_even_after_restoring_the_root() {
+        use voom_store::repo::library::library_roots::LibraryRootUpdate;
+
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        let (id, _) = start_reinventory(&fixture).await;
+        cp.accept_scan_observation_batch(batch_of(
+            &fixture,
+            id,
+            0,
+            "first",
+            vec![seen("a.mkv", 'a', None)],
+        ))
+        .await
+        .unwrap();
+        let key = start_input(&fixture, id, "policy-page");
+        for exclude in [vec!["a.mkv".to_owned()], Vec::new()] {
+            cp.libraries()
+                .update_library_root(
+                    fixture.root_id,
+                    LibraryRootUpdate {
+                        exclude_globs: Some(exclude),
+                        ..Default::default()
+                    },
+                    cp.clock().now(),
+                )
+                .await
+                .unwrap();
+            let err = cp
+                .stage_inventory_groups(key.clone(), vec![inventory_group("a")])
+                .await
+                .unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::Conflict, "{err}");
+            assert_eq!(replay_rows_for_key(cp, "policy-page").await, 1);
+        }
+        cp.stage_inventory_groups(
+            start_input(&fixture, id, "fresh"),
+            vec![inventory_group("a")],
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn inventory_ticket_damage_can_be_repaired_without_consuming_the_page_key() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        let (id, lease) = start_reinventory(&fixture).await;
+        cp.accept_scan_observation_batch(batch_of(
+            &fixture,
+            id,
+            0,
+            "first",
+            vec![seen("a.mkv", 'a', None)],
+        ))
+        .await
+        .unwrap();
+        let key = start_input(&fixture, id, "damaged-page");
+        let ticket = i64::try_from(lease.ticket_id.0).unwrap();
+        let original: String = sqlx::query_scalar("SELECT payload FROM tickets WHERE id=?")
+            .bind(ticket)
+            .fetch_one(cp.pool_for_test())
+            .await
+            .unwrap();
+        for target in ["2", "0", "01", "9223372036854775808"] {
+            sqlx::query("UPDATE tickets SET payload=json_set(?, '$.rendered_payload.scan_session_id', ?) WHERE id=?")
+                .bind(&original).bind(target).bind(ticket)
+                .execute(cp.pool_for_test()).await.unwrap();
+            let err = cp
+                .stage_inventory_groups(key.clone(), vec![inventory_group("a")])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, voom_core::VoomError::Database { .. }),
+                "{err}"
+            );
+            assert_eq!(replay_rows_for_key(cp, "damaged-page").await, 0);
+        }
+        sqlx::query("UPDATE tickets SET payload=? WHERE id=?")
+            .bind(original)
+            .bind(ticket)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        cp.stage_inventory_groups(key, vec![inventory_group("a")])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_lease_rejections_outlive_the_current_lease_state() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        let (id, lease) = start_reinventory(&fixture).await;
+        let page = start_input(&fixture, id, "expired-page");
+        let batch = batch_of(
+            &fixture,
+            id,
+            0,
+            "expired-batch",
+            vec![seen("a.mkv", 'a', None)],
+        );
+        let done = complete_input(&fixture, id, "expired-complete", None, 0);
+        let fail = fail_input(&fixture, id, "expired-fail");
+        // Expire only the lease, keeping the session deadline open.
+        sqlx::query("UPDATE leases SET expires_at=acquired_at WHERE id=?")
+            .bind(i64::try_from(lease.id.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            for error in [
+                cp.stage_inventory_groups(page.clone(), vec![inventory_group("a")])
+                    .await
+                    .unwrap_err(),
+                cp.accept_scan_observation_batch(batch.clone())
+                    .await
+                    .unwrap_err(),
+                cp.complete_scoped_scan_session(done.clone(), Some(0))
+                    .await
+                    .unwrap_err(),
+                cp.fail_scan_session(fail.clone()).await.unwrap_err(),
+            ] {
+                assert_eq!(error.error_code(), ErrorCode::Conflict);
+                assert!(error.to_string().contains("lease"), "{error}");
+            }
+            sqlx::query("UPDATE leases SET expires_at=? WHERE id=?")
+                .bind(voom_core::format_iso8601(lease.expires_at))
+                .bind(i64::try_from(lease.id.0).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+        }
+        cp.complete_scoped_scan_session(complete_input(&fixture, id, "fresh", None, 0), Some(0))
+            .await
+            .unwrap();
+    }
+
+    async fn publish_inventory(
+        fixture: &Fixture,
+        names: &[&str],
+        groups: Vec<voom_core::InventoryGroup>,
+    ) -> ScanSessionId {
+        let cp = &fixture.cp;
+        let (id, lease) = start_reinventory(fixture).await;
+        let sightings = names
+            .iter()
+            .map(|name| seen(&format!("{name}.mkv"), 'a', None))
+            .collect();
+        cp.accept_scan_observation_batch(batch_of(
+            fixture,
+            id,
+            0,
+            &format!("seen-{id}"),
+            sightings,
+        ))
+        .await
+        .unwrap();
+        let count = u64::try_from(groups.len()).unwrap();
+        if count > 0 {
+            assert_eq!(
+                cp.stage_inventory_groups(start_input(fixture, id, &format!("page-{id}")), groups)
+                    .await
+                    .unwrap(),
+                count
+            );
+        }
+        let done = complete_input(
+            fixture,
+            id,
+            &format!("inventory-done-{id}"),
+            Some(0),
+            u64::try_from(names.len()).unwrap(),
+        );
+        cp.complete_scoped_scan_session(done, Some(count))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), cp.clock().now())
+            .await
+            .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn reassigned_sidecar_withholds_both_changed_primaries_and_keeps_the_prior_revision() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        let names = ["a", "b", "c"];
+        whole_scan(
+            &fixture,
+            names
+                .map(|n| seen(&format!("{n}.mkv"), n.chars().next().unwrap(), Some(n)))
+                .to_vec(),
+        )
+        .await;
+        let first = publish_inventory(&fixture, &names, vec![]).await;
+        assert_eq!(membership(cp).await, [Some(first); 3]);
+        assert!(
+            cp.inventory_page(fixture.root_id, None, 10)
+                .await
+                .unwrap()
+                .iter()
+                .all(|e| e.verified_at.is_some())
+        );
+        let prior = publish_inventory(&fixture, &names, vec![inventory_group("a")]).await;
+        let mut moved = inventory_group("b");
+        moved.sidecars = inventory_group("a").sidecars;
+        let current = publish_inventory(&fixture, &names, vec![moved]).await;
+        assert_eq!(membership(cp).await, [Some(current); 3]);
+        let entries = cp.inventory_page(fixture.root_id, None, 10).await.unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| e.verified_at.is_some())
+                .collect::<Vec<_>>(),
+            [false, false, true]
+        );
+        let sources: Vec<(i64,String)> = sqlx::query_as("SELECT session_id,primary_locator FROM inventory_groups WHERE json_array_length(sidecars_json)=1 ORDER BY session_id").fetch_all(cp.pool_for_test()).await.unwrap();
+        assert_eq!(
+            sources,
+            [
+                (i64::try_from(prior.0).unwrap(), "a.mkv".to_owned()),
+                (i64::try_from(current.0).unwrap(), "b.mkv".to_owned())
+            ]
+        );
+    }
+
+    fn inventory_group(name: &str) -> voom_core::InventoryGroup {
+        let member = |extension: &str, role: Option<&str>| voom_core::InventoryMember {
+            provider_relative_locator: ProviderRelativeLocator::new(format!("{name}.{extension}"))
+                .unwrap(),
+            provider_object_identity: format!("object-{name}.{extension}"),
+            size_bytes: 1,
+            modified_at: voom_core::format_iso8601(T0),
+            kind: role.map(str::to_owned),
+        };
+        voom_core::InventoryGroup {
+            primary: member("mkv", None),
+            sidecars: vec![member("srt", Some("external_subtitle"))],
+        }
+    }
+
+    async fn start_reinventory(fixture: &Fixture) -> (ScanSessionId, Lease) {
+        let cp = &fixture.cp;
+        let ScanRunOutcome::Requested(run) =
+            cp.request_inventory(fixture.root_id, 30).await.unwrap()
+        else {
+            unreachable!()
+        };
+        let id = run.scan_session_id;
+        let lease = acquire_scan_lease(fixture, run.ticket_id, Duration::seconds(60)).await;
+        cp.start_scoped_scan_session(
+            start_input(fixture, id, &format!("start-reinventory-{id}")),
+            Some(lease.id),
+        )
+        .await
+        .unwrap();
+        (id, lease)
+    }
+
+    #[tokio::test]
+    async fn inventory_replays_rejected_associations_without_partial_staging() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        let (id, _lease) = start_reinventory(&fixture).await;
+        let page = vec![inventory_group("a"), inventory_group("b")];
+        let key = start_input(&fixture, id, "too-early");
+        cp.accept_scan_observation_batch(batch_of(
+            &fixture,
+            id,
+            0,
+            "first",
+            vec![seen("a.mkv", 'a', None)],
+        ))
+        .await
+        .unwrap();
+        let original = cp
+            .stage_inventory_groups(key.clone(), page.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(original, voom_core::VoomError::Conflict(_)),
+            "{original}"
+        );
+        let staged: i64 = sqlx::query_scalar("SELECT count(*) FROM inventory_groups")
+            .fetch_one(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert_eq!(staged, 0);
+        cp.accept_scan_observation_batch(batch_of(
+            &fixture,
+            id,
+            1,
+            "second",
+            vec![seen("b.mkv", 'b', None)],
+        ))
+        .await
+        .unwrap();
+        let replay = cp
+            .stage_inventory_groups(key.clone(), page.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(replay.to_string(), original.to_string());
+        let mut changed = key;
+        changed.request_hash = "different".to_owned();
+        assert!(
+            cp.stage_inventory_groups(changed, vec![inventory_group("a")])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            cp.stage_inventory_groups(start_input(&fixture, id, "fresh"), page)
+                .await
+                .unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn inventory_rejects_excluded_singleton_before_the_sighting_can_escape() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        let (id, _lease) = start_reinventory(&fixture).await;
+        let err = cp
+            .accept_scan_observation_batch(batch_of(
+                &fixture,
+                id,
+                0,
+                "excluded",
+                vec![seen(".voom-held/a.mkv", 'a', None)],
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, voom_core::VoomError::Conflict(_)), "{err}");
+        assert!(
+            cp.inventory_page(fixture.root_id, None, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn full_scan_preserves_unverified_sightings_below_unread_paths_only() {
         let fixture = fixture().await;
@@ -4104,7 +4580,8 @@ mod batch_publication {
             panic!("blocked")
         };
         let id = request.scan_session_id;
-        cp.start_scan_session(start_input(&fixture, id, "inventory-start"))
+        let lease = acquire_scan_lease(&fixture, request.ticket_id, Duration::seconds(60)).await;
+        cp.start_scoped_scan_session(start_input(&fixture, id, "inventory-start"), Some(lease.id))
             .await
             .unwrap();
         let sightings =
@@ -4118,7 +4595,7 @@ mod batch_publication {
         ))
         .await
         .unwrap();
-        cp.complete_scan_session(complete_input(&fixture, id, "done", Some(0), 3))
+        cp.complete_scoped_scan_session(complete_input(&fixture, id, "done", Some(0), 3), Some(0))
             .await
             .unwrap();
         assert!(published(cp).await.is_empty());
@@ -4167,7 +4644,8 @@ mod batch_publication {
             unreachable!()
         };
         let id = request.scan_session_id;
-        cp.start_scan_session(start_input(&fixture, id, "legacy-start"))
+        let lease = acquire_scan_lease(&fixture, request.ticket_id, Duration::seconds(60)).await;
+        cp.start_scoped_scan_session(start_input(&fixture, id, "legacy-start"), Some(lease.id))
             .await
             .unwrap();
         let mut changed = seen("changed.mkv", 'b', None);
@@ -4181,9 +4659,12 @@ mod batch_publication {
         ))
         .await
         .unwrap();
-        cp.complete_scan_session(complete_input(&fixture, id, "legacy-done", Some(0), 2))
-            .await
-            .unwrap();
+        cp.complete_scoped_scan_session(
+            complete_input(&fixture, id, "legacy-done", Some(0), 2),
+            Some(0),
+        )
+        .await
+        .unwrap();
         let withheld:Vec<String>=sqlx::query_scalar("SELECT provider_relative_locator FROM inventory_entries WHERE withheld_location_id IS NOT NULL")
             .fetch_all(cp.pool_for_test()).await.unwrap();
         assert_eq!(withheld, ["changed.mkv"]);
@@ -4232,7 +4713,8 @@ mod batch_publication {
             unreachable!()
         };
         let id = run.scan_session_id;
-        cp.start_scan_session(start_input(&fixture, id, "partial-start"))
+        let lease = acquire_scan_lease(&fixture, run.ticket_id, Duration::seconds(60)).await;
+        cp.start_scoped_scan_session(start_input(&fixture, id, "partial-start"), Some(lease.id))
             .await
             .unwrap();
         let mut changed = seen("a.mkv", 'a', None);
@@ -4240,9 +4722,12 @@ mod batch_publication {
         cp.accept_scan_observation_batch(batch_of(&fixture, id, 0, "partial-seen", vec![changed]))
             .await
             .unwrap();
-        cp.fail_scan_session(fail_input(&fixture, id, "partial-failed"))
+        let failure = fail_input(&fixture, id, "partial-failed");
+        let failed = cp.fail_scan_session(failure.clone()).await.unwrap();
+        cp.release_lease(lease.id, json!({}), cp.clock().now())
             .await
             .unwrap();
+        assert_eq!(failed, cp.fail_scan_session(failure).await.unwrap());
         let after = cp.inventory_page(fixture.root_id, None, 10).await.unwrap();
         assert_eq!(after[0].id, before[0].id);
         assert!(after[0].verified_at.is_none());
@@ -4287,7 +4772,8 @@ mod batch_publication {
             panic!("blocked")
         };
         let id = request.scan_session_id;
-        cp.start_scan_session(start_input(&fixture, id, "inventory-start"))
+        let lease = acquire_scan_lease(&fixture, request.ticket_id, Duration::seconds(60)).await;
+        cp.start_scoped_scan_session(start_input(&fixture, id, "inventory-start"), Some(lease.id))
             .await
             .unwrap();
         let batch = batch_of(
@@ -4307,6 +4793,7 @@ mod batch_publication {
         );
         let entries = cp.inventory_page(fixture.root_id, None, 10).await.unwrap();
         assert_eq!(entries.len(), 1);
+        assert_eq!(membership(cp).await, [None]);
         assert_eq!(entries[0].provider_relative_locator.as_str(), "new.mkv");
         assert!(entries[0].verified_at.is_none());
         assert!(
@@ -4321,9 +4808,21 @@ mod batch_publication {
             .is_err()
         );
         let done = complete_input(&fixture, id, "inventory-done", Some(0), 1);
-        let outcome = cp.complete_scan_session(done.clone()).await.unwrap();
-        assert_eq!(outcome, cp.complete_scan_session(done).await.unwrap());
+        let outcome = cp
+            .complete_scoped_scan_session(done.clone(), Some(0))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            cp.complete_scoped_scan_session(done, Some(0))
+                .await
+                .unwrap()
+        );
+        cp.release_lease(lease.id, json!({}), cp.clock().now())
+            .await
+            .unwrap();
         assert_eq!(outcome.retired_location_count, 0);
+        assert_eq!(membership(cp).await, [Some(id)]);
         assert!(location_retirement(cp, old).await.0.is_none());
         assert!(
             cp.scan_session_repo()
@@ -4334,20 +4833,29 @@ mod batch_publication {
         );
         assert!(published(cp).await.is_empty());
 
-        let crate::scan::ScanRunOutcome::Requested(request) = cp
-            .request_inventory_verification(entries[0].id, 30)
-            .await
-            .unwrap()
+        verify_single_sighting(&fixture, entries[0].id, old, id).await;
+    }
+
+    async fn verify_single_sighting(
+        fixture: &Fixture,
+        entry: voom_core::InventoryEntryId,
+
+        old: u64,
+        inventory: ScanSessionId,
+    ) {
+        let cp = &fixture.cp;
+        let crate::scan::ScanRunOutcome::Requested(request) =
+            cp.request_inventory_verification(entry, 30).await.unwrap()
         else {
             panic!("blocked")
         };
         let id = request.scan_session_id;
-        cp.start_scan_session(start_input(&fixture, id, "verify-start"))
+        cp.start_scan_session(start_input(fixture, id, "verify-start"))
             .await
             .unwrap();
         assert!(
             cp.accept_scan_observation_batch(batch_of(
-                &fixture,
+                fixture,
                 id,
                 0,
                 "wrong-file",
@@ -4357,7 +4865,7 @@ mod batch_publication {
             .is_err()
         );
         cp.accept_scan_observation_batch(batch_of(
-            &fixture,
+            fixture,
             id,
             0,
             "right-file",
@@ -4365,14 +4873,15 @@ mod batch_publication {
         ))
         .await
         .unwrap();
-        cp.complete_scan_session(complete_input(&fixture, id, "verify-done", Some(0), 1))
+        cp.complete_scan_session(complete_input(fixture, id, "verify-done", Some(0), 1))
             .await
             .unwrap();
         assert!(location_retirement(cp, old).await.0.is_none());
         assert!(reconciliation_pointer(cp, fixture.root_id).await.is_none());
         let after = cp.inventory_page(fixture.root_id, None, 10).await.unwrap();
-        assert_eq!(entries[0].id, after[0].id);
+        assert_eq!(entry, after[0].id);
         assert!(after[0].verified_at.is_some());
+        assert_eq!(membership(cp).await, [Some(inventory)]);
         assert_eq!(published(cp).await.len(), 1);
     }
 
@@ -4733,4 +5242,52 @@ mod batch_publication {
         assert_eq!(outcome.retired_location_count, 1);
         assert_eq!(published(&fixture.cp).await, ["b1", "a0"]);
     }
+}
+
+#[tokio::test]
+async fn inventory_cannot_bypass_the_ticket_by_starting_without_a_lease() {
+    let fixture = fixture().await;
+    let cp = &fixture.cp;
+    let ScanRunOutcome::Requested(run) = cp.request_inventory(fixture.root_id, 30).await.unwrap()
+    else {
+        unreachable!()
+    };
+    let request = start_input(&fixture, run.scan_session_id, "unbound");
+    let error = cp.start_scan_session(request.clone()).await.unwrap_err();
+    assert_eq!(error.error_code(), ErrorCode::Conflict);
+    assert_eq!(
+        cp.start_scan_session(request)
+            .await
+            .unwrap_err()
+            .to_string(),
+        error.to_string()
+    );
+    assert_eq!(
+        cp.scan_session(run.scan_session_id).await.unwrap().status,
+        ScanSessionStatus::Requested
+    );
+}
+
+#[tokio::test]
+async fn malformed_inventory_ticket_precedes_expiry_and_does_not_cache_a_rejection() {
+    let fixture = fixture().await;
+    let cp = &fixture.cp;
+    let ScanRunOutcome::Requested(run) = cp.request_inventory(fixture.root_id, 30).await.unwrap()
+    else {
+        unreachable!()
+    };
+    let lease = acquire_scan_lease(&fixture, run.ticket_id, Duration::seconds(10)).await;
+    fixture.clock.advance(Duration::seconds(10));
+    sqlx::query("UPDATE tickets SET payload=json_remove(payload,'$.rendered_payload.scan_session_id') WHERE id=?")
+        .bind(i64::try_from(run.ticket_id.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
+    let request = start_input(&fixture, run.scan_session_id, "malformed-ticket");
+    let err = cp
+        .start_scoped_scan_session(request, Some(lease.id))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, voom_core::VoomError::Database { .. }),
+        "{err}"
+    );
+    assert_eq!(replay_rows_for_key(cp, "malformed-ticket").await, 0);
 }

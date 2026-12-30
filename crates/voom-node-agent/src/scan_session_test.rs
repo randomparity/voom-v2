@@ -65,6 +65,7 @@ struct PumpFixture {
 impl PumpFixture {
     fn context(&self) -> ScanPumpContext {
         let mut context = pump_context(self.node_id, self.incarnation_id);
+        context.lease_id = self.dispatch.lease_id;
         context
             .storage_roots
             .insert(self.root_id.0, self.root_directory.path().to_owned());
@@ -297,7 +298,7 @@ async fn scoped_pump_fixture(inventory: bool) -> PumpFixture {
         }],
     )
     .unwrap();
-    PumpFixture {
+    let mut fixture = PumpFixture {
         _database: database,
         root_directory,
         root_id: root,
@@ -322,7 +323,38 @@ async fn scoped_pump_fixture(inventory: bool) -> PumpFixture {
             },
         },
         _server: server,
+    };
+    if inventory {
+        acquire_scan(&mut fixture).await;
     }
+    fixture
+}
+
+async fn acquire_scan(
+    fixture: &mut PumpFixture,
+) -> crate::client::RetryRequest<crate::client::AcquireRequest> {
+    use crate::client::{AcquireOutcome, AcquireRequest, RetryRequest};
+    let worker: i64 = sqlx::query_scalar(
+        "SELECT worker_id FROM worker_capabilities WHERE operation = 'scan_library'",
+    )
+    .fetch_one(&fixture.db)
+    .await
+    .unwrap();
+    let acquire = RetryRequest::new(
+        format!("rooted-scan-acquire-{}", fixture.dispatch.lease_id.0),
+        &AcquireRequest {
+            node_id: fixture.node_id,
+            worker_id: WorkerId(u64::try_from(worker).unwrap()),
+            incarnation_id: fixture.incarnation_id,
+            lease_ttl_seconds: 30,
+        },
+    )
+    .unwrap();
+    let AcquireOutcome::Leased(dispatch) = fixture.client.acquire(&acquire).await.unwrap() else {
+        unreachable!("the owner scan must acquire");
+    };
+    fixture.dispatch = dispatch;
+    acquire
 }
 
 fn pump_context(node_id: NodeId, incarnation_id: NodeIncarnationId) -> ScanPumpContext {
@@ -466,6 +498,7 @@ enum ScanFrame {
     Candidates(Vec<ScanCandidate>),
     /// Terminal success with `(discovered, skipped)`.
     Result(u64, u64),
+    InventoryResult(u64, u64),
     /// Terminal success with one skipped path, which could not be read.
     Unread(&'static str),
     /// The storage root goes away, or leads to other storage; the next frame follows.
@@ -564,6 +597,14 @@ impl ClientHandle for ScriptedScanWorker {
                         )
                         .await;
                         seq += 1;
+                    }
+                    ScanFrame::InventoryResult(discovered, groups) => {
+                        write_frame(&mut writer,&ProgressFrame::Result {
+                            lease_id: request.lease_id,seq,
+                            emitted_at: time::OffsetDateTime::UNIX_EPOCH,
+                            payload:json!({"discovered_count":discovered,"skipped_count":0,"inventory_group_count":groups}),
+                        }).await;
+                        return;
                     }
                     ScanFrame::Result(discovered, skipped) => {
                         write_frame(
@@ -987,29 +1028,10 @@ async fn scan_access_mismatches_fail_before_start_or_dispatch() {
 
 #[tokio::test]
 async fn rooted_scan_settles_acquired_lease_with_exact_evidence() {
-    use crate::client::{AcquireOutcome, AcquireRequest, CompleteRequest, RetryRequest};
+    use crate::client::{AcquireOutcome, CompleteRequest, RetryRequest};
 
     let mut fixture = pump_fixture().await;
-    let worker: i64 = sqlx::query_scalar(
-        "SELECT worker_id FROM worker_capabilities WHERE operation = 'scan_library'",
-    )
-    .fetch_one(&fixture.db)
-    .await
-    .unwrap();
-    let acquire = RetryRequest::new(
-        "rooted-scan-acquire".to_owned(),
-        &AcquireRequest {
-            node_id: fixture.node_id,
-            worker_id: WorkerId(u64::try_from(worker).unwrap()),
-            incarnation_id: fixture.incarnation_id,
-            lease_ttl_seconds: 30,
-        },
-    )
-    .unwrap();
-    let AcquireOutcome::Leased(dispatch) = fixture.client.acquire(&acquire).await.unwrap() else {
-        unreachable!("the owner scan must acquire");
-    };
-    fixture.dispatch = dispatch;
+    let acquire = acquire_scan(&mut fixture).await;
     let lease_id = fixture.dispatch.lease_id;
     let mut context = fixture.context();
     context.lease_id = lease_id;
@@ -1192,7 +1214,8 @@ async fn inventory_runs_without_hash_or_probe_endpoints() {
     let context = fixture.context();
     let scan = ScriptedScanWorker::new(vec![
         ScanFrame::Candidates(vec![candidate("a.mkv"), candidate("b.mkv")]),
-        ScanFrame::Result(2, 0),
+        ScanFrame::Candidates(vec![sidecar_candidate("a.mkv", "b/a.srt")]),
+        ScanFrame::InventoryResult(2, 1),
     ]);
     let outcome = pump_scan_session(
         &fixture.dispatch,
@@ -1212,6 +1235,13 @@ async fn inventory_runs_without_hash_or_probe_endpoints() {
         (2, 2),
         "first sighting must flush immediately"
     );
+    let counts: Vec<i64> = sqlx::query_scalar(
+        "SELECT json_array_length(sidecars_json) FROM inventory_groups ORDER BY primary_locator",
+    )
+    .fetch_all(&fixture.db)
+    .await
+    .unwrap();
+    assert_eq!(counts, [1, 0]);
     assert!(only_evidence(&fixture).await.is_none());
 }
 
@@ -2050,4 +2080,66 @@ async fn scan_runs_are_stored_with_the_file_version_their_batch_published() {
     let session = i64::try_from(SESSION).unwrap();
     let expected = (Some(session), Some("film.mkv".to_owned()), Some(version));
     assert_eq!(runs, [expected.clone(), expected]);
+}
+
+#[tokio::test]
+async fn inventory_cannot_invent_empty_groups_when_the_worker_omits_its_tally() {
+    let fixture = scoped_pump_fixture(true).await;
+    let outcome = fixture
+        .scan(
+            &fixture.context(),
+            vec![
+                ScanFrame::Candidates(vec![candidate("movie.mkv")]),
+                ScanFrame::Result(1, 0),
+            ],
+        )
+        .await
+        .0;
+    let LeaseOutcome::Failure(FailureClass::MalformedWorkerResult, reason, _) = outcome else {
+        unreachable!()
+    };
+    assert!(reason.contains("inventory count differs"), "{reason}");
+}
+
+#[tokio::test]
+async fn inventory_rejects_singleton_role_before_streaming_a_sighting() {
+    let fixture = scoped_pump_fixture(true).await;
+    let mut malformed = candidate("a.mkv");
+    malformed.primary.kind = Some("poster".to_owned());
+    let outcome = fixture
+        .scan(
+            &fixture.context(),
+            vec![
+                ScanFrame::Candidates(vec![malformed]),
+                ScanFrame::InventoryResult(1, 0),
+            ],
+        )
+        .await
+        .0;
+    let LeaseOutcome::Failure(FailureClass::MalformedWorkerResult, reason, _) = outcome else {
+        unreachable!()
+    };
+    assert!(reason.contains("invalid inventory primary"), "{reason}");
+    assert_eq!(session_counters(&fixture).await, (0, 0));
+}
+
+#[tokio::test]
+async fn inventory_rejects_late_sightings_even_when_both_counts_match() {
+    let fixture = scoped_pump_fixture(true).await;
+    let (outcome, _) = fixture
+        .scan(
+            &fixture.context(),
+            vec![
+                ScanFrame::Candidates(vec![candidate("a.mkv")]),
+                ScanFrame::Candidates(vec![sidecar_candidate("a.mkv", "a.srt")]),
+                ScanFrame::Candidates(vec![candidate("b.mkv")]),
+                ScanFrame::InventoryResult(2, 1),
+            ],
+        )
+        .await;
+    let LeaseOutcome::Failure(FailureClass::MalformedWorkerResult, reason, _) = outcome else {
+        unreachable!()
+    };
+    assert!(reason.contains("sighting after groups"), "{reason}");
+    assert_eq!(session_counters(&fixture).await, (1, 1));
 }

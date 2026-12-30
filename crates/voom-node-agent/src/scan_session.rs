@@ -1,7 +1,8 @@
 //! Agent-side scan-session pump (ADR 0077, design C4).
 //!
 //! One `scan_library` lease drives one durable scan session: start it on the
-//! control plane, stream candidates from the scan worker's own child, run each
+//! control plane and stream candidates from the scan worker's own child.
+//! Inventory forwards metadata sightings then groups. Other scopes run each
 //! candidate through a bounded hash→sidecar-hash→probe pipeline against the
 //! cross-worker child-endpoint registry, and submit ordered idempotent
 //! observation batches. Sessions never resume across agent restarts — a
@@ -20,9 +21,9 @@ use serde_json::{Value as JsonValue, json};
 use tokio::time::Instant;
 use voom_core::{
     ArtifactAccessDeclaration, ArtifactAccessRight, ArtifactAccessTarget, ErrorCode, FailureClass,
-    HashSource, LeaseId, MAX_EVIDENCE_BYTES, MAX_EVIDENCE_SIDECARS, NodeIncarnationId,
-    OperationKind, ScanObservationEvidence, ScanPatterns, ScanScope, ScanSessionId,
-    ScanSidecarEvidence, StorageRootId,
+    HashSource, InventoryGroup, LeaseId, MAX_EVIDENCE_BYTES, MAX_EVIDENCE_SIDECARS,
+    NodeIncarnationId, OperationKind, ScanObservationEvidence, ScanPatterns, ScanScope,
+    ScanSessionId, ScanSidecarEvidence, StorageRootId,
 };
 use voom_worker_protocol::{
     ClientHandle, HashFileRequest, HashFileResult, NdjsonOutcome, ObservedFileFacts,
@@ -33,7 +34,8 @@ use voom_worker_protocol::{
 use crate::client::{ControlPlaneClient, LeaseDispatch, RetryRequest, production_request_budget};
 use crate::runtime::{ChildEndpoint, ChildEndpointRegistry, LeaseOutcome, stream_failure_class};
 use crate::scan_client::{
-    ScanBatchRequest, ScanCompleteRequest, ScanFailRequest, ScanObservationWire, ScanStartRequest,
+    ScanBatchRequest, ScanCompleteRequest, ScanFailRequest, ScanGroupsRequest, ScanObservationWire,
+    ScanStartRequest,
 };
 use crate::tool_runs::{ToolRunQueue, ToolRunScope};
 
@@ -246,10 +248,12 @@ async fn start_scan_run(
     scan_client: &ControlPlaneClient,
     context: &ScanPumpContext,
     session: ScanSessionId,
+    scope: &ScanScope,
 ) -> Result<(), PumpFailure> {
     let start_request = RetryRequest::new(
         scan_idempotency_key(context, session, "start"),
         &ScanStartRequest {
+            lease_id: (*scope == ScanScope::Inventory).then_some(context.lease_id),
             incarnation_id: context.incarnation_id,
         },
     )
@@ -324,7 +328,7 @@ async fn run_pump(
     request.scope = scan_scope(dispatch, session)?;
     let provider_locator = &request.provider_locator;
     let root_before = root_device(provider_locator).await;
-    start_scan_run(scan_client, context, session).await?;
+    start_scan_run(scan_client, context, session, &request.scope).await?;
     let mut batches = BatchSubmitter::new(scan_client, context, session);
 
     // Enumerate the root through the scan worker's own child.
@@ -383,7 +387,7 @@ async fn run_pump(
         })?;
     }
     // Publish before claiming the selected plan was consumed.
-    let unread = enumeration.result.unread;
+    let unread = &enumeration.result.unread;
     if !unread.is_empty() {
         tracing::warn!(
             scan_session_id = %session,
@@ -403,14 +407,15 @@ async fn run_pump(
             ),
         ));
     }
-    batches.complete_session(unread).await?;
+    let skipped_count = enumeration.result.skipped_count;
+    batches.complete_session(enumeration.result).await?;
 
     Ok(LeaseOutcome::Complete(json!({
         "scan_session_id": session.0.to_string(),
         "observed_count": observed_count,
         "failed_content_count": failed_content_count,
         "degraded_evidence_count": degraded_evidence_count,
-        "skipped_count": enumeration.result.skipped_count,
+        "skipped_count": skipped_count,
         "artifact_access": {
             "validated": true,
             "owner_node_id": dispatch.artifact_access_plan.owner_node_id,
@@ -505,6 +510,30 @@ struct Enumeration {
     result: ScanLibraryResult,
 }
 
+fn inventory_group(candidate: ScanCandidate) -> Result<InventoryGroup, voom_core::VoomError> {
+    let member = |file: ScanCandidateFile| -> Result<_, voom_core::VoomError> {
+        Ok(voom_core::InventoryMember {
+            provider_relative_locator: voom_core::ProviderRelativeLocator::new(
+                file.provider_relative_locator,
+            )?,
+            provider_object_identity: file.provider_object_identity,
+            size_bytes: file.size_bytes,
+            modified_at: file.modified_at,
+            kind: file.kind,
+        })
+    };
+    let group = InventoryGroup {
+        primary: member(candidate.primary)?,
+        sidecars: candidate
+            .sidecars
+            .into_iter()
+            .map(member)
+            .collect::<Result<_, _>>()?,
+    };
+    group.validate()?;
+    Ok(group)
+}
+
 impl Enumeration {
     async fn accept_candidates(
         &mut self,
@@ -514,12 +543,26 @@ impl Enumeration {
         flushed: &mut Instant,
     ) -> Result<(), PumpFailure> {
         if *scope == ScanScope::Inventory {
+            let mut groups = Vec::new();
             for candidate in candidates {
+                let group = inventory_group(candidate).map_err(|error| {
+                    PumpFailure::new(FailureClass::MalformedWorkerResult, error.to_string())
+                })?;
+                if !group.sidecars.is_empty() {
+                    groups.push(group);
+                    continue;
+                }
+                if batches.groups != 0 || !groups.is_empty() {
+                    return Err(PumpFailure::new(
+                        FailureClass::MalformedWorkerResult,
+                        "inventory sighting after groups",
+                    ));
+                }
                 // An instantaneous metadata sighting makes no stability or identity claim.
                 let observed = voom_core::format_iso8601(time::OffsetDateTime::now_utc());
-                let file = candidate.primary;
+                let file = group.primary;
                 batches.push(ScanObservationWire {
-                    provider_relative_locator: file.provider_relative_locator,
+                    provider_relative_locator: file.provider_relative_locator.into_inner(),
                     provider_object_identity: file.provider_object_identity,
                     size_bytes: file.size_bytes,
                     modified_at: file.modified_at,
@@ -535,6 +578,9 @@ impl Enumeration {
                     batches.flush().await?;
                     *flushed = Instant::now();
                 }
+            }
+            if !groups.is_empty() {
+                batches.stage_groups(groups).await?;
             }
         } else {
             if let ScanScope::Verify(locator) = scope
@@ -559,6 +605,12 @@ impl Enumeration {
         scope: &ScanScope,
         batches: &mut BatchSubmitter<'_>,
     ) -> Result<(), PumpFailure> {
+        if *scope != ScanScope::Inventory && self.result.inventory_group_count.is_some() {
+            return Err(PumpFailure::new(
+                FailureClass::MalformedWorkerResult,
+                "unexpected inventory group tally",
+            ));
+        }
         // Scoped scans need complete coverage for absence or sidecar grouping.
         // Reject a partial result before dispatching any content work.
         if *scope != ScanScope::Full && !self.result.unread.is_empty() {
@@ -569,7 +621,9 @@ impl Enumeration {
         }
         if *scope == ScanScope::Inventory {
             batches.flush_if_nonempty().await?;
-            if batches.cumulative != self.result.discovered_count {
+            if batches.cumulative != self.result.discovered_count
+                || Some(batches.groups) != self.result.inventory_group_count
+            {
                 return Err(PumpFailure::new(
                     FailureClass::MalformedWorkerResult,
                     "inventory count differs from worker tally",
@@ -1164,6 +1218,7 @@ struct BatchSubmitter<'a> {
     buffer: Vec<ScanObservationWire>,
     estimated_bytes: usize,
     cumulative: u64,
+    groups: u64,
 }
 
 impl<'a> BatchSubmitter<'a> {
@@ -1180,6 +1235,7 @@ impl<'a> BatchSubmitter<'a> {
             buffer: Vec::new(),
             estimated_bytes: 0,
             cumulative: 0,
+            groups: 0,
         }
     }
 
@@ -1251,19 +1307,60 @@ impl<'a> BatchSubmitter<'a> {
         }
     }
 
-    async fn complete_session(
-        mut self,
-        unread: Vec<voom_core::ProviderRelativeLocator>,
-    ) -> Result<(), PumpFailure> {
+    async fn stage_groups(&mut self, groups: Vec<InventoryGroup>) -> Result<(), PumpFailure> {
+        self.flush_if_nonempty().await?;
+        let count = groups.len();
+        let request = RetryRequest::new(
+            scan_idempotency_key(
+                self.context,
+                self.session,
+                &format!("groups-{}", self.groups),
+            ),
+            &ScanGroupsRequest {
+                incarnation_id: self.context.incarnation_id,
+                groups,
+            },
+        )
+        .map_err(|e| {
+            PumpFailure::for_session(
+                self.session,
+                FailureClass::MalformedWorkerResult,
+                e.to_string(),
+            )
+        })?;
+        let accepted = self
+            .client
+            .stage_inventory_groups(self.context.node_id, self.session, &request)
+            .await
+            .map_err(|e| {
+                PumpFailure::for_session(
+                    self.session,
+                    FailureClass::ExternalSystemUnavailable,
+                    e.to_string(),
+                )
+            })?;
+        if usize::try_from(accepted) != Ok(count) {
+            return Err(PumpFailure::for_session(
+                self.session,
+                FailureClass::MalformedWorkerResult,
+                "inventory page count mismatch",
+            ));
+        }
+        self.groups += accepted;
+        Ok(())
+    }
+
+    async fn complete_session(mut self, result: ScanLibraryResult) -> Result<(), PumpFailure> {
         self.flush_if_nonempty().await?;
 
         let complete_request = RetryRequest::new(
             scan_idempotency_key(self.context, self.session, "complete"),
             &ScanCompleteRequest {
+                inventory_group_count: result.inventory_group_count,
                 incarnation_id: self.context.incarnation_id,
                 last_sequence: self.last_sequence(),
                 observation_count: self.cumulative,
-                unread,
+                unread: result.unread,
             },
         )
         .map_err(|error| {

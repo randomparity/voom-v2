@@ -429,8 +429,11 @@ VideoToolbox keeps claim/crash/retirement checks in a separate database.
 ### 3. Scan the library
 
 For a large first import, start with metadata. Back up an existing database
-before applying migration 0059 with `voom init`. Deploy protocol 18 on the
-API, agents and workers together.
+before applying migrations with `voom init`. Inventory groups use migration
+0060. Follow the [release procedure](../release-process.md) to stop ticket
+creation, drain unfinished media work and finish or cancel older inventories
+before switching versions in either direction. Deploy protocol 23 on the
+CLI, API, agents, workers and custom quality scorers together.
 
 ```
 voom scan --root <storage-root-id> --inventory-only
@@ -445,6 +448,14 @@ Pass the list envelope's `next_cursor` to `--after-id` for another page.
 An inventory ID identifies a path under a root. A null `verified_at` means
 the inventory has no current verification for that entry. A timestamp records
 the last proof. Matching metadata alone cannot establish unchanged content.
+
+Once the owner has walked the selected paths, it sends the sidecar groups.
+A successful inventory saves a group for each primary, including those
+without sidecars. A later inventory may reassign a sidecar, for example
+when it finds a closer match in the same folder. An interrupted walk
+keeps accepted sightings and publishes no new groups. Buffered sightings
+can be lost. If the lease expires or the walk fails, inspect the session,
+resolve the cause and request another inventory when the root is idle.
 
 Wait for the root to be idle before requesting verification. The request
 returns a session ID and ticket ID. The owner rechecks the directory tree for

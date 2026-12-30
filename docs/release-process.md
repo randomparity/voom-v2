@@ -202,6 +202,14 @@ goes on without them. Migration 0063 lets a stored video profile have `deinterla
 profiles keep their value. An older binary refuses the migrated database with `DB_SCHEMA_TOO_NEW`, so
 rolling back needs the pre-upgrade database snapshot.
 
+**Inventory groups / protocol 23 (ADR 0188).** Stored `media_dispatch.schema` advances
+from 22 to 23. Before upgrading or downgrading, stop ticket creation and drain
+unfinished media work or resolve it explicitly as described for protocol 5.
+Finish or cancel active inventories. Upgrade the CLI, API, agents, bundled workers
+and custom quality scorers together. This change uses migration 0060 and adds no
+migration. Back up the database before upgrading. Restore that backup to return
+to a writer that cannot maintain inventory membership.
+
 `tickets.payload` carries a breaking change under this contract (ADR 0069): a
 byte-touching workflow ticket now requires a `declared_artifact_access` declaration, and a
 row written before that binary no longer decodes. No backfill is possible — the

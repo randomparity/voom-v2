@@ -34,6 +34,7 @@ use voom_store::tx::{begin_read_only, begin_read_then_write};
 const ROUTE_SCAN_START: &str = "POST /v1/scan/session/start";
 const ROUTE_SCAN_BATCH: &str = "POST /v1/scan/session/batch";
 const ROUTE_SCAN_COMPLETE: &str = "POST /v1/scan/session/complete";
+const ROUTE_SCAN_GROUPS: &str = "POST /v1/scan/session/groups";
 const ROUTE_SCAN_FAIL: &str = "POST /v1/scan/session/fail";
 
 #[derive(Debug, Clone)]
@@ -203,6 +204,14 @@ impl ControlPlane {
         &self,
         input: RemoteScanStartInput,
     ) -> Result<RemoteScanStartOutcome, VoomError> {
+        self.start_scoped_scan_session(input, None).await
+    }
+
+    pub async fn start_scoped_scan_session(
+        &self,
+        input: RemoteScanStartInput,
+        lease: Option<voom_core::LeaseId>,
+    ) -> Result<RemoteScanStartOutcome, VoomError> {
         let mut tx = self
             .begin_authenticated_remote_tx(
                 "sessions: start_scan_session",
@@ -248,6 +257,14 @@ impl ControlPlane {
         {
             return self
                 .stale_remote_scan(tx, &input.replay(ROUTE_SCAN_START), session, error, now)
+                .await;
+        }
+        if let Err(error) = self
+            .require_scan_lease_in_tx(&mut tx, &session, input.incarnation_id, lease, now)
+            .await
+        {
+            return self
+                .finish_scan_error(tx, &input.replay(ROUTE_SCAN_START), error)
                 .await;
         }
         let started = self
@@ -352,6 +369,12 @@ impl ControlPlane {
                 .stale_remote_scan(tx, &replay_identity, session, error, now)
                 .await;
         }
+        if let Err(error) = self
+            .require_scan_lease_in_tx(&mut tx, &session, input.incarnation_id, None, now)
+            .await
+        {
+            return self.finish_scan_error(tx, &replay_identity, error).await;
+        }
         let failed = self
             .scan_session_repo()
             .terminalize_in_tx(
@@ -370,10 +393,100 @@ impl ControlPlane {
         Ok(outcome)
     }
 
+    /// Stage associations after their primary sightings. Only completion can publish them.
+    pub async fn stage_inventory_groups(
+        &self,
+        input: RemoteScanStartInput,
+        groups: Vec<voom_core::InventoryGroup>,
+    ) -> Result<u64, VoomError> {
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "sessions: stage inventory groups",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
+        let now = self.clock().now();
+        self.require_scan_authority_in_tx(&mut tx, &input.scan_auth())
+            .await?;
+        let replay = input.replay(ROUTE_SCAN_GROUPS);
+        if let Some(slot) = self
+            .reserve_scan_replay_in_tx(&mut tx, &replay, now)
+            .await?
+        {
+            return self
+                .finish_scan_replay(tx, &replay, slot, "inventory groups")
+                .await;
+        }
+        let session = match self
+            .owned_scan_session_in_tx(&mut tx, input.scan_session_id, input.node_id)
+            .await
+        {
+            Ok(session) => session,
+            Err(error) => return self.finish_scan_error(tx, &replay, error).await,
+        };
+        if session.status != ScanSessionStatus::Running {
+            return self
+                .finish_scan_error(
+                    tx,
+                    &replay,
+                    running_required(&session, "stage inventory groups"),
+                )
+                .await;
+        }
+        if let Some(error) = self
+            .stale_fence_error_in_tx(&mut tx, &session, Some(input.incarnation_id), now)
+            .await?
+        {
+            return self
+                .stale_remote_scan(tx, &replay, session, error, now)
+                .await;
+        }
+        if let Err(error) = self
+            .require_scan_lease_in_tx(&mut tx, &session, input.incarnation_id, None, now)
+            .await
+        {
+            return self.finish_scan_error(tx, &replay, error).await;
+        }
+        if serde_json::to_vec(&groups).map_or(true, |bytes| {
+            bytes.len() > voom_worker_protocol::MAX_PROGRESS_PAYLOAD_BYTES
+        }) {
+            return self
+                .finish_scan_error(
+                    tx,
+                    &replay,
+                    VoomError::Conflict("inventory page exceeds payload budget".to_owned()),
+                )
+                .await;
+        }
+        // The repository owns the page savepoint. A rejected page has no staged prefix.
+        if let Err(error) = self
+            .scan_session_repo()
+            .stage_inventory_groups_in_tx(&mut tx, session.id, &groups)
+            .await
+        {
+            return self.finish_scan_error(tx, &replay, error).await;
+        }
+        let count = u64::try_from(groups.len())
+            .map_err(|_| VoomError::Internal("inventory page length overflow".to_owned()))?;
+        self.complete_scan_ok_in_tx(&mut tx, &replay, &count)
+            .await?;
+        commit_tx(tx).await?;
+        Ok(count)
+    }
+
     /// Atomically succeed a complete traversal and reconcile absent locations.
     pub async fn complete_scan_session(
         &self,
         input: RemoteScanCompleteInput,
+    ) -> Result<RemoteScanCompleteOutcome, VoomError> {
+        self.complete_scoped_scan_session(input, None).await
+    }
+
+    pub async fn complete_scoped_scan_session(
+        &self,
+        input: RemoteScanCompleteInput,
+        inventory_group_count: Option<u64>,
     ) -> Result<RemoteScanCompleteOutcome, VoomError> {
         validate_completion_input(&input)?;
         let mut tx = self
@@ -413,8 +526,21 @@ impl ControlPlane {
                 .stale_remote_scan(tx, &replay_identity, session, error, now)
                 .await;
         }
-        self.finish_new_scan_completion(tx, input, replay_identity, session, now)
+        if let Err(error) = self
+            .require_scan_lease_in_tx(&mut tx, &session, input.incarnation_id, None, now)
             .await
+        {
+            return self.finish_scan_error(tx, &replay_identity, error).await;
+        }
+        self.finish_new_scan_completion(
+            tx,
+            input,
+            replay_identity,
+            session,
+            now,
+            inventory_group_count,
+        )
+        .await
     }
 
     /// Cancel an active session as a local operator action.
@@ -529,6 +655,7 @@ impl ControlPlane {
         replay: ScanReplayIdentity,
         session: ScanSession,
         now: OffsetDateTime,
+        inventory_group_count: Option<u64>,
     ) -> Result<RemoteScanCompleteOutcome, VoomError> {
         // A replayable completion error commits its outer replay reservation.
         // Isolate publication so that error cannot commit partial domain facts.
@@ -563,7 +690,7 @@ impl ControlPlane {
                 )
                 .await?;
                 self.scan_session_repo()
-                    .complete_in_tx(&mut mutation, prepared)
+                    .complete_scoped_in_tx(&mut mutation, prepared, inventory_group_count)
                     .await
             }
             Err(error) => Err(error),
@@ -612,9 +739,18 @@ impl ControlPlane {
                 .stale_remote_scan(tx, &replay, session, error, now)
                 .await;
         }
+        if let Err(error) = self
+            .require_scan_lease_in_tx(&mut tx, &session, input.incarnation_id, None, now)
+            .await
+        {
+            return self.finish_scan_error(tx, &replay, error).await;
+        }
         let valid = match &session.scope {
             ScanScope::Full => true,
-            ScanScope::Inventory => input.observations.iter().all(|o| o.evidence.is_none()),
+            ScanScope::Inventory => input.observations.iter().all(|o| {
+                o.evidence.is_none()
+                    && voom_core::InventoryMember::allows_locator(&o.provider_relative_locator)
+            }),
             ScanScope::Verify(path) => matches!(input.observations.as_slice(), [one] if
                 input.sequence == 0 && &one.provider_relative_locator == path && one.evidence.is_some()),
         };
