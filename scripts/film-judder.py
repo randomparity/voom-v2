@@ -15,17 +15,19 @@ Verdicts in REPORT_FOLDER/report.csv:
              fields were blended together
   partly     the pattern is there in only some of the moving parts
   no         enough movement and no pattern
-  unclear    too little movement in the samples to tell
+  unclear    too little movement in the samples to tell, or a damaged file
   interlaced the pictures are still interlaced; a player can often still fix it
   error      the file could not be read
 
 Files at other frame rates, and MPEG-2 files (normally untouched disc or TV
 recordings), are counted but not tested; see --mpeg2.
 Results are kept in REPORT_FOLDER/results.jsonl, so a second run only tests
-files that are new or changed. The report covers the paths of the last run.
+files that are new, changed, or could not be read. Other --spots or --length
+test everything again. The report covers the paths of the last run. Names that
+begin with "." or "@" inside a folder are left out.
 
-Animation that is drawn anew only every second or third frame can look like
-"partly". Look at a few pictures before you act on a verdict.
+Animation with fewer than 24 drawings a second can look like "partly" or
+"repeated". Look at a few pictures before you act on a verdict.
 """
 import argparse
 import csv
@@ -35,6 +37,7 @@ import re
 import statistics
 import subprocess
 import sys
+import threading
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -50,6 +53,7 @@ SAME = 0.5  # a repeated picture changes less than this share of its neighbours
 LESS = 0.75  # a blended picture changes less than this share
 YES, SOME = 0.6, 0.2  # share of moving windows
 ENOUGH = 8  # moving windows needed for a verdict
+STOP = threading.Event()  # set when the run is stopped, so that no new command starts
 
 
 def find_files(paths):
@@ -73,12 +77,18 @@ def rate(text):
     return float(top) / float(bottom) if float(bottom or 0) else 0.0
 
 
+def run(command, seconds):
+    if STOP.is_set():
+        raise ValueError("stopped")
+    return subprocess.run(command, capture_output=True, text=True, errors="replace",
+                          timeout=seconds)
+
+
 def probe(path):
-    done = subprocess.run(
+    done = run(
         ["ffprobe", "-v", "error", "-of", "json", "-show_entries",
          "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,"
-         "r_frame_rate,field_order:stream_disposition=attached_pic", "file:" + path],
-        capture_output=True, text=True, errors="replace", timeout=120)
+         "r_frame_rate,field_order:stream_disposition=attached_pic", "file:" + path], 120)
     data = json.loads(done.stdout or "{}")
     for stream in data.get("streams", []):
         if stream.get("codec_type") == "video" and not stream["disposition"]["attached_pic"]:
@@ -95,17 +105,16 @@ def probe(path):
 
 def sample(path, start, length):
     """Brightness change of each frame, and whether each frame looks interlaced."""
-    done = subprocess.run(
+    done = run(
         ["ffmpeg", "-nostdin", "-v", "error", "-threads", "2", "-ss", f"{start:.2f}",
          "-i", "file:" + path, "-t", str(length), "-map", "0:V:0", "-an", "-sn", "-dn",
          "-vf", "idet,scale=160:90:flags=area,format=gray,signalstats,"
                 "metadata=mode=print:file=-",
-         "-fps_mode", "passthrough", "-f", "null", "-"],
-        capture_output=True, text=True, errors="replace", timeout=300)
+         "-fps_mode", "passthrough", "-f", "null", "-"], 300)
+    if done.returncode:
+        raise ValueError(done.stderr.strip()[:200] or f"ffmpeg ended with {done.returncode}")
     changes = [float(x) for x in re.findall(r"signalstats\.YDIF=([\d.]+)", done.stdout)]
     kinds = Counter(re.findall(r"idet\.multiple\.current_frame=(\w+)", done.stdout))
-    if not changes and done.returncode:
-        raise ValueError(done.stderr.strip()[:200])
     return changes[1:], kinds  # the first frame has nothing before it
 
 
@@ -220,14 +229,23 @@ def write_report(results, out):
         print(f"  {folder}: " + ", ".join(f"{n} {v}" for v, n in counts.items()))
 
 
+def count_of(text):
+    number = int(text)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return number
+
+
 def main():
+    # A name that is not UTF-8 must not end the run when it is printed.
+    sys.stdout.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("paths", nargs="+", help="folders or video files")
     parser.add_argument("--out", required=True, help="folder for the results")
-    parser.add_argument("--jobs", type=int, default=8, help="files at a time (8)")
-    parser.add_argument("--spots", type=int, default=8, help="samples per file (8)")
-    parser.add_argument("--length", type=int, default=10, help="seconds per sample (10)")
+    parser.add_argument("--jobs", type=count_of, default=8, help="files at a time (8)")
+    parser.add_argument("--spots", type=count_of, default=8, help="samples per file (8)")
+    parser.add_argument("--length", type=count_of, default=10, help="seconds per sample (10)")
     parser.add_argument("--mpeg2", action="store_true", help="test MPEG-2 files too")
     options = parser.parse_args()
     for path in options.paths:
@@ -235,7 +253,7 @@ def main():
             parser.error(f"no such file or folder: {path}")
     os.makedirs(options.out, exist_ok=True)
     store = os.path.join(options.out, "results.jsonl")
-    settings = [VERSION, options.spots, options.length, options.mpeg2]
+    settings = [VERSION, options.spots, options.length]
     known, results, work = load(store), [], []
     for path in dict.fromkeys(find_files(options.paths)):
         try:
@@ -245,7 +263,8 @@ def main():
             continue
         stamp = [status.st_size, status.st_mtime_ns, *settings]
         old = known.get(path)
-        if old and old["stamp"] == stamp and old["verdict"] != "error":
+        if old and old["stamp"] == stamp and old["verdict"] != "error" and not (
+                old["verdict"] == "not tested" and wanted(old, options.mpeg2)):
             if "moving" in old:
                 old["verdict"] = decide(old)
             results.append(old)
@@ -256,14 +275,21 @@ def main():
             ThreadPoolExecutor(options.jobs) as pool:
         file.write("\n")  # ends a line that a stopped run cut off
         running = [pool.submit(examine, *item, options) for item in work]
-        for n, future in enumerate(as_completed(running), 1):
-            results.append(future.result())
-            file.write(json.dumps(results[-1]) + "\n")
-            file.flush()
-            if n % 200 == 0:
-                print(f"{n} of {len(work)}", flush=True)
+        try:
+            for n, future in enumerate(as_completed(running), 1):
+                results.append(future.result())
+                file.write(json.dumps(results[-1]) + "\n")
+                file.flush()
+                if n % 200 == 0:
+                    print(f"{n} of {len(work)}", flush=True)
+        except BaseException:
+            STOP.set()
+            raise
     write_report(results, options.out)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("stopped; the same command goes on where it stopped")

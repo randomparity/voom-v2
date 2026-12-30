@@ -2,9 +2,13 @@
 """Self-test of film-judder.py with small videos made by ffmpeg."""
 
 import csv
+import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -38,7 +42,9 @@ CLIPS = {
 
 
 def make(folder, name, source):
-    codec = ["mpeg2video", "-q:v", "3"] if name.endswith(".mpg") else ["libx264", "-preset", "veryfast"]
+    codec = ["libx264", "-preset", "veryfast"]
+    if name.endswith(".mpg"):
+        codec = ["mpeg2video", "-q:v", "3"]
     subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", source,
          "-pix_fmt", "yuv420p", "-c:v", *codec, str(folder / name)], check=True)
@@ -82,9 +88,76 @@ class FilmJudderTests(unittest.TestCase):
 
     def test_mpeg2_is_tested_on_request(self):
         file = self.media / "sub" / "film-30-mpeg2.mpg"
+        self.assertIn("1 not tested", self.run_script(file, out="mpeg2").stdout)
         done = self.run_script(file, "--mpeg2", out="mpeg2")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.verdicts("mpeg2"), {file.name: "repeated"})
+        self.assertIn("1 files known", self.run_script(file, "--mpeg2", out="mpeg2").stdout)
+
+    def fake_ffmpeg(self, folder, script):
+        """A PATH where ffmpeg is this shell script."""
+        fake = self.root / folder / "ffmpeg"
+        fake.parent.mkdir()
+        fake.write_text("#!/bin/sh\n" + script)
+        fake.chmod(0o755)
+        return dict(os.environ, PATH=f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+
+    def test_output_of_a_failed_ffmpeg_is_no_verdict(self):
+        env = self.fake_ffmpeg(
+            "fails", "for i in $(seq 900); do echo signalstats.YDIF=2.0; done; exit 1")
+        done = subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.media / "sub" / "film-30.mkv"),
+             "--out", str(self.root / "failed")],
+            env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.verdicts("failed"), {"film-30.mkv": "error"})
+
+    def test_a_stopped_run_ends_soon_and_goes_on_later(self):
+        folder = self.root / "many"
+        folder.mkdir()
+        for n in range(12):
+            os.link(self.media / "sub" / "film-30.mkv", folder / f"{n}.mkv")
+        started = self.root / "started"
+        env = self.fake_ffmpeg("slow", f"echo x >> '{started}'; sleep 1")
+        real = shutil.which("ffprobe")
+        fake = self.root / "slow" / "ffprobe"
+        fake.write_text(f"#!/bin/sh\necho x >> '{started}'\nexec '{real}' \"$@\"")
+        fake.chmod(0o755)
+        run = subprocess.Popen(
+            [sys.executable, str(SCRIPT), str(folder), "--out", str(self.root / "many-out"),
+             "--jobs", "2", "--length", "2"], env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            # A shell that runs the tests in the background makes them ignore this signal.
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        deadline = time.monotonic() + 60
+        # Both files were probed, and the first sample runs.
+        while time.monotonic() < deadline:
+            if started.exists() and len(started.read_text().split()) >= 3:
+                break
+            time.sleep(0.05)
+        run.send_signal(signal.SIGINT)
+        _, errors = run.communicate(timeout=60)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("goes on where it stopped", errors)
+        # The two files alone would need 18 commands, and the other ten one each to begin with.
+        self.assertLess(len(started.read_text().split()), 8)
+
+    def test_a_folder_name_that_is_not_utf8_can_be_printed(self):
+        name = b"caf\xe9"
+        try:
+            os.mkdir(os.fsencode(self.root) + b"/" + name)
+        except OSError:
+            self.skipTest("this file system takes only UTF-8 names")
+        folder = os.fsencode(self.root) + b"/" + name
+        os.link(os.fsencode(self.media / "sub" / "film-30.mkv"), folder + b"/film.mkv")
+        done = subprocess.run(
+            [sys.executable, os.fsencode(SCRIPT), folder, b"--out", os.fsencode(self.root / "name"),
+             b"--spots", b"2"], capture_output=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(b"1 repeated", done.stdout)
+
+    def test_options_below_one_are_refused(self):
+        self.assertEqual(self.run_script(self.media, "--length", "0", out="zero").returncode, 2)
 
     def test_a_second_run_tests_only_what_changed(self):
         folder = self.root / "changing"

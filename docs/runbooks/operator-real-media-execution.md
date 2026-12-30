@@ -689,11 +689,11 @@ Python and FFmpeg, not VOOM, and it only reads the videos:
 python3 scripts/film-judder.py /path/to/library --out /path/to/report
 ```
 
-`report.csv` lists a verdict for every video with about 30 or 60 frames per second. `repeated` is film
-with repeated pictures, and `interlaced` is a video whose frames still have comb lines. A second run with
-the same report folder tests only new and changed files. MPEG-2 files are left out unless you add
-`--mpeg2`. `--help` explains all verdicts. A verdict is a hint: look at a few pictures before you act on
-it.
+`report.csv` has a verdict for each video with about 30 or 60 frames per second, and lists the files that
+could not be read. `repeated` is film with repeated pictures, and `interlaced` is a video whose frames
+still have comb lines. MPEG-2 files are only tested with `--mpeg2`. A second run with the same report
+folder tests only new and changed files, and those that could not be read. `--help` explains all
+verdicts and what is left out. A verdict is a hint: look at a few pictures before you act on it.
 
 #### Encoder settings
 
