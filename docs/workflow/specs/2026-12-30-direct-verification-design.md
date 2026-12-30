@@ -52,6 +52,24 @@ including external audio, could not be replaced. Retain existing
 full-scan and audio publication rules. Successful batch publication remains durable
 if completion fails later. Only full scans retire absent locations.
 
+## Historical verification binding
+
+Read the verification binding by session ID before routing a fresh
+lease check, including full and inventory scans. A binding on either
+scope is a database error. It cannot let one verified observation
+advance reconciliation or retire another location. A verification
+without a binding cannot start new work.
+
+Use that same reader for successful start retries. Preserve the
+original outcome, including the group and start deadline, when the
+lease expires or another inventory replaces the current group.
+Check the request, started session, original lease and saved group
+against the pinned revision and digest before returning membership.
+Reject inconsistent history as a database error without replacing
+the saved success. An old unpinned success with no group can only
+replay without a group. Keep the existing rejection and undecodable
+response paths. Replay grants no new publication authority.
+
 ## Owner and wire
 
 Upgrade the authenticated start response and worker request together
@@ -117,4 +135,5 @@ Compare full and targeted hashes, normalized probe data, published bundle
 and provenance. Include more than 256 independent groups, multiple
 sidecars, tie breaking and reassignment. Demonstrate late-result rejection
 and test lease loss, root access loss, distinct keys, post-probe drift,
-upgrade and recovery. Report unique observed paths only.
+upgrade and recovery. Exercise historical retries after a changed
+assignment and expiry, substituted sidecars and contradictory scopes. Report unique observed paths only.
