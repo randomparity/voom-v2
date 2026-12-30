@@ -4004,6 +4004,103 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn publication_history_checks_paired_loss_against_the_accepted_batch() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        for _ in 0..2 {
+            let id = w.grouped(vec![film(1)]).await;
+            w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
+            w.publish(id, 1).await.unwrap();
+        }
+        let empty = w.grouped(vec![]).await;
+        w.prepare(empty).await;
+        w.tx.commit().await.unwrap();
+        let before = references(&pool).await;
+
+        // No foreign key dangles, but the first batch still declares one film.
+        let mut damage = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        for statement in [
+            "DELETE FROM inventory_groups WHERE session_id=1",
+            "DELETE FROM scan_observations WHERE scan_session_id=1",
+        ] {
+            let result = sqlx::query(statement)
+                .execute(damage.raw_conn())
+                .await
+                .unwrap();
+            assert_eq!(result.rows_affected(), 1);
+        }
+        damage.commit().await.unwrap();
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        w.assert_rejection(&pool, empty, "lost historical primary", before)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn publication_history_distinguishes_omission_from_incomplete_coverage() {
+        for damage in [
+            "UPDATE scan_sessions SET observation_count=2 WHERE id=1",
+            "INSERT INTO inventory_groups VALUES(1,'orphan.mkv','[]')",
+            "DELETE FROM inventory_groups WHERE session_id=1",
+            "UPDATE inventory_groups SET primary_locator='orphan.mkv' WHERE session_id=1",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            // The first revision genuinely omitted the film. Its other primary
+            // must still be covered, even after the next walk clears its pointer.
+            let first = w.grouped(vec![observation("other.mkv")]).await;
+            w.publish(first, 0).await.unwrap();
+            let second = w.grouped(vec![film(1)]).await;
+            w.stage(second, &[subtitled("film.mkv")]).await.unwrap();
+            w.publish(second, 1).await.unwrap();
+            let empty = w.grouped(vec![]).await;
+            w.prepare(empty).await;
+            w.rejects_completion(&pool, empty, damage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn publication_history_checks_each_shared_revision_once() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        async fn work(count: usize) -> usize {
+            let mut w = Walks::new().await;
+            for _ in 0..2 {
+                let files = (0..count)
+                    .map(|n| observation(&format!("{n}.mkv")))
+                    .collect();
+                let id = w.grouped(files).await;
+                w.publish(id, 0).await.unwrap();
+            }
+            let empty = w.grouped(vec![]).await;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = calls.clone();
+            w.tx.raw_conn()
+                .lock_handle()
+                .await
+                .unwrap()
+                .set_progress_handler(1000, move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    true
+                });
+            w.prepare(empty).await;
+            calls.load(Ordering::Relaxed)
+        }
+
+        // Four times as many primaries share the same pair of walks.
+        // Rechecking each ledger for every primary would cost about 16x.
+        let small = work(128).await;
+        let large = work(512).await;
+        assert!(large < small * 7, "thousands of steps: {small} -> {large}");
+    }
+
+    #[tokio::test]
     async fn publication_atomic_even_if_success_fails_after_installing_singletons() {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;

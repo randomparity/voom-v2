@@ -362,85 +362,102 @@ pub(super) async fn check_previous(
     session: &ScanSession,
     mut revisions: BTreeSet<ScanSessionId>,
 ) -> Result<(), VoomError> {
-    if let Some(latest) = check_latest(tx, session).await? {
-        revisions.insert(latest);
-    }
-    for id in revisions {
-        if overlaps(tx, id).await? {
-            return Err(VoomError::database(
-                "overlapping completed inventory groups",
-            ));
-        }
-    }
-    Ok(())
-}
-
-async fn check_latest(
-    tx: &mut StoreTx<'_>,
-    session: &ScanSession,
-) -> Result<Option<ScanSessionId>, VoomError> {
     let root = i64_from_u64(session.storage_root_id.0, "inventory root")?;
-    let prior = sqlx::query(
-        "SELECT s.*, c.node_id=s.owner_node_id AS owner_incarnation_valid
-         FROM scan_sessions s LEFT JOIN node_incarnations c ON c.incarnation_id=s.owner_incarnation_id
-         WHERE s.storage_root_id=? AND s.scope='inventory' AND s.status='succeeded'
-           AND s.id<? ORDER BY s.id DESC LIMIT 1",
+    let row = sqlx::query(
+        "SELECT max(id) AS latest FROM scan_sessions
+         WHERE storage_root_id=? AND scope='inventory' AND status='succeeded' AND id<?",
     )
     .bind(root)
     .bind(i64_from_u64(session.id.0, "inventory session")?)
-    .fetch_optional(tx.raw_conn()).await
-    .map_err(|e| VoomError::database_context("previous inventory", e))?;
-    let referenced = sqlx::query(
-        "SELECT count(*) AS total FROM inventory_entries
-         WHERE storage_root_id=? AND membership_session_id IS NOT NULL",
-    )
-    .bind(root)
     .fetch_one(tx.raw_conn())
     .await
-    .map_err(|e| VoomError::database_context("inventory references", e))?;
-    let references = checked_u64(&referenced, "total")?;
-    if let Some(row) = prior {
+    .map_err(|e| VoomError::database_context("previous inventory", e))?;
+    let latest = optional_scan_session_id(&row, "latest")?;
+    revisions.extend(latest);
+
+    // The latest revision owns the references. Older revisions explain
+    // holds, even when all of their pointers have since been replaced.
+    let mut expected = 0;
+    for id in revisions {
+        let row = sqlx::query(super::MUTATION_SELECT_SCAN_SESSION)
+            .bind(i64_from_u64(id.0, "inventory session")?)
+            .fetch_one(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("inventory revision", e))?;
         let prior = super::row_to_mutation_session(&row)?;
-        if prior.owner_node_id != session.owner_node_id
+        if prior.storage_root_id != session.storage_root_id
+            || prior.scope != ScanScope::Inventory
+            || prior.status != ScanSessionStatus::Succeeded
+            || prior.owner_node_id != session.owner_node_id
             || prior.root_epoch > session.root_epoch
             || !super::has_start_bindings(&prior)
         {
             return Err(VoomError::database("invalid prior inventory authority"));
         }
-        if grouped(tx, &prior).await? {
-            super::validate_completion_ledger_in_tx(tx, &prior).await?;
-            if references != prior.observation_count
-                || group_count(tx, prior.id).await? != references
-            {
-                return Err(VoomError::database("invalid completed inventory coverage"));
+        if !grouped(tx, &prior).await? {
+            if group_count(tx, id).await? != 0 {
+                return Err(VoomError::database("unbound inventory has groups"));
             }
-            check_references(tx, &prior).await?;
-            return Ok(Some(prior.id));
+            continue;
         }
-        if group_count(tx, prior.id).await? != 0 {
-            return Err(VoomError::database("unbound inventory has groups"));
+        check_coverage(tx, &prior).await?;
+        if overlaps(tx, id).await? {
+            return Err(VoomError::database(
+                "overlapping completed inventory groups",
+            ));
+        }
+        if Some(id) == latest {
+            expected = prior.observation_count;
         }
     }
-    if references != 0 {
-        return Err(VoomError::database("unexpected inventory references"));
-    }
-    Ok(None)
+    check_references(tx, session, latest, expected).await
 }
 
-async fn check_references(tx: &mut StoreTx<'_>, prior: &ScanSession) -> Result<(), VoomError> {
+async fn check_references(
+    tx: &mut StoreTx<'_>,
+    session: &ScanSession,
+    latest: Option<ScanSessionId>,
+    expected: u64,
+) -> Result<(), VoomError> {
+    let row = sqlx::query(
+        "SELECT count(*) AS total, count(g.session_id) AS matched
+         FROM inventory_entries i
+         LEFT JOIN inventory_groups g ON g.session_id=?2 AND g.session_id=i.membership_session_id
+            AND g.primary_locator=i.provider_relative_locator AND i.last_session_id>=g.session_id
+         WHERE i.storage_root_id=?1 AND i.membership_session_id IS NOT NULL",
+    )
+    .bind(i64_from_u64(session.storage_root_id.0, "inventory root")?)
+    .bind(
+        latest
+            .map(|id| i64_from_u64(id.0, "inventory session"))
+            .transpose()?,
+    )
+    .fetch_one(tx.raw_conn())
+    .await
+    .map_err(|e| VoomError::database_context("inventory references", e))?;
+    if checked_u64(&row, "total")? != expected || checked_u64(&row, "matched")? != expected {
+        return Err(VoomError::database("invalid inventory revision reference"));
+    }
+    Ok(())
+}
+
+async fn check_coverage(tx: &mut StoreTx<'_>, prior: &ScanSession) -> Result<(), VoomError> {
+    // A missing observation and group look like an omission until the
+    // accepted batch positions and totals are checked independently.
+    super::validate_completion_ledger_in_tx(tx, prior).await?;
+    if group_count(tx, prior.id).await? != prior.observation_count {
+        return Err(VoomError::database("invalid completed inventory coverage"));
+    }
     let mut after = String::new();
     loop {
         let rows = sqlx::query(
-            "SELECT o.*, g.sidecars_json, i.membership_session_id, i.last_session_id
+            "SELECT o.*, g.sidecars_json
              FROM scan_observations o
              LEFT JOIN inventory_groups g ON g.session_id=o.scan_session_id
                 AND g.primary_locator=o.provider_relative_locator
-             LEFT JOIN inventory_entries i ON i.storage_root_id=?
-                AND i.provider_relative_locator=o.provider_relative_locator
              WHERE o.scan_session_id=? AND o.provider_relative_locator>?
              ORDER BY o.provider_relative_locator LIMIT ?",
         )
-        .bind(i64_from_u64(prior.storage_root_id.0, "inventory root")?)
         .bind(i64_from_u64(prior.id.0, "inventory session")?)
         .bind(&after)
         .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
@@ -452,11 +469,6 @@ async fn check_references(tx: &mut StoreTx<'_>, prior: &ScanSession) -> Result<(
         };
         after = string_column(last, "provider_relative_locator")?;
         for row in rows {
-            if optional_scan_session_id(&row, "membership_session_id")? != Some(prior.id)
-                || checked_u64(&row, "last_session_id")? < prior.id.0
-            {
-                return Err(VoomError::database("invalid inventory revision reference"));
-            }
             members(
                 &string_column(&row, "sidecars_json")?,
                 &super::decode_observation_row(&row)?,
