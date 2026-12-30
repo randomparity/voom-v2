@@ -662,7 +662,16 @@ pub(super) async fn validate_completion(
         }
         comparisons = next;
     }
-    Ok(())
+    // Include earlier starts used to date holds, even when no entry
+    // points to that inventory anymore.
+    let first = history
+        .chronology
+        .local
+        .keys()
+        .next()
+        .copied()
+        .unwrap_or(session.id);
+    super::membership::check_previous(tx, session, first).await
 }
 
 // A successful inventory cannot skip unread paths. A full walk can,
