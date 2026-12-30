@@ -79,6 +79,8 @@ coverage. A second historical reader would duplicate the evidence rules.
   persisted rows, IDs, position, metadata and ownership before writing.
 - **Actors and controls** — The trusted control plane owns authorization.
   Treat storage and incoming counts as untrusted. Bind query values.
-  Return database or conflict errors without disclosing member payloads.
+  Omit member values from staged group decoding errors and direct
+  proof comparison errors. Ordinary historical reads keep their
+  existing diagnostics.
 - **Outside this boundary** — Metadata grants no authority to read media.
   Worker credentials and discovery remain with #1354.
