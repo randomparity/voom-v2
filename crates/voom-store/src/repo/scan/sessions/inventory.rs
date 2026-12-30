@@ -4904,12 +4904,17 @@ impl SqliteScanSessionRepo {
         tx: &mut StoreTx<'_>,
         id: InventoryEntryId,
     ) -> Result<InventoryEntry, VoomError> {
+        let not_found = || {
+            VoomError::NotFound(format!(
+                "inventory entry {id} not found. Run scan --root <id> --inventory-only and inventory list --root <id>"
+            ))
+        };
         let row = sqlx::query(&format!("{SELECT_ENTRY} WHERE i.id = ?"))
-            .bind(i64_from_u64(id.0, "inventory ID")?)
+            .bind(i64::try_from(id.0).map_err(|_| not_found())?)
             .fetch_optional(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("inspect inventory", e))?
-            .ok_or_else(|| VoomError::NotFound(format!("inventory entry {id} not found. Run scan --root <id> --inventory-only and inventory list --root <id>")))?;
+            .ok_or_else(not_found)?;
         let item = entry(&row)?;
         if item.membership_session_id.is_none() {
             return Err(VoomError::Conflict(format!(

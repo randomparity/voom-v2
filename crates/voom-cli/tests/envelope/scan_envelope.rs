@@ -667,7 +667,13 @@ async fn inventory_verify_requires_completed_inventory_and_explains_recovery() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    for (target, code) in [(id, "CONFLICT"), (id + 1, "NOT_FOUND"), (id, "CONFLICT")] {
+    let id = u64::try_from(id).unwrap();
+    for (target, code) in [
+        (id, "CONFLICT"),
+        (id + 1, "NOT_FOUND"),
+        (1_u64 << 63, "NOT_FOUND"),
+        (id, "CONFLICT"),
+    ] {
         let output = Command::new(env!("CARGO_BIN_EXE_voom"))
             .args([
                 "--database-url",
