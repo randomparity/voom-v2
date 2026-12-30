@@ -37,7 +37,8 @@ Use generated fixtures only. Leave delivery to #1354.
 Extend the store's completion path. Keep the control plane's existing
 entry point and add a counted entry point for grouped inventory. Both
 use the same validation before the optimistic update. The caller holds
-the write transaction from preparation through completion. A legacy
+the write transaction from preparation through completion. Recheck the
+staged count before writing to detect pages appended after preparation. A legacy
 inventory supplies no tally and clears membership on success. Neither
 staging nor a direct scan establishes a new inventory revision. A
 reference describes the last completed inventory, independently of
@@ -52,7 +53,11 @@ Unchanged groups retain existing proof without renewing it. When no
 saved group exists, a direct singleton can support an empty list.
 A primary-only listing cannot vouch for the removal of verified sidecars.
 Check newer direct evidence for incompatible membership even with a
-saved group. A listing cannot create verification or release a hold.
+saved group. Direct evidence supplies locator, role and size for the
+comparison. Only grouped facts include identity and modification time.
+An unchanged listing retains the hold. A changed group replaces it
+with the current lookup result, possibly empty after a move. Neither
+operation creates verification.
 
 When following an earlier grouped listing through the hold history,
 reconstruct the same membership comparison. A change forces a lookup
