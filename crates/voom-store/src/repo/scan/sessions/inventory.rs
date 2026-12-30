@@ -661,31 +661,6 @@ pub(super) async fn validate_completion(
         }
         comparisons = next;
     }
-    validate_batch_order(history.batches.into_values())
-}
-
-fn validate_batch_order(
-    batches: impl Iterator<Item = super::ScanBatchOutcome>,
-) -> Result<(), VoomError> {
-    // Entry order can reverse batch order across pages. Compare each
-    // distinct pair of consecutive references within the same session.
-    let mut previous: Option<super::ScanBatchOutcome> = None;
-    for batch in batches {
-        if let Some(prior) = &previous
-            && prior.scan_session_id == batch.scan_session_id
-            && !valid_batch_gap(
-                prior,
-                batch.sequence,
-                batch.cumulative_observation_count - batch.accepted_observation_count,
-            )
-        {
-            return Err(super::invalid_batch_link(
-                batch.scan_session_id,
-                batch.sequence,
-            ));
-        }
-        previous = Some(batch);
-    }
     Ok(())
 }
 
@@ -709,6 +684,40 @@ struct History {
 }
 
 impl History {
+    // Entry order can reverse batch order across pages. Check both
+    // neighbors as soon as a new reference closes a gap, before any
+    // trial can treat this history as merely infeasible.
+    fn include_batch(&mut self, batch: super::ScanBatchOutcome) -> Result<(), VoomError> {
+        let key = (batch.scan_session_id, batch.sequence);
+        if self.batches.contains_key(&key) {
+            return Ok(());
+        }
+        let before = self.batches.range(..key).next_back();
+        let after = self.batches.range(key..).next();
+        for (prior, later) in [
+            before.map(|(_, b)| (b, &batch)),
+            after.map(|(_, b)| (&batch, b)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if prior.scan_session_id == later.scan_session_id
+                && !valid_batch_gap(
+                    prior,
+                    later.sequence,
+                    later.cumulative_observation_count - later.accepted_observation_count,
+                )
+            {
+                return Err(super::invalid_batch_link(
+                    later.scan_session_id,
+                    later.sequence,
+                ));
+            }
+        }
+        self.batches.insert(key, batch);
+        Ok(())
+    }
+
     // Fetch once for the root, not once per locator. Include every walk
     // between sightings: even the second unread walk constrains epochs.
     async fn include_walks(
@@ -4043,8 +4052,7 @@ fn validate_source(
         session
     } else {
         earlier = prior_session(row, session)?;
-        let batch = validate_prior_batch(row, &earlier)?;
-        history.batches.insert((id, batch.sequence), batch);
+        history.include_batch(validate_prior_batch(row, &earlier)?)?;
         &earlier
     };
     let observed = super::decode_observation_row(row)?;

@@ -4564,6 +4564,75 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_index_reports_overlapping_batches_before_any_trial() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let source = w.start(ScanScope::Inventory).await;
+        w.record(
+            source,
+            vec![film(1), observation("b"), observation("c")],
+            false,
+        )
+        .await
+        .unwrap();
+        for path in ["d", "e", "f", "g"] {
+            w.record(source, vec![observation(path)], false)
+                .await
+                .unwrap();
+        }
+        w.finish(source).await;
+        // Direct publications leave only batches 0 and 2 referenced.
+        let newer = w.start(ScanScope::Full).await;
+        let direct = ["d", "f", "g"].map(|path| ScanObservation {
+            provider_relative_locator: observation(path).provider_relative_locator,
+            ..full(1)
+        });
+        w.record(newer, direct.into(), true).await.unwrap();
+        w.interrupt(newer).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        w.tx.commit().await.unwrap();
+        remove_batch_update_guard(&pool).await;
+        sqlx::query(
+            "UPDATE scan_observation_batches
+                     SET cumulative_observation_count=cumulative_observation_count-2
+                     WHERE scan_session_id=1 AND sequence IN (1,2)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // This impossible same-size hold must not mask the bad gap.
+        sqlx::query(
+            "UPDATE inventory_entries SET withheld_location_id=?
+                     WHERE provider_relative_locator='film.mkv'",
+        )
+        .bind(w.location)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before = references(&pool).await;
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        INDEX_TRIALS.set(0);
+        let input = w.completion_input(id).await;
+        let err = w
+            .repo
+            .prepare_completion_in_tx(&mut w.tx, input)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string()
+                .contains("batch 2 has invalid predecessor relationship"),
+            "{err}"
+        );
+        w.assert_rejection(&pool, id, "overlapping batch references", before)
+            .await;
+        assert_eq!(INDEX_TRIALS.get(), 0);
+    }
+
+    #[tokio::test]
     async fn referenced_batches_bound_a_gap_across_reversed_entry_pages() {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;
