@@ -170,7 +170,8 @@ to the evidence remains a database error before count conflicts.
 #1391 checks completed membership used to explain historical holds.
 Check lease links, accepted observations, group coverage, current
 references and overlap before request counts. A legacy inventory
-has no groups. An interrupted page cannot supply a completion lookup.
+has no groups. Check this across paths even after interruption.
+An interrupted page cannot supply a completion lookup.
 A change in sidecar facts can explain a live address lookup after
 the batches. Check earlier direct observations by identity. A full
 scan can lack evidence while selected verification requires it.

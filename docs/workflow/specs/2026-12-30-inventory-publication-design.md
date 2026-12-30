@@ -33,18 +33,25 @@ owner byte access, durable tickets and control-plane authority.
 
 Extend inventory completion validation in the caller's transaction.
 Use the existing paged history. Check both sides of a historical group
-comparison, recording each consulted successful inventory before
-classifying an unbound walk. Also check the first successful inventory
-used to establish an omission between sightings. Include the latest inventory
-even on an empty walk. Check overlap and coverage once per distinct
-completed grouped revision. Check references separately against the
+comparison. Record earlier inventories reached through sightings,
+predecessors, gaps and the starts between sightings. Include the
+latest success even on an empty walk. Check each recorded inventory
+once across all paths. Without a binding it must have no groups.
+With a binding, validate the lease and every stored group against
+its observation. Interrupted staging allows partial coverage and
+requires nonempty groups. Only a completed grouped walk requires
+full ledger coverage, one group per observation and no overlap. Check references separately against the
 latest inventory, including primaries since verified or missing.
 
 Compare ordered sidecars by locator, identity, size, role and timestamp
 instant. Seek the latest direct observation for that path on the same
 root between the preceding group and the source. Without a saved group
-look through earlier listings. Keep both index bounds. Validate selected
-rows in pages using the existing session, batch and scope checks.
+look through earlier listings. Keep both index bounds on fresh searches.
+Within one preparation remember each entry's last searched interval
+and latest direct session ID, including no match. Reuse only for a
+contained interval that cannot hide a different match. Page and
+validate the selected observations using the existing session, batch
+and scope checks. Keep the same rules on deferred comparisons.
 When evidence exists, compare locator, role and size one to one.
 Direct facts cannot prove a sidecar identity or modification time.
 
