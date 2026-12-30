@@ -211,8 +211,12 @@ uses the tables from 0060 and adds no migration. Stop grouped delivery
 before rolling back and restore the pre-rollout backup if returning
 to a writer that cannot maintain membership.
 
-#1354 enables authenticated delivery. Upgrade the API, owner and workers
-together to worker protocol 23. Inventory streams metadata sightings
+#1354 enables authenticated delivery. Use worker protocol 23 on
+the CLI, API, agents, workers and custom scorers together. Before an
+upgrade or downgrade, stop creating tickets and drain or explicitly
+resolve unfinished media work per the [release procedure](../release-process.md).
+The stored media dispatch schema follows the protocol version.
+Inventory streams metadata sightings
 before nonempty groups and sends an explicit final group count, even
 when zero. A fresh page needs the running session's original live scan
 lease. Record lookup and lease rejections for exact retries. A database

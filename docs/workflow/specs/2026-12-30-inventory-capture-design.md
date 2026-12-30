@@ -51,7 +51,8 @@ and generated fixtures. No new dependencies, schema or byte reads.
   - Replay identity, browse availability, current membership, proof and history.
 - Accepted failure classes
   - An oversized single candidate fails the walk under the progress limit.
-    Earlier sightings remain visible. Retry after correcting that bundle.
+    Accepted sightings remain visible. Buffered sightings can be lost.
+    Retry after correcting that bundle.
 - Covered elsewhere
   - Store history, overlap and eligibility algorithms belong to #1391 and #1450.
     Direct verification belongs to #1353, scheduling to #1329 and SMB to #1330.
