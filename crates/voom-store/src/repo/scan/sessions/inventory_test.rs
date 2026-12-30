@@ -841,7 +841,7 @@ fn inventory_hold_assignment_matches_direct_two_path_histories() {
                             live: true,
                             retirement: None,
                             by: scan(1),
-                            destination: destination.map(Destination::Missing),
+                            destination,
                             paths: 2,
                             offers: BTreeMap::new(),
                             visits: Vec::new(),
@@ -858,7 +858,7 @@ fn inventory_hold_assignment_matches_direct_two_path_histories() {
                                 .filter_map(|(p, mask)| (mask & (1 << (n - 1)) != 0).then_some(p))
                                 .collect();
                             if !choices.is_empty() {
-                                movement.offers.insert(scan(n), choices);
+                                movement.offers.insert((scan(n), Visit::Omission), choices);
                                 movement
                                     .visit((scan(n), Visit::Omission), excluded(n))
                                     .unwrap();
