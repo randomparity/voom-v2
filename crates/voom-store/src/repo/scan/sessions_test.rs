@@ -3943,6 +3943,25 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn publication_reports_the_decode_location_without_echoing_member_values() {
+        let mut w = Walks::new().await;
+        let id = w.grouped(vec![film(1)]).await;
+        w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
+        sqlx::query(
+            "UPDATE inventory_groups SET sidecars_json=json_set(
+                sidecars_json,'$[0].size_bytes','private-marker')",
+        )
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        let error = w.publish(id, 1).await.unwrap_err();
+        assert!(matches!(error, VoomError::Database { .. }));
+        let message = error.to_string();
+        assert!(message.contains("line 1 column"), "{message}");
+        assert!(!message.contains("private-marker"), "{message}");
+    }
+
+    #[tokio::test]
     async fn publication_atomic_even_if_success_fails_after_installing_singletons() {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;

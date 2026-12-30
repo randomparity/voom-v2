@@ -161,6 +161,15 @@ fn members(
     observed: &super::ScanObservation,
     staged: bool,
 ) -> Result<Vec<InventoryMember>, VoomError> {
+    // Serde's display text can include an invalid member value.
+    let decode_error = |e: serde_json::Error| {
+        VoomError::database(format!(
+            "inventory sidecars: {:?} error at line {} column {}",
+            e.classify(),
+            e.line(),
+            e.column()
+        ))
+    };
     let group = InventoryGroup {
         primary: InventoryMember {
             provider_relative_locator: observed.provider_relative_locator.clone(),
@@ -169,8 +178,7 @@ fn members(
             modified_at: iso8601(observed.modified_at)?,
             kind: None,
         },
-        sidecars: serde_json::from_str(json)
-            .map_err(|e| VoomError::database_context("inventory sidecars", e))?,
+        sidecars: serde_json::from_str(json).map_err(decode_error)?,
     };
     if staged && group.sidecars.is_empty() {
         return Err(VoomError::database("empty staged inventory association"));
@@ -180,8 +188,8 @@ fn members(
         .map_err(|e| VoomError::database_context("inventory group", e))?;
     // Serde accepts positional arrays for structs. The stored format
     // requires named fields so SQLite can read the member locators.
-    let _: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_str(json)
-        .map_err(|e| VoomError::database_context("inventory sidecar object", e))?;
+    let _: Vec<serde_json::Map<String, serde_json::Value>> =
+        serde_json::from_str(json).map_err(decode_error)?;
     Ok(group.sidecars)
 }
 
