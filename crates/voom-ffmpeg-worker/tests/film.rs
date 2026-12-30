@@ -266,7 +266,7 @@ async fn no_picture_is_lost_or_repeated() {
         let late = ["-itsoffset", &start, "-i", "film.mkv", "-i", "film.mkv"];
         let maps = ["-map", "0:v", "-map", "1:a", "-c", "copy", "old.mkv"];
         bench.ffmpeg(&[&late[..], &maps].concat());
-        assert_every_picture(&bench, f64::from(start_ms)).await;
+        assert_every_picture(&bench, &start).await;
     }
     // AVI counts time in frames. The worker goes by the content of the file.
     let avi = [
@@ -283,25 +283,25 @@ async fn no_picture_is_lost_or_repeated() {
     ];
     let interlaced = ["-flags", "+ildct+ilme", "-f", "avi", "old.mkv"];
     bench.ffmpeg(&[&avi[..], &interlaced].concat());
-    // FFmpeg decodes MPEG-2 in AVI one frame late.
-    assert_every_picture(&bench, 33.4).await;
+    assert_every_picture(&bench, "avi").await;
 }
 
-async fn assert_every_picture(bench: &Bench, start_ms: f64) {
+async fn assert_every_picture(bench: &Bench, case: &str) {
     let result = bench.convert(None).await.unwrap();
     assert!(matches!(result, TranscodeVideoResult::Transcoded(_)));
-    assert_eq!(bench.problems(true).await, [""; 0], "{start_ms}");
+    assert_eq!(bench.problems(true).await, [""; 0], "{case}");
+    // Some versions of FFmpeg move the start of the test file, so it is read and not assumed.
+    let decoded = bench.probe("old.mkv", "frame=best_effort_timestamp_time");
+    let first = decoded.lines().next().unwrap().trim_end_matches(',');
+    let start = first.parse::<f64>().unwrap() * 1000.0;
     let times = bench.times("new.mkv");
     assert!(
-        (times[0] - start_ms).abs() < 22.0,
-        "{start_ms}: {}",
+        (times[0] - start).abs() < 22.0,
+        "{case}: {start} {}",
         times[0]
     );
     for pair in times.windows(2) {
-        assert!(
-            (pair[1] - pair[0] - 41.7).abs() < 1.5,
-            "{start_ms}: {pair:?}"
-        );
+        assert!((pair[1] - pair[0] - 41.7).abs() < 1.5, "{case}: {pair:?}");
     }
     let brightness = "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-";
     let output = Command::new(&bench.config.ffmpeg_path)
@@ -318,7 +318,7 @@ async fn assert_every_picture(bench: &Bench, start_ms: f64) {
         let expected = f64::from(16 + number * 9 % 200);
         assert!(
             (found - expected).abs() < 3.0,
-            "{start_ms}: picture {number} has {found} instead of {expected}"
+            "{case}: picture {number} has {found} instead of {expected}"
         );
     }
     std::fs::remove_file(bench.path("new.mkv")).unwrap();
