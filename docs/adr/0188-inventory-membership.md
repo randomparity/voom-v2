@@ -171,6 +171,22 @@ to the evidence remains a database error before count conflicts.
 preserves revision history and eligibility. The current protocol has no
 producer for these pages. #1354 owns authenticated delivery.
 
+For #1391 the lease binding distinguishes a grouped inventory from
+a legacy walk. Require an explicit count of nonempty groups, even
+when zero. Validate the previous completed inventory before rejecting
+incoming overlap. Include singleton rows, current references, location
+holds and success in the same savepoint. A legacy completion clears
+references. Historical groups survive. Direct evidence can change
+eligibility but only an inventory completion replaces that grouping.
+
+A change in sidecar facts withholds the live address at completion,
+after batch lookups. Check that origin when tracing later holds.
+A primary-only listing cannot prove an empty group.
+
+- **Infer singletons on an absent tally.** verified: #1354 still owns
+  delivery of associations. Protocol 18 can omit a sidecar from its
+  inventory even when one exists.
+
 ## Context
 
 A primary can appear before the walker finds a stronger match for its
