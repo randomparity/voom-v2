@@ -201,6 +201,7 @@ fn fake_transcode_video_result(
         request.input.expected.local_file_key.clone(),
     );
     Ok(TranscodeVideoResult::Transcoded(TranscodedVideo {
+        film: None,
         provider: provider.to_owned(),
         provider_version: "test".to_owned(),
         input_pre: input.clone(),

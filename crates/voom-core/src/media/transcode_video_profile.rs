@@ -478,6 +478,9 @@ pub enum DeinterlaceMode {
     Off,
     /// Deinterlace a file that is marked interlaced; leave any other file alone.
     Auto,
+    /// Give film that was spread over 29.97 frames per second its own pictures back, at 23.976
+    /// frames per second (ADR 0191).
+    Film,
 }
 
 impl DeinterlaceMode {
@@ -487,10 +490,16 @@ impl DeinterlaceMode {
     }
 
     #[must_use]
+    pub const fn is_film(&self) -> bool {
+        matches!(self, Self::Film)
+    }
+
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Auto => "auto",
+            Self::Film => "film",
         }
     }
 
@@ -502,8 +511,9 @@ impl DeinterlaceMode {
         match value {
             "off" => Ok(Self::Off),
             "auto" => Ok(Self::Auto),
+            "film" => Ok(Self::Film),
             _ => Err(format!(
-                "deinterlace must be `auto` or `off`, not `{value}`"
+                "deinterlace must be `auto`, `film` or `off`, not `{value}`"
             )),
         }
     }
@@ -522,7 +532,8 @@ pub fn validate_deinterlace(
         return Ok(());
     }
     Err(format!(
-        "deinterlace `auto` does not work with decode `{}`; use `decode: software`",
+        "deinterlace `{}` does not work with decode `{}`; use `decode: software`",
+        deinterlace.as_str(),
         decode.as_str()
     ))
 }

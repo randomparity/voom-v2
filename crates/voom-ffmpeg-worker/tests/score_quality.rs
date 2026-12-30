@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use voom_core::DeinterlaceMode;
 use voom_ffmpeg_worker::handler::{TranscodeVideoError, handle_score_quality};
 use voom_ffmpeg_worker::{
     BuiltInScorer, DEFAULT_PROCESS_TIMEOUT, FfmpegConfig, available_scorers,
@@ -34,7 +35,7 @@ fn sky(second: &str) -> String {
 const NOISE: &str = "400+X/16+Y/40+8*random(1)";
 const STEPS: &str = "4*floor(101+X/64+Y/160)";
 const PLAIN: PictureChanges = PictureChanges {
-    deinterlaced: false,
+    deinterlace: DeinterlaceMode::Off,
     new_size: None,
 };
 
@@ -260,14 +261,14 @@ async fn compares_with_an_original_that_was_changed_in_the_same_way() {
     let interlaced = "testsrc2=size=640x360:rate=50:duration=4,format=yuv420p10le,tinterlace=4,\
                       setfield=tff";
     let smaller = PictureChanges {
-        deinterlaced: false,
+        deinterlace: DeinterlaceMode::Off,
         new_size: Some(PictureSize {
             width: 320,
             height: 180,
         }),
     };
     let deinterlaced = PictureChanges {
-        deinterlaced: true,
+        deinterlace: DeinterlaceMode::Auto,
         new_size: None,
     };
     // The file says that the video is interlaced, but no frame does.

@@ -9,6 +9,8 @@ pub struct CheckFinishedFileRequest {
     pub finished_path: String,
     pub original_path: String,
     pub original_expected: VerifyArtifactExpectedFacts,
+    /// The finished file has the pictures of the film, fewer than the original (ADR 0191).
+    pub film_rebuilt: bool,
 }
 
 /// The finished file passes when there are no `problems`.

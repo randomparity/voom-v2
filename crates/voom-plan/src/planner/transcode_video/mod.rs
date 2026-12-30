@@ -336,8 +336,13 @@ fn transcode_profile(
             "keyframe_seconds needs the frame rate, which the snapshot does not have".to_owned(),
         ));
     }
-    if needs_deinterlacing(snapshot, resolved)? {
-        if let Some(shape) = deinterlace_shape(snapshot) {
+    let deinterlaces = if resolved.deinterlace.is_film() {
+        may_be_film(snapshot)?
+    } else {
+        needs_deinterlacing(snapshot, resolved)?
+    };
+    if deinterlaces {
+        if let Some(shape) = deinterlace_shape(snapshot, resolved.deinterlace) {
             return Err(shape);
         }
     } else {
@@ -356,6 +361,29 @@ fn transcode_profile(
     }
 }
 
+/// Whether the worker has to look for the pictures of a film (ADR 0191). The mark of a file is often
+/// wrong, so every video with the frame rate of such film is looked at.
+fn may_be_film(snapshot: &MediaSnapshotInput) -> Result<bool, TranscodeVideoShape> {
+    let unknown = |what: &str| {
+        TranscodeVideoShape::InsufficientFacts(format!(
+            "snapshot does not say {what}; rescan this file"
+        ))
+    };
+    let rate = super::video_facts::frame_rate(snapshot)
+        .ok_or_else(|| unknown("how many frames per second this video has"))?;
+    if rate.is_ntsc_video() {
+        return Ok(true);
+    }
+    match super::video_facts::interlaced(snapshot) {
+        None => Err(unknown("whether this video is interlaced")),
+        Some(false) => Ok(false),
+        Some(true) => Err(TranscodeVideoShape::Skipped(format!(
+            "`deinterlace: film` needs 30000/1001 frames per second, and this interlaced video has \
+             {rate}"
+        ))),
+    }
+}
+
 /// Whether the profile asks to deinterlace and this file is marked interlaced (ADR 0169).
 fn needs_deinterlacing(
     snapshot: &MediaSnapshotInput,
@@ -371,8 +399,12 @@ fn needs_deinterlacing(
     })
 }
 
-/// The result is only checked for 4:2:0 so far, so any other layout is refused (ADR 0169).
-fn deinterlace_shape(snapshot: &MediaSnapshotInput) -> Option<TranscodeVideoShape> {
+/// The result is only checked for 4:2:0 so far, so any other layout is refused (ADR 0169). The
+/// filter that finds the fields of a film knows only 8 bits.
+fn deinterlace_shape(
+    snapshot: &MediaSnapshotInput,
+    mode: voom_core::DeinterlaceMode,
+) -> Option<TranscodeVideoShape> {
     let Some(pixel_format) = video_stream_field(snapshot, "pixel_format") else {
         return Some(TranscodeVideoShape::InsufficientFacts(
             "snapshot video pixel_format is unknown".to_owned(),
@@ -381,6 +413,12 @@ fn deinterlace_shape(snapshot: &MediaSnapshotInput) -> Option<TranscodeVideoShap
     let is_420 = ["yuv420p", "yuvj420p", "nv12", "p010"]
         .iter()
         .any(|prefix| pixel_format.starts_with(prefix));
+    let is_8_bit = voom_core::pixel_format_bit_depth(pixel_format) == Some(8);
+    if mode.is_film() && !(is_420 && is_8_bit) {
+        return Some(TranscodeVideoShape::UnsupportedShape(format!(
+            "`deinterlace: film` cannot use `{pixel_format}` video; only 8-bit 4:2:0 video"
+        )));
+    }
     (!is_420).then(|| {
         TranscodeVideoShape::UnsupportedShape(format!(
             "interlaced `{pixel_format}` video cannot be deinterlaced yet; only 4:2:0 video can"
@@ -727,8 +765,10 @@ fn transcode_video_notes(
     if let Some(target) = &resolved.quality_target {
         notes.extend(target.parts());
     }
-    if !resolved.deinterlace.is_off() {
-        notes.push("deinterlace=bwdif".to_owned());
+    match resolved.deinterlace {
+        voom_core::DeinterlaceMode::Off => {}
+        voom_core::DeinterlaceMode::Auto => notes.push("deinterlace=bwdif".to_owned()),
+        voom_core::DeinterlaceMode::Film => notes.push("deinterlace=film".to_owned()),
     }
     notes.extend(resolved.tuning.parts());
     notes.extend(resolved.encoder_options.parts());

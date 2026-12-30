@@ -11,6 +11,7 @@ use voom_core::QualityMetric;
 use voom_worker_protocol::{MediaTool, QualityScores, Score, ToolRunPurpose};
 
 use super::super::args::KEEP_FILTERS;
+use super::super::film;
 use super::super::probe::probe_input;
 use super::super::process::{classify_process_failure, recorded_output, run_ffmpeg_command};
 use super::super::{FfmpegConfig, FfmpegError};
@@ -34,6 +35,8 @@ pub(super) struct Scoring {
     pub(super) metric: QualityMetric,
     /// What the job does to the picture before it encodes it.
     pub(super) source_filters: Option<String>,
+    /// Whether these filters rebuild film.
+    pub(super) film: bool,
     pub(super) pixel_format: String,
     pub(super) threads: usize,
     pub(super) model: &'static str,
@@ -129,7 +132,7 @@ impl Scoring {
         .map_err(|err| failed(&err))?
         .map_err(|err| failed(&err))?;
         check_picture(&output)?;
-        check_frames(&output, scores.len(), 1, false)?;
+        check_frames(&output, scores.len(), 1, self.film, false)?;
         Ok(scores)
     }
 
@@ -384,12 +387,15 @@ fn rotation_changes(frames: &[u8]) -> Result<bool, FfmpegError> {
 /// The filters repeat the last frame of the shorter video without a word. `scored` frames were
 /// compared, each `every` frames apart. Returns the number of frames of the new video.
 ///
+/// With `film`, the frames of the original are those that its filters made (ADR 0191).
+///
 /// With `same_length`, both videos must have the same number: when a conversion left out or doubled
 /// frames, those after them have other positions.
 pub(super) fn check_frames(
     output: &Output,
     scored: usize,
     every: usize,
+    film: bool,
     same_length: bool,
 ) -> Result<usize, FfmpegError> {
     let log = String::from_utf8_lossy(&output.stderr);
@@ -402,7 +408,12 @@ pub(super) fn check_frames(
             })
             .max()
     };
-    let (Some(new), Some(old)) = (decoded("Input stream #0:"), decoded("Input stream #1:")) else {
+    let old = if film {
+        film::pictures_made(&log)
+    } else {
+        decoded("Input stream #1:")
+    };
+    let (Some(new), Some(old)) = (decoded("Input stream #0:"), old) else {
         return Err(failed(&"FFmpeg did not report how many frames it decoded"));
     };
     // `old` also counts frames ahead of the start of a sample.

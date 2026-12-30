@@ -39,6 +39,8 @@ SCORER = {
 def score(request, progress):
     scores, times, frames = compare(request, progress)
     new, old = frames["0"], frames["1"]
+    if request["changes"]["deinterlace"] == "film":
+        old = frames["spread"] - frames["spread"] // 5
     if new != old or new != len(scores):
         # Another scorer of this worker could still have scores, so this is not an error of the job.
         return not_scored(f"pictures are compared one by one, but the files have {new} and {old}")
@@ -61,7 +63,7 @@ def compare(request, progress):
     command += ["-i", "file:" + request["converted_path"], "-i", "file:" + request["original_path"]]
     command += ["-filter_complex", graph(request["changes"])]
     command += ["-fps_mode", "passthrough", "-f", "null", "-"]
-    scores, times, frames = [], [], {"0": 0, "1": 0}
+    scores, times, frames = [], [], {"0": 0, "1": 0, "spread": 0}
     time = None
 
     def on_output(line):
@@ -80,6 +82,9 @@ def compare(request, progress):
         if found:
             file = found[1].decode()
             frames[file] = max(frames[file], int(found[2]))
+        found = re.search(rb" frames in, (\d+) frames out;", line)
+        if found:
+            frames["spread"] = max(frames["spread"], int(found[1]))
 
     def tell():
         progress(f"{len(scores)} pictures compared")
@@ -91,8 +96,13 @@ def compare(request, progress):
 def graph(changes):
     """Does to the original what the conversion did on purpose, and compares picture by picture."""
     filters = []
-    if changes["deinterlaced"]:
+    if changes["deinterlace"] == "auto":
         filters.append("bwdif=mode=send_frame:deint=interlaced")
+    if changes["deinterlace"] == "film":
+        # Five frames of the original have four pictures of the film. See docs/quality-scorers.md.
+        filters.append("setpts=PTS-STARTPTS+0.008/TB,fps=30000/1001:round=down")
+        filters.append("fieldmatch=order=auto:combmatch=full")
+        filters.append("bwdif=mode=send_frame:deint=interlaced,decimate")
     if changes["new_size"]:
         filters.append("scale={width}:{height}".format(**changes["new_size"]))
     same = "settb=1/25,setpts=N,format=yuv420p10le"

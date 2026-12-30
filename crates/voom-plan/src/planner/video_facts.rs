@@ -26,6 +26,13 @@ impl Ratio {
         }
     }
 
+    /// Whether this is 29.97 frames per second. Files state it in slightly different ways.
+    pub(super) fn is_ntsc_video(&self) -> bool {
+        let rate = self.numerator.saturating_mul(1000);
+        let at = |thousandths: u128| self.denominator.saturating_mul(thousandths);
+        (at(29_960)..=at(29_980)).contains(&rate)
+    }
+
     /// Parses `12.5`; the policy compiler bounds the number of digits.
     pub(super) fn from_decimal(text: &str) -> Option<Self> {
         let (whole, fraction) = text.split_once('.')?;

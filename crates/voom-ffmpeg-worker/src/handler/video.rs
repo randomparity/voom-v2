@@ -1,11 +1,11 @@
 use crate::ffmpeg::{
-    FfmpegConfig, FfmpegError, InputProbe, OutputProbe, convert_to_target, probe_input,
+    FfmpegConfig, FfmpegError, InputProbe, OutputProbe, convert_to_target, film, probe_input,
     run_ffmpeg_transcode,
 };
 use crate::observe::observe_file_facts;
 use std::path::{Path, PathBuf};
 use voom_worker_protocol::{
-    KeptOriginal, ObservedFileFacts, OriginalKeptReason, OverSizeLimit, QualityReport,
+    FilmCheck, KeptOriginal, ObservedFileFacts, OriginalKeptReason, OverSizeLimit, QualityReport,
     TranscodeVideoExpectedFacts, TranscodeVideoRequest, TranscodeVideoResult, TranscodedVideo,
 };
 
@@ -69,7 +69,11 @@ pub async fn handle_transcode_video(
     }
     validate_video_hardware_binding(request, config, &input_probe)?;
 
-    let (converted, quality) = convert(config, request, &input_probe, input_pre.size_bytes)
+    let Conversion {
+        result: converted,
+        quality,
+        film,
+    } = convert(config, request, &input_probe, input_pre.size_bytes)
         .await
         .map_err(TranscodeVideoError::from)?;
     let input_post = observe_unchanged_input(&input_path, &input_pre).await?;
@@ -103,29 +107,60 @@ pub async fn handle_transcode_video(
         output_height: probe.height,
         output_pixel_format: probe.pixel_format,
         quality,
+        film,
         hardware_assignment: request.hardware_assignment.clone(),
         copied_video: request.copy_video,
     }))
 }
 
-/// Makes the new file, or says why the original stays.
+struct Conversion {
+    /// The new file, or why the original stays.
+    result: Result<OutputProbe, OriginalKeptReason>,
+    quality: Option<QualityReport>,
+    film: Option<FilmCheck>,
+}
+
+/// Makes the new file, unless it has to be made from film and there is none.
 async fn convert(
     config: &FfmpegConfig,
     request: &TranscodeVideoRequest,
     input: &InputProbe,
     source_bytes: u64,
-) -> Result<
-    (
-        Result<OutputProbe, OriginalKeptReason>,
-        Option<QualityReport>,
-    ),
-    FfmpegError,
-> {
+) -> Result<Conversion, FfmpegError> {
+    if request.copy_video || !request.profile.deinterlace.is_film() {
+        return encode(config, request, input, source_bytes).await;
+    }
+    let found = film::check(config, Path::new(&request.input.path), input).await?;
+    if !found.is_film() {
+        return Ok(Conversion {
+            result: Err(OriginalKeptReason::NotFilm(found)),
+            quality: None,
+            film: None,
+        });
+    }
+    let conversion = encode(config, request, &film::rebuilt(input), source_bytes).await?;
+    Ok(Conversion {
+        film: Some(found),
+        ..conversion
+    })
+}
+
+/// Makes the new file, or says why the original stays.
+async fn encode(
+    config: &FfmpegConfig,
+    request: &TranscodeVideoRequest,
+    input: &InputProbe,
+    source_bytes: u64,
+) -> Result<Conversion, FfmpegError> {
     if let Some(target) = request.profile.quality_target
         && !request.copy_video
     {
         let outcome = convert_to_target(config, request, target, input, source_bytes).await?;
-        return Ok((outcome.result, Some(outcome.report)));
+        return Ok(Conversion {
+            result: outcome.result,
+            quality: Some(outcome.report),
+            film: None,
+        });
     }
     let probe = run_ffmpeg_transcode(config, request, input.into()).await?;
     let output = tokio::fs::metadata(&request.output.path)
@@ -135,7 +170,11 @@ async fn convert(
         Some(over) => Err(OriginalKeptReason::OverSizeLimit(over)),
         None => Ok(probe),
     };
-    Ok((result, None))
+    Ok(Conversion {
+        result,
+        quality: None,
+        film: None,
+    })
 }
 
 /// The source must still have the codec and pixel format that the plan was made for.

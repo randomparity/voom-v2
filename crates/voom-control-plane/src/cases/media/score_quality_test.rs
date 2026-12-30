@@ -265,7 +265,7 @@ async fn the_worker_is_told_what_the_conversion_changed_on_purpose() {
         request(&cp, &[]).await.unwrap();
         tickets(&cp).await.pop().unwrap().1["changes"].clone()
     };
-    let unchanged = json!({"deinterlaced": false, "new_size": null});
+    let unchanged = json!({"deinterlace": "off", "new_size": null});
     // It was not encoded to be progressive.
     video(&cp, 1, 480, json!(true)).await;
     assert_eq!(sent().await, unchanged);
@@ -275,7 +275,7 @@ async fn the_worker_is_told_what_the_conversion_changed_on_purpose() {
     }
     video(&cp, 2, 480, json!(false)).await;
     run(&cp, encode).await;
-    assert_eq!(sent().await["deinterlaced"], true);
+    assert_eq!(sent().await["deinterlace"], "auto");
     // A second encode has nothing left to do, but the original is still interlaced.
     run(
         &cp,
@@ -290,13 +290,21 @@ async fn the_worker_is_told_what_the_conversion_changed_on_purpose() {
         "UPDATE workflow_file_phase_summaries SET ticket_ids = '[90, 1000]'",
     )
     .await;
-    assert_eq!(sent().await["deinterlaced"], true);
+    assert_eq!(sent().await["deinterlace"], "auto");
     video(&cp, 1, 480, json!(false)).await;
     assert_eq!(sent().await, unchanged);
     // Older scans did not say it, and `auto` treats such a video.
     video(&cp, 1, 960, Value::Null).await;
-    let both = json!({"deinterlaced": true, "new_size": {"width": 720, "height": 480}});
+    let both = json!({"deinterlace": "auto", "new_size": {"width": 720, "height": 480}});
     assert_eq!(sent().await, both);
+    // Film is often marked wrongly, so the mark says nothing about it.
+    run(
+        &cp,
+        "UPDATE tickets SET payload = replace(payload, 'auto', 'film') WHERE id = 90",
+    )
+    .await;
+    video(&cp, 1, 480, json!(false)).await;
+    assert_eq!(sent().await["deinterlace"], "film");
 }
 
 #[tokio::test]

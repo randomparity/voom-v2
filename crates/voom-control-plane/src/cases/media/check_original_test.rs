@@ -96,6 +96,43 @@ async fn either_file_leads_to_the_same_check() {
     }
 }
 
+/// A rebuilt film has fewer frames than its original, on purpose.
+#[tokio::test]
+async fn the_check_is_told_that_the_pictures_of_a_film_were_rebuilt() {
+    let (cp, _tmp) = cp().await;
+    converted_file(&cp).await;
+    checking_worker(&cp).await;
+    for sql in crate::cases::media::original_swaps::tests::CONVERSION {
+        run(&cp, sql).await;
+    }
+    run(
+        &cp,
+        "INSERT INTO tickets (id, kind, state, priority, payload, result, max_attempts, \
+             next_eligible_at, created_at, state_changed_at) \
+         VALUES (90, 'synthetic.workflow.operation.transcode_video', 'succeeded', 0, \
+             '{\"rendered_payload\": {\"resolved_profile\": {\"deinterlace\": \"auto\"}}}', \
+             '{\"status\": \"transcoded\"}', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
+             '2026-01-01T00:00:00Z')",
+    )
+    .await;
+
+    for (sql, rebuilt) in [
+        ("SELECT 1", false),
+        (
+            "UPDATE tickets SET payload = replace(payload, 'auto', 'film') WHERE id = 90",
+            true,
+        ),
+    ] {
+        run(&cp, sql).await;
+        let requested = cp.request_original_check("/synthetic-1.mkv", None).await;
+        let record = requested.unwrap().record;
+        let ticket = cp.tickets().get(TicketId(record)).await.unwrap().unwrap();
+        let dispatch = &ticket.payload["rendered_payload"]["media_dispatch"];
+        assert_eq!(dispatch["film_rebuilt"], rebuilt, "{dispatch}");
+        finish(&cp, record, "failed", None).await;
+    }
+}
+
 #[tokio::test]
 async fn of_several_finished_files_the_named_or_the_newest_is_checked() {
     let (cp, _tmp) = cp().await;

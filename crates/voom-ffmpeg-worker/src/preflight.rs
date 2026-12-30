@@ -27,7 +27,9 @@ use voom_worker_protocol::startup::{FFMPEG_PROFILE_ENV, FFPROBE_PROFILE_ENV, Med
 use nvidia::validate_nvidia_uuid;
 use vaapi::{VAAPI_HEVC_ENCODER, vaapi_config_from_env_values};
 
-use crate::ffmpeg::{BANDING_TEST_GRAPH, BuiltInScorer, available_scorers, quality_test_graphs};
+use crate::ffmpeg::{
+    BANDING_TEST_GRAPH, BuiltInScorer, available_scorers, film, quality_test_graphs,
+};
 
 use process::{
     PROBE_TIMEOUT, command_text, first_output_line, note_ffmpeg_version, parse_token,
@@ -62,6 +64,7 @@ pub struct FfmpegPreflight {
     pub pcm_wavex: bool,
     pub audio_duration: bool,
     pub deinterlace_filter: bool,
+    pub missing_film_filters: Vec<&'static str>,
     /// The metrics with which this build scored a test picture.
     pub quality_metrics: Vec<QualityMetric>,
     /// The scorers for finished files with which this build scored a test picture.
@@ -362,6 +365,7 @@ fn preflight_with_timeouts(
         ffmpeg_profile,
     )?;
     let deinterlace_filter = has_deinterlace_filter(filters.as_deref());
+    let missing_film_filters = missing_film_filters(filters.as_deref());
     let (quality_metrics, scorers) = proven_quality(filters.as_deref(), &ffmpeg);
     let muxers = command_text("ffmpeg -hide_banner -muxers", ffmpeg(&["-muxers"]))?;
     let matroska_muxer = parse_token(&muxers, "matroska").ok_or_else(|| {
@@ -393,6 +397,7 @@ fn preflight_with_timeouts(
         pcm_wavex,
         audio_duration,
         deinterlace_filter,
+        missing_film_filters,
         quality_metrics,
         scorers,
         matroska_muxer,
@@ -439,6 +444,25 @@ fn has_deinterlace_filter(filters: Option<&str>) -> bool {
         );
     }
     found
+}
+
+#[expect(
+    clippy::print_stderr,
+    reason = "a worker reports at startup what its FFmpeg cannot do"
+)]
+fn missing_film_filters(filters: Option<&str>) -> Vec<&'static str> {
+    let found = |name| filters.is_some_and(|text| parse_token(text, name).is_some());
+    let missing: Vec<_> = film::FILTERS
+        .into_iter()
+        .filter(|name| !found(name))
+        .collect();
+    if !missing.is_empty() {
+        eprintln!(
+            "ffmpeg does not list these filters: {}; this worker refuses jobs that rebuild film",
+            missing.join(", ")
+        );
+    }
+    missing
 }
 
 /// Scores a short test picture with each metric and scorer, at the same time, because the worker

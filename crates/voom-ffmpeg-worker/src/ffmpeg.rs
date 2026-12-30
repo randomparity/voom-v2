@@ -6,6 +6,7 @@ mod audio_verify;
 pub(crate) mod content;
 mod copied_audio;
 pub(crate) mod cover_art;
+pub(crate) mod film;
 mod frozen;
 mod options;
 mod probe;
@@ -135,6 +136,7 @@ pub struct FfmpegConfig {
     pcm_wavex: bool,
     audio_duration: bool,
     deinterlace_filter: bool,
+    missing_film_filters: Vec<&'static str>,
     pub(crate) ffprobe_version: Option<String>,
     pub(crate) tool_runs: ToolRunRecorder,
     pub(crate) progress: Progress,
@@ -169,6 +171,7 @@ impl FfmpegConfig {
             pcm_wavex: false,
             audio_duration: false,
             deinterlace_filter: false,
+            missing_film_filters: film::FILTERS.to_vec(),
             ffprobe_version: None,
             tool_runs: ToolRunRecorder::default(),
             progress: Progress::default(),
@@ -279,6 +282,19 @@ impl FfmpegConfig {
     #[must_use]
     pub const fn has_deinterlace_filter(&self) -> bool {
         self.deinterlace_filter
+    }
+
+    /// Records which filters for the pictures of a film the build lacks.
+    #[must_use]
+    pub fn with_missing_film_filters(mut self, missing: Vec<&'static str>) -> Self {
+        self.missing_film_filters = missing;
+        self
+    }
+
+    /// The filters for the pictures of a film that this build lacks.
+    #[must_use]
+    pub fn missing_film_filters(&self) -> &[&'static str] {
+        &self.missing_film_filters
     }
 
     /// Restricts the config to the quality metrics that this build proved.

@@ -54,12 +54,12 @@ fn log(new: usize, old: usize) -> Output {
 
 #[test]
 fn both_videos_must_have_the_same_number_of_frames() {
-    assert!(check_frames(&log(96, 96), 96, 1, false).is_ok());
+    assert!(check_frames(&log(96, 96), 96, 1, false, false).is_ok());
     // A sample starts between two key frames, so more frames of the source are decoded.
-    assert!(check_frames(&log(96, 130), 96, 1, false).is_ok());
+    assert!(check_frames(&log(96, 130), 96, 1, false, false).is_ok());
     for (new, old, scored) in [(194, 336, 336), (100, 50, 100), (0, 0, 0), (96, 96, 95)] {
         assert!(
-            check_frames(&log(new, old), scored, 1, false).is_err(),
+            check_frames(&log(new, old), scored, 1, false, false).is_err(),
             "{new} {old}"
         );
     }
@@ -67,7 +67,7 @@ fn both_videos_must_have_the_same_number_of_frames() {
         stderr: Vec::new(),
         ..log(1, 1)
     };
-    assert!(check_frames(&silent, 1, 1, false).is_err());
+    assert!(check_frames(&silent, 1, 1, false, false).is_err());
 }
 
 #[test]
@@ -164,6 +164,7 @@ fn a_short_last_scene_and_a_short_video_do_not_count_wrongly() {
 #[test]
 fn the_source_gets_the_filters_of_the_encode_and_both_the_same_format() {
     let scoring = Scoring {
+        film: false,
         metric: QualityMetric::Vmaf,
         source_filters: Some("bwdif=mode=send_frame".to_owned()),
         pixel_format: "yuv420p10le".to_owned(),
@@ -178,6 +179,7 @@ fn the_source_gets_the_filters_of_the_encode_and_both_the_same_format() {
     );
     assert_eq!(scoring.model_name().as_deref(), Some("vmaf_4k_v0.6.1"));
     let scoring = Scoring {
+        film: false,
         metric: QualityMetric::Xpsnr,
         source_filters: None,
         ..scoring
@@ -228,6 +230,7 @@ async fn scores_with_stub(
     let mut config = FfmpegConfig::new(ffmpeg, "ffprobe".into(), "test".to_owned(), timeout);
     config.tool_runs = recorder;
     let scoring = Scoring {
+        film: false,
         metric: QualityMetric::Vmaf,
         source_filters: None,
         pixel_format: "yuv420p".to_owned(),

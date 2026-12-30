@@ -14,6 +14,7 @@ use std::time::Duration;
 use clap::Parser;
 use voom_conformance::Harness;
 use voom_conformance::scorer_suite::{LONGEST_SILENCE, ScoredFiles, run};
+use voom_core::DeinterlaceMode;
 use voom_worker_protocol::{PARALLEL_JOBS_ENV, PictureChanges, PictureSize};
 
 /// Checks a program that scores quality for VOOM. Exits with 0 if it passed all checks, 2 if it
@@ -26,9 +27,9 @@ struct Args {
     /// The same video after a conversion.
     #[arg(long)]
     converted: PathBuf,
-    /// The conversion deinterlaced the video.
-    #[arg(long)]
-    deinterlaced: bool,
+    /// How the conversion deinterlaced the video: `auto` or `film`.
+    #[arg(long, default_value = "off", value_parser = DeinterlaceMode::parse)]
+    deinterlace: DeinterlaceMode,
     /// The conversion changed the size of the picture to this one.
     #[arg(long, value_name = "WIDTHxHEIGHT", value_parser = size)]
     new_size: Option<PictureSize>,
@@ -82,7 +83,7 @@ async fn main() -> ExitCode {
         converted: args.converted,
         original: args.original,
         changes: PictureChanges {
-            deinterlaced: args.deinterlaced,
+            deinterlace: args.deinterlace,
             new_size: args.new_size,
         },
     };

@@ -52,6 +52,8 @@ pub enum ToolRunPurpose {
     SettingsCheck,
     /// `FFmpeg` encodes a sample of the video to find the setting for a quality target.
     Sample,
+    /// `FFmpeg` looks for the repeated frames of film (ADR 0191).
+    FilmCheck,
     /// `FFmpeg` compares an encode with its source.
     Score,
     /// `FFmpeg` reads a finished file or its original to the end (ADR 0183).
@@ -75,6 +77,7 @@ impl ToolRunPurpose {
             Self::StartupCheck => "startup_check",
             Self::SettingsCheck => "settings_check",
             Self::Sample => "sample",
+            Self::FilmCheck => "film_check",
             Self::Score => "score",
             Self::Check => "check",
             Self::Pictures => "pictures",
