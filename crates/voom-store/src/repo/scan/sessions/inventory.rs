@@ -233,6 +233,9 @@ async fn validate_publication(
         .await
         .map_err(|e| VoomError::database_context("inventory publication", e))?;
     let session = super::row_to_mutation_session(&source)?;
+    if id != latest {
+        super::requests::check_evidence_binding(tx, &session).await?;
+    }
     let batch = validate_prior_batch(&source, &session)?;
     let observed = super::decode_observation_row(&source).map_err(|_| invalid_publication())?;
     // Prior full batches processed only at completion predate this index.
@@ -292,7 +295,7 @@ async fn validate_publication(
     Ok(())
 }
 
-async fn inventory_source(
+async fn evidence_session(
     tx: &mut StoreTx<'_>,
     id: ScanSessionId,
 ) -> Result<ScanSession, VoomError> {
@@ -320,7 +323,7 @@ async fn validate_selected_proof(
             Ok(())
         };
     };
-    let revision = inventory_source(tx, pin.inventory_session_id).await?;
+    let revision = evidence_session(tx, pin.inventory_session_id).await?;
     if revision.id >= session.id
         || revision.storage_root_id != session.storage_root_id
         || revision.owner_node_id != session.owner_node_id
@@ -382,7 +385,7 @@ async fn check_inheritance(
     let mut certain = true;
     let mut after = source.id;
     let sql = proof_sql(
-            "SELECT s.id AS incoming_ordinal,s.scope AS walk_scope,s.status AS walk_status,o.*,
+            "SELECT s.id AS incoming_ordinal,o.*,
                 CASE WHEN s.scoped_lease_id IS NOT NULL AND s.status='succeeded' THEN s.id END AS grouped_source,
                 s.scoped_lease_id AS binding,l.id AS bound_lease,g.session_id AS walk_group,
                 prev.scoped_lease_id AS prior_binding,pl.id AS prior_lease,
@@ -417,14 +420,11 @@ async fn check_inheritance(
         for row in rows {
             after = ScanSessionId(checked_u64(&row, "incoming_ordinal")?);
             validate_walk_groups(&row)?;
+            let inherited = evidence_session(tx, after).await?;
+            super::requests::check_evidence_binding(tx, &inherited).await?;
             if super::optional_scan_session_id(&row, "scan_session_id")?.is_none() {
-                if voom_core::ScanSessionStatus::parse_database(
-                    "walk status",
-                    string_column(&row, "walk_status")?,
-                )? == voom_core::ScanSessionStatus::Succeeded
-                {
-                    if string_column(&row, "walk_scope")? == "inventory"
-                        || checked_u64(&row, "retired")? != 0
+                if inherited.status == voom_core::ScanSessionStatus::Succeeded {
+                    if inherited.scope == ScanScope::Inventory || checked_u64(&row, "retired")? != 0
                     {
                         return Ok((false, true));
                     }
@@ -432,7 +432,14 @@ async fn check_inheritance(
                 }
                 continue;
             }
-            let inherited = super::row_to_mutation_session(&row)?;
+            // Later predecessors have already passed through this ordered walk.
+            if super::optional_scan_session_id(&row, "grouped_source")?.is_some()
+                && let Some(prior) = super::optional_scan_session_id(&row, "previous_group")?
+                && prior < source.id
+            {
+                let previous = evidence_session(tx, prior).await?;
+                super::requests::check_evidence_binding(tx, &previous).await?;
+            }
             validate_prior_batch(&row, &inherited)?;
             let sighting =
                 super::decode_observation_row(&row).map_err(|_| invalid_publication())?;
@@ -475,6 +482,8 @@ async fn entry(
             "inventory sighting contradicts later history",
         ));
     }
+    let last = evidence_session(tx, last_session_id).await?;
+    super::requests::check_evidence_binding(tx, &last).await?;
     validate_publication(tx, row, missing, verified_at, boundary).await?;
     let verified_at = verified_at.map(iso8601).transpose()?;
     let epoch = checked_u64(row, "observed_epoch")?;
@@ -522,7 +531,13 @@ async fn entry(
     // Selection can queue without admission. Validate the usable group
     // and any previous assignment before the caller can commit a request.
     if let Some(id) = membership_session_id {
-        let inventory = inventory_source(tx, id).await?;
+        let inventory = if id == last_session_id {
+            last
+        } else {
+            let revision = evidence_session(tx, id).await?;
+            super::requests::check_evidence_binding(tx, &revision).await?;
+            revision
+        };
         if inventory.storage_root_id != root
             || inventory.root_epoch != epoch
             || inventory.scope != ScanScope::Inventory

@@ -4372,8 +4372,18 @@ mod batch_publication {
         names: &[&str],
         groups: Vec<voom_core::InventoryGroup>,
     ) -> ScanSessionId {
-        let cp = &fixture.cp;
         let (id, lease) = start_reinventory(fixture).await;
+        finish_inventory(fixture, id, lease, names, groups).await
+    }
+
+    async fn finish_inventory(
+        fixture: &Fixture,
+        id: ScanSessionId,
+        lease: Lease,
+        names: &[&str],
+        groups: Vec<voom_core::InventoryGroup>,
+    ) -> ScanSessionId {
+        let cp = &fixture.cp;
         let sightings = names
             .iter()
             .map(|name| {
@@ -4891,6 +4901,123 @@ mod batch_publication {
         assert_eq!(before, after);
     }
 
+    async fn redirect_owner(f: &Fixture, id: ScanSessionId) {
+        // A valid incarnation of the wrong node still satisfies both foreign keys.
+        let other = seed_other_scan_incarnation(&f.cp).await;
+        sqlx::query(
+            "UPDATE scan_sessions SET owner_incarnation_id=?1,
+            owner_node_id=(SELECT node_id FROM node_incarnations WHERE incarnation_id=?1)
+            WHERE id=?2",
+        )
+        .bind(other)
+        .bind(i64::try_from(id.0).unwrap())
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn inventory_authority_rejects_another_owner_before_queueing() {
+        let f = fixture().await;
+        let revision = publish_inventory(&f, &["a", "b"], vec![]).await;
+        let entries = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        select_entry(&f, entries[1].id).await;
+        redirect_owner(&f, revision).await;
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_authority_rejects_another_owner_in_retained_proof() {
+        for direct in [true, false] {
+            let f = fixture().await;
+            whole_scan(&f, vec![seen("a.mkv", 'a', Some("film"))]).await;
+            let source = f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].last_session_id;
+            let middle = publish_inventory(&f, &["a"], vec![]).await;
+            publish_inventory(&f, &["a"], vec![]).await;
+            assert!(
+                f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
+                    .verified_at
+                    .is_some()
+            );
+            redirect_owner(&f, if direct { source } else { middle }).await;
+            reject_bad_proof(&f).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_authority_accepts_the_same_owner_at_a_later_root_epoch() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        verify_keyed_group(&f).await;
+        let cp = &f.cp;
+        let page = cp.inventory_page(f.root_id, None, 1).await.unwrap();
+        assert!(page[0].verified_at.is_some());
+        let id = page[0].id;
+        sqlx::query("UPDATE library_roots SET root_epoch=root_epoch+1 WHERE id=?")
+            .bind(i64::try_from(f.root_id.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let stale = cp.inventory_page(f.root_id, None, 1).await.unwrap();
+        assert!(stale[0].stale_root && stale[0].verified_at.is_none());
+        assert!(matches!(
+            cp.request_inventory_verification(id, 30).await,
+            Err(voom_core::VoomError::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn inventory_authority_checks_the_direct_attempt_ticket() {
+        let f = fixture().await;
+        let original = publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        let selected = verify_keyed_group(&f).await;
+        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        // The pin still agrees with its own lease, but the request now names another ticket.
+        sqlx::query("UPDATE scan_request_attempts SET ticket_id=(
+            SELECT l.ticket_id FROM leases l JOIN scan_sessions s ON s.scoped_lease_id=l.id WHERE s.id=?)
+            WHERE session_id=?").bind(i64::try_from(original.0).unwrap()).bind(i64::try_from(selected.0).unwrap())
+            .execute(f.cp.pool_for_test()).await.unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_authority_checks_the_ticket_of_a_middle_lease() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        let (first, lease) = select_group(&f).await;
+        // Queue the middle inventory to give it an independent request and attempt.
+        let ScanRunOutcome::Queued(walk) = cp.request_inventory(f.root_id, 30).await.unwrap()
+        else {
+            panic!("inventory must wait for verification")
+        };
+        finish_keyed_verification(&f, first, lease).await;
+        cp.admit_waiting_scan(f.root_id, T0).await.unwrap();
+        let admitted = cp.scan_request(walk.request_id).await.unwrap();
+        let middle = admitted.scan_session_id.unwrap();
+        let lease =
+            acquire_scan_lease(&f, admitted.ticket_id.unwrap(), Duration::seconds(60)).await;
+        cp.start_scoped_scan_session(start_input(&f, middle, "middle"), Some(lease.id))
+            .await
+            .unwrap();
+        finish_inventory(&f, middle, lease, &["a"], vec![keyed_group()]).await;
+        let last = publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        assert!(
+            cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
+                .verified_at
+                .is_some()
+        );
+        assert!(cp.scan_request(walk.request_id).await.is_ok());
+        sqlx::query("UPDATE scan_sessions SET scoped_lease_id=(SELECT scoped_lease_id FROM scan_sessions WHERE id=?) WHERE id=?")
+            .bind(i64::try_from(last.0).unwrap()).bind(i64::try_from(middle.0).unwrap())
+            .execute(cp.pool_for_test()).await.unwrap();
+        assert!(matches!(
+            cp.scan_request(walk.request_id).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        reject_bad_proof(&f).await;
+    }
+
     #[tokio::test]
     async fn inventory_projection_selection_checks_members_before_queueing() {
         let f = fixture().await;
@@ -5081,8 +5208,16 @@ mod batch_publication {
     }
 
     async fn verify_keyed_group(f: &Fixture) -> ScanSessionId {
-        let cp = &f.cp;
         let (id, lease) = select_group(f).await;
+        finish_keyed_verification(f, id, lease).await
+    }
+
+    async fn finish_keyed_verification(
+        f: &Fixture,
+        id: ScanSessionId,
+        lease: Lease,
+    ) -> ScanSessionId {
+        let cp = &f.cp;
         cp.accept_scan_observation_batch(batch_of(
             f,
             id,

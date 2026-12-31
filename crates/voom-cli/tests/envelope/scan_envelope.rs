@@ -747,6 +747,16 @@ async fn inventory_verify_requires_completed_inventory_and_explains_recovery() {
     .fetch_one(&pool)
     .await
     .unwrap();
+    // The shared seeder temporarily borrows the root and restores its old
+    // owner. Keep this fixture with the node that actually published the
+    // full scan so that the conflict is about membership alone.
+    sqlx::query("UPDATE library_roots SET owner_node_id=(
+        SELECT s.owner_node_id FROM inventory_entries i JOIN scan_sessions s ON s.id=i.last_session_id
+        WHERE i.id=?1) WHERE id=(SELECT storage_root_id FROM inventory_entries WHERE id=?1)")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
     let id = u64::try_from(id).unwrap();
     for (target, code) in [
         (id, "CONFLICT"),

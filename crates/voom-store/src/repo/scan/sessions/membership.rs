@@ -720,6 +720,7 @@ impl HistoricalRevision {
         if inventory_binding(tx, &source).await?.is_none() {
             return Ok(None);
         }
+        super::requests::check_evidence_binding(tx, &source).await?;
         let group = historical_group_in_tx(tx, &source, path).await?;
         let digest = group_digest(source.id, &group)?;
         Ok(Some(Self {
