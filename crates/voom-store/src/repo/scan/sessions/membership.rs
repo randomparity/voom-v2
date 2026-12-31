@@ -602,6 +602,7 @@ impl Revision {
                 "WITH changes(id) AS MATERIALIZED (SELECT value FROM json_each(?2))
                  UPDATE inventory_entries SET membership_session_id=?1,
                   verified_at=CASE WHEN id NOT IN changes THEN verified_at END,
+                  verified_session_id=CASE WHEN id NOT IN changes THEN verified_session_id END,
                   withheld_location_id=CASE WHEN id IN changes THEN (
                     SELECT id FROM file_locations WHERE storage_root_id=inventory_entries.storage_root_id
                     AND provider_relative_locator=inventory_entries.provider_relative_locator

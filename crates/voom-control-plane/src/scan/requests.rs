@@ -225,8 +225,10 @@ impl ControlPlane {
             } else if let Some(mut limits) = limits
                 && !limits.paused
             {
-                self.select_page_in_tx(&mut tx, root, now).await?;
                 limits.at(clock)?;
+                if limits.foreground != 3 || !limits.searching() {
+                    self.select_page_in_tx(&mut tx, root, now).await?;
+                }
                 self.admit_priced_in_tx(&mut tx, &mut limits, now).await?;
             }
         }
@@ -249,18 +251,22 @@ impl ControlPlane {
                 let request = repo.request_in_tx(tx, id).await?;
                 self.recover_request_in_tx(tx, &request, now, Some(limits))
                     .await?;
-                remaining -= 1;
-                if remaining == 0
-                    || repo
-                        .active_for_root_in_tx(tx, limits.storage_root_id)
-                        .await?
-                        .is_some()
+                if repo
+                    .active_for_root_in_tx(tx, limits.storage_root_id)
+                    .await?
+                    .is_some()
                 {
                     return Ok(());
                 }
+                limits.advance(background, id);
+                remaining -= 1;
+                if remaining == 0 {
+                    return limits.save_search_in_tx(tx).await;
+                }
             }
         }
-        Ok(())
+        limits.reset();
+        limits.save_search_in_tx(tx).await
     }
 
     async fn recover_request_in_tx(
@@ -322,7 +328,7 @@ impl ControlPlane {
                 .verification_cost_in_tx(tx, r)
                 .await?;
             if price > u128::from(window.budget_bytes - window.used_bytes) {
-                return Repo::defer_price_in_tx(tx, id, price).await;
+                return Ok(());
             }
             u64::try_from(price).map_err(|_| VoomError::database("invalid reservation"))?
         } else {
@@ -343,6 +349,7 @@ impl ControlPlane {
         {
             Ok(_) => {
                 if let Some(window) = limits {
+                    window.reset();
                     window.used_bytes += price;
                     window.foreground = if r.background {
                         0

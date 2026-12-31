@@ -781,10 +781,12 @@ async fn inventory_verify_requires_completed_inventory_and_explains_recovery() {
                 .unwrap()
                 .contains("inventory list")
         );
-        sqlx::query("UPDATE inventory_entries SET missing=1, verified_at=NULL")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE inventory_entries SET missing=1, verified_at=NULL, verified_session_id=NULL",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
     }
     let active: i64 = sqlx::query_scalar("SELECT count(*) FROM scan_sessions WHERE scope='verify'")
         .fetch_one(&pool)

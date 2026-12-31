@@ -90,7 +90,10 @@ impl ControlPlane {
                     "resume can only raise the current budget, up to i64::MAX".into(),
                 ));
             }
-            limits.budget_bytes = cap;
+            if cap > limits.budget_bytes {
+                limits.reset();
+                limits.budget_bytes = cap;
+            }
         }
         limits.paused = paused;
         limits.save_in_tx(&mut tx).await?;

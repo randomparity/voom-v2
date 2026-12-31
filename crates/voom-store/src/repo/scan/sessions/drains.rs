@@ -42,9 +42,114 @@ pub struct VerificationLimits {
     pub used_bytes: u64,
     pub paused: bool,
     pub foreground: u32,
+    #[serde(skip)]
+    foreground_after: Option<ScanRequestId>,
+    #[serde(skip)]
+    background_after: Option<ScanRequestId>,
+    #[serde(skip)]
+    search_bytes: Option<u64>,
 }
 
 impl VerificationLimits {
+    #[must_use]
+    pub fn searching(&self) -> bool {
+        self.search_bytes.is_some()
+    }
+
+    pub fn reset(&mut self) {
+        self.foreground_after = None;
+        self.background_after = None;
+        self.search_bytes = None;
+    }
+
+    pub fn advance(&mut self, background: bool, id: ScanRequestId) {
+        if background {
+            self.background_after = Some(id);
+        } else {
+            self.foreground_after = Some(id);
+        }
+        self.search_bytes = Some(self.budget_bytes - self.used_bytes);
+    }
+
+    // Keep a receipt on each boundary request. A moved cursor must not
+    // silently give away a turn. Receipts never participate in pricing.
+    pub async fn save_search_in_tx(&self, tx: &mut StoreTx<'_>) -> Result<(), VoomError> {
+        let root = i64_from_u64(self.storage_root_id.0, "search root")?;
+        let id = |r: ScanRequestId| i64_from_u64(r.0, "search cursor");
+        let foreground = self.foreground_after.map(id).transpose()?;
+        let background = self.background_after.map(id).transpose()?;
+        let bytes = self
+            .search_bytes
+            .map(|v| i64_from_u64(v, "search capacity"))
+            .transpose()?;
+        sqlx::query(
+            "UPDATE scan_requests SET inspected_remaining=NULL
+            WHERE storage_root_id=? AND inspected_remaining IS NOT NULL",
+        )
+        .bind(root)
+        .execute(tx.raw_conn())
+        .await
+        .map_err(db)?;
+        if bytes.is_some() {
+            let written = sqlx::query(
+                "UPDATE scan_requests SET inspected_remaining=? WHERE storage_root_id=?
+                AND ((id=? AND background=0) OR (id=? AND background=1))",
+            )
+            .bind(bytes)
+            .bind(root)
+            .bind(foreground)
+            .bind(background)
+            .execute(tx.raw_conn())
+            .await
+            .map_err(db)?
+            .rows_affected();
+            if written != u64::from(foreground.is_some()) + u64::from(background.is_some()) {
+                return Err(invalid());
+            }
+        }
+        single(sqlx::query("UPDATE verification_limits SET foreground_after=?,background_after=?,search_bytes=?
+             WHERE storage_root_id=?")
+            .bind(foreground).bind(background).bind(bytes).bind(root)
+            .execute(tx.raw_conn()).await.map_err(db)?.rows_affected())
+    }
+
+    async fn validate_search(&self, tx: &mut StoreTx<'_>) -> Result<(), VoomError> {
+        let rows = sqlx::query(
+            "SELECT id,background,scope,inspected_remaining FROM scan_requests
+            WHERE storage_root_id=? AND inspected_remaining IS NOT NULL",
+        )
+        .bind(i64_from_u64(self.storage_root_id.0, "search root")?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(db)?;
+        let mut foreground = self.foreground_after;
+        let mut background = self.background_after;
+        if rows.is_empty() == self.searching()
+            || self.search_bytes.is_some_and(|v| v > self.budget_bytes)
+        {
+            return Err(invalid());
+        }
+        for row in rows {
+            let id = ScanRequestId(checked_u64(&row, "id")?);
+            let expected = if flag(&row, "background")? {
+                background.take()
+            } else {
+                foreground.take()
+            };
+            if id.0 == 0
+                || expected != Some(id)
+                || string_column(&row, "scope")? != "verify"
+                || self.search_bytes != Some(checked_u64(&row, "inspected_remaining")?)
+            {
+                return Err(invalid());
+            }
+        }
+        if foreground.is_some() || background.is_some() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     /// Preview a new window. Only an admission persists the new start.
     pub fn at(&mut self, now: OffsetDateTime) -> Result<(), VoomError> {
         if now - parse_iso8601(&self.window_start)?
@@ -53,10 +158,17 @@ impl VerificationLimits {
             self.window_start = iso8601(now)?;
             self.used_bytes = 0;
         }
+        if self
+            .search_bytes
+            .is_some_and(|v| v < self.budget_bytes - self.used_bytes)
+        {
+            self.reset();
+        }
         Ok(())
     }
 
     pub async fn save_in_tx(&self, tx: &mut StoreTx<'_>) -> Result<(), VoomError> {
+        self.save_search_in_tx(tx).await?;
         single(sqlx::query("UPDATE verification_limits SET budget_bytes=?,window_start=?,used_bytes=?,paused=?,foreground=? WHERE storage_root_id=?")
             .bind(i64_from_u64(self.budget_bytes,"budget")?).bind(&self.window_start)
             .bind(i64_from_u64(self.used_bytes,"reserved bytes")?).bind(self.paused)
@@ -123,6 +235,9 @@ impl Repo {
             used_bytes: checked_u64(&row, "used_bytes")?,
             paused: flag(&row, "paused")?,
             foreground: checked_u32(&row, "foreground")?,
+            foreground_after: optional_u64_column(&row, "foreground_after")?.map(ScanRequestId),
+            background_after: optional_u64_column(&row, "background_after")?.map(ScanRequestId),
+            search_bytes: optional_u64_column(&row, "search_bytes")?,
         };
         parse_iso8601(&limits.window_start)?;
         if checked_u64(&row, "linked_root")? != root.0
@@ -134,6 +249,7 @@ impl Repo {
         {
             return Err(invalid());
         }
+        limits.validate_search(tx).await?;
         Ok(Some(limits))
     }
 
@@ -358,6 +474,9 @@ impl Repo {
         request: &ScanRequest,
         background: bool,
     ) -> Result<(), VoomError> {
+        if request.background && !background {
+            Self::reset_search_in_tx(tx, request.storage_root_id).await?;
+        }
         single(sqlx::query("UPDATE scan_requests AS r SET background=?,
             included=included OR (EXISTS(SELECT 1 FROM inventory_drains d JOIN inventory_entries i ON i.id=r.entry_id
                 JOIN inventory_groups g ON g.session_id=d.inventory_id AND g.primary_locator=i.provider_relative_locator
@@ -377,29 +496,39 @@ impl Repo {
         background: bool,
         limit: u32,
     ) -> Result<Vec<ScanRequestId>, VoomError> {
-        let rows=sqlx::query("SELECT r.id FROM scan_requests r
-            LEFT JOIN scan_sessions s ON s.id=r.revision_id
-            LEFT JOIN library_roots l ON l.id=r.storage_root_id
-            WHERE r.storage_root_id=? AND r.background=? AND r.status IN ('waiting','retry') AND r.scope='verify'
-            AND (r.deferred_bytes IS NULL OR r.deferred_bytes BETWEEN 1 AND ?
-                OR s.root_epoch IS NOT l.root_epoch)
-            ORDER BY r.id LIMIT ?")
-            .bind(i64_from_u64(limits.storage_root_id.0,"root")?).bind(background)
-            .bind(i64_from_u64(limits.budget_bytes-limits.used_bytes,"remaining")?).bind(limit)
-            .fetch_all(tx.raw_conn()).await.map_err(db)?;
+        let after = if background {
+            limits.background_after
+        } else {
+            limits.foreground_after
+        };
+        let rows = sqlx::query(
+            "SELECT id FROM scan_requests
+            WHERE storage_root_id=? AND background=? AND status IN ('waiting','retry')
+            AND scope='verify' AND id>? ORDER BY id LIMIT ?",
+        )
+        .bind(i64_from_u64(limits.storage_root_id.0, "root")?)
+        .bind(background)
+        .bind(i64_from_u64(after.map_or(0, |id| id.0), "search cursor")?)
+        .bind(limit)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(db)?;
         rows.iter()
             .map(|row| checked_u64(row, "id").map(ScanRequestId))
             .collect()
     }
 
-    pub async fn defer_price_in_tx(
+    pub(super) async fn reset_search_in_tx(
         tx: &mut StoreTx<'_>,
-        id: ScanRequestId,
-        price: u128,
+        root: StorageRootId,
     ) -> Result<(), VoomError> {
-        single(sqlx::query("UPDATE scan_requests SET deferred_bytes=? WHERE id=? AND status IN ('waiting','retry')")
-            .bind(deferred_price(price)?).bind(i64_from_u64(id.0,"request")?)
-            .execute(tx.raw_conn()).await.map_err(db)?.rows_affected())
+        if let Some(mut limits) = Self::limits_in_tx(tx, root).await?
+            && limits.searching()
+        {
+            limits.reset();
+            limits.save_search_in_tx(tx).await?;
+        }
+        Ok(())
     }
 
     pub async fn verification_cost_in_tx(
@@ -417,15 +546,6 @@ impl Repo {
             .ok_or_else(invalid)?;
         logical_bytes(&membership::historical_group_in_tx(tx, &source, path).await?)
     }
-}
-
-// A zero-cost group never needs deferral. Reserve zero for prices that
-// exceed every representable cap, on both write and inspection.
-pub(super) fn deferred_price(price: u128) -> Result<i64, VoomError> {
-    if price == 0 {
-        return Err(invalid());
-    }
-    Ok(i64::try_from(price).unwrap_or(0))
 }
 
 pub(super) fn logical_bytes(group: &InventoryGroup) -> Result<u128, VoomError> {
@@ -459,6 +579,9 @@ impl VerificationLimits {
             used_bytes: 0,
             paused: false,
             foreground: 0,
+            foreground_after: None,
+            background_after: None,
+            search_bytes: None,
         })
     }
 }
@@ -595,7 +718,7 @@ impl Repo {
         .map_err(db)?;
         let mut items = Vec::new();
         for row in rows {
-            let entry = inventory::entry(&row)?;
+            let entry = inventory::entry(tx, &row).await?;
             let request = if let Some(id) = optional_u64_column(&row, "latest_request")? {
                 Some(self.request_in_tx(tx, ScanRequestId(id)).await?)
             } else {

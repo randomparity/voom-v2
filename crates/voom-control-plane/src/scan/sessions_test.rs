@@ -5129,45 +5129,252 @@ mod batch_publication {
         assert_eq!(session_count(cp).await, 1);
     }
     #[tokio::test]
-    async fn inventory_drain_admission_rejects_a_false_deferred_price() {
+    async fn inventory_drain_search_reprices_a_fitting_successor_behind_an_oversize_head() {
         let f = fixture().await;
         let cp = &f.cp;
-        let rev = publish_inventory(&f, &["a", "b"], vec![]).await;
+        let rev = publish_inventory(&f, &["a", "b", "c"], vec![inventory_group("a")]).await;
         cp.drain_inventory(f.root_id, rev, 3, 10).await.unwrap();
         cp.remote_recover(T0).await.unwrap();
-        let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        let entries = cp.inventory_page(f.root_id, None, 3).await.unwrap();
         let first = voom_core::ScanRequestId(
-            u64::try_from(request_state(&f, entries[0].id).await.0).unwrap(),
+            u64::try_from(request_state(&f, entries[1].id).await.0).unwrap(),
         );
         cp.cancel_scan_request(first).await.unwrap();
         cp.remote_recover(T0).await.unwrap();
-        let deferred = voom_core::ScanRequestId(
-            u64::try_from(request_state(&f, entries[1].id).await.0).unwrap(),
-        );
-        f.clock.advance(Duration::seconds(10));
+        let successor = request_state(&f, entries[2].id).await;
         for price in [4, 0] {
-            let changed = sqlx::query(
-                "UPDATE scan_requests SET deferred_bytes=? WHERE deferred_bytes IS NOT NULL",
-            )
-            .bind(price)
-            .execute(cp.pool_for_test())
-            .await
-            .unwrap();
-            assert_eq!(changed.rows_affected(), 1);
+            let error = sqlx::query("UPDATE scan_requests SET deferred_bytes=? WHERE id=?")
+                .bind(price)
+                .bind(successor.0)
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("no such column"), "{error}");
+        }
+        f.clock.advance(Duration::seconds(10));
+        cp.remote_recover(cp.clock().now()).await.unwrap();
+        assert_eq!(request_state(&f, entries[2].id).await.1, "admitted");
+        assert_eq!(request_state(&f, entries[0].id).await.1, "waiting");
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_search_checks_its_boundary_and_survives_short_windows() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let names: Vec<_> = (0..67).map(|i| format!("movie-{i:02}")).collect();
+        let refs: Vec<_> = names.iter().map(String::as_str).collect();
+        let groups = refs[..65].iter().map(|n| inventory_group(n)).collect();
+        let rev = publish_inventory(&f, &refs, groups).await;
+        cp.drain_inventory(f.root_id, rev, 3, 1).await.unwrap();
+        let entries = cp.inventory_page(f.root_id, None, 70).await.unwrap();
+        for entry in &entries {
+            drain_selection(&f, entry.id).await;
+        }
+        cp.remote_recover(T0).await.unwrap();
+        assert_eq!(session_count(cp).await, 1);
+        let cursor = request_state(&f, entries[31].id).await.0;
+        for (id, capacity) in [(cursor + 1, 3), (cursor + 34, 3), (cursor, 2)] {
+            sqlx::query("UPDATE verification_limits SET foreground_after=?,search_bytes=?")
+                .bind(id)
+                .bind(capacity)
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
             assert!(matches!(
-                cp.scan_request(deferred).await,
-                Err(voom_core::VoomError::Database { .. })
-            ));
-            assert!(matches!(
-                cp.remote_recover(cp.clock().now()).await,
+                cp.remote_recover(T0).await,
                 Err(voom_core::VoomError::Database { .. })
             ));
         }
+        sqlx::query("UPDATE verification_limits SET foreground_after=?,search_bytes=3")
+            .bind(cursor)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        cp.cancel_scan_request(voom_core::ScanRequestId(u64::try_from(cursor).unwrap()))
+            .await
+            .unwrap();
+        let reopened = reopen_drain(&f).await;
+        for expected in [1, 2] {
+            f.clock.advance(Duration::seconds(2));
+            reopened.remote_recover(cp.clock().now()).await.unwrap();
+            assert_eq!(session_count(cp).await, expected);
+        }
+        let (id, status, _) = request_state(&f, entries[65].id).await;
+        assert_eq!(status, "admitted");
+        cp.cancel_scan_request(voom_core::ScanRequestId(u64::try_from(id).unwrap()))
+            .await
+            .unwrap();
+        cp.remote_recover(cp.clock().now()).await.unwrap();
+        cp.pause_inventory(f.root_id, false, Some(7)).await.unwrap();
+        cp.remote_recover(cp.clock().now()).await.unwrap();
         assert_eq!(
-            session_count(cp).await,
-            2,
-            "the saved price cannot hide a fitting request or authorize a read"
+            request_state(&f, entries[0].id).await.1,
+            "admitted",
+            "more capacity must reopen the prefix"
         );
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_search_keeps_the_reserved_turn_across_ticks_and_promotion() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let names: Vec<_> = (0..71).map(|i| format!("movie-{i:02}")).collect();
+        let refs: Vec<_> = names.iter().map(String::as_str).collect();
+        let groups = refs[..65].iter().map(|n| inventory_group(n)).collect();
+        let rev = publish_inventory(&f, &refs, groups).await;
+        cp.drain_inventory(f.root_id, rev, 3, 1).await.unwrap();
+        let entries = cp.inventory_page(f.root_id, None, 80).await.unwrap();
+        for entry in &entries[67..] {
+            drain_selection(&f, entry.id).await;
+        }
+        for entry in &entries[67..70] {
+            cp.remote_recover(cp.clock().now()).await.unwrap();
+            let (id, status, _) = request_state(&f, entry.id).await;
+            assert_eq!(status, "admitted");
+            cp.cancel_scan_request(voom_core::ScanRequestId(u64::try_from(id).unwrap()))
+                .await
+                .unwrap();
+            f.clock.advance(Duration::seconds(1));
+        }
+        cp.remote_recover(cp.clock().now()).await.unwrap();
+        let promoted = drain_selection(&f, entries[65].id).await;
+        for _ in 0..3 {
+            f.clock.advance(Duration::seconds(1));
+            cp.remote_recover(cp.clock().now()).await.unwrap();
+        }
+        assert_eq!(request_state(&f, entries[66].id).await.1, "admitted");
+        assert_eq!(cp.scan_request(promoted).await.unwrap().attempts, 0);
+        assert_eq!(request_state(&f, entries[70].id).await.1, "waiting");
+    }
+
+    async fn reject_bad_proof(f: &Fixture) {
+        let cp = &f.cp;
+        assert!(matches!(
+            cp.inventory_listing(f.root_id, None, 32, None, None).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert!(matches!(
+            cp.inventory_coverage(f.root_id).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert!(matches!(
+            cp.remote_recover(T0).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        let progress: (i64, i64, i64) = sqlx::query_as(
+            "SELECT visited,used_bytes,(SELECT count(*) FROM scan_requests WHERE background=1)
+           FROM inventory_drains JOIN verification_limits USING(storage_root_id)",
+        )
+        .fetch_one(cp.pool_for_test())
+        .await
+        .unwrap();
+        assert_eq!(progress, (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_proof_does_not_accept_a_bare_timestamp() {
+        let f = fixture().await;
+        let rev = publish_inventory(&f, &["a", "b"], vec![]).await;
+        f.cp.drain_inventory(f.root_id, rev, 4, 10).await.unwrap();
+        sqlx::query("UPDATE inventory_entries SET verified_at='1970-01-01T00:00:00Z' WHERE provider_relative_locator='b.mkv'")
+            .execute(f.cp.pool_for_test()).await.unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_proof_detects_lost_selected_and_inherited_publications() {
+        for inherited in [false, true] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            let mut rev = publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+            let (id, lease) = select_group(&f).await;
+            cp.accept_scan_observation_batch(batch_of(
+                &f,
+                id,
+                0,
+                "one",
+                vec![with_sidecar(
+                    keyed("a.mkv", 'a', Some("film")),
+                    "a.srt",
+                    '5',
+                )],
+            ))
+            .await
+            .unwrap();
+            cp.complete_scan_session(complete_input(&f, id, "done", Some(0), 1))
+                .await
+                .unwrap();
+            cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+            if inherited {
+                rev = publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+            }
+            cp.drain_inventory(f.root_id, rev, 4, 10).await.unwrap();
+            assert_eq!(cp.inventory_coverage(f.root_id).await.unwrap().verified, 1);
+            // Correctly typed evidence still has to match its pinned file.
+            for inode in [3, 2] {
+                sqlx::query("UPDATE scan_observations SET evidence_json=json_set(evidence_json,'$.file_key.ino',?) WHERE scan_session_id=?")
+                    .bind(inode).bind(i64::try_from(id.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
+                if inode == 3 {
+                    reject_bad_proof(&f).await;
+                }
+            }
+            sqlx::query("UPDATE inventory_entries SET verified_at=NULL")
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            reject_bad_proof(&f).await;
+            // Pre-upgrade loss gives the migration no timestamp to backfill.
+            sqlx::query("UPDATE inventory_entries SET verified_session_id=NULL")
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            reject_bad_proof(&f).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_proof_separates_full_publication_from_reuse() {
+        for (size, time, expected) in [
+            (1, "1970-01-01T01:00:00+01:00", 1),
+            (2, "1970-01-01T00:00:00Z", 0),
+            (1, "1970-01-01T00:00:00.001Z", 0),
+        ] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            let mut file = seen("a.mkv", 'a', Some("movie"));
+            let proof = file.evidence.as_mut().unwrap();
+            proof.size_bytes = size;
+            proof.modified_at = time.into();
+            whole_scan(&f, vec![file]).await;
+            for n in [1, expected] {
+                assert_eq!(
+                    cp.inventory_listing(f.root_id, None, 32, None, Some("verified"))
+                        .await
+                        .unwrap()
+                        .len(),
+                    n
+                );
+                assert_eq!(
+                    cp.inventory_coverage(f.root_id).await.unwrap().verified,
+                    u64::try_from(n).unwrap()
+                );
+                publish_inventory(&f, &["a"], vec![]).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_proof_cannot_be_restored_across_an_omission() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
+        publish_inventory(&f, &["b"], vec![]).await;
+        let rev = publish_inventory(&f, &["a"], vec![]).await;
+        cp.drain_inventory(f.root_id, rev, 4, 10).await.unwrap();
+        assert_eq!(cp.inventory_coverage(f.root_id).await.unwrap().verified, 0);
+        sqlx::query("UPDATE inventory_entries SET verified_at=(SELECT accepted_at FROM scan_observation_batches WHERE scan_session_id=1),
+            verified_session_id=1,withheld_location_id=NULL WHERE provider_relative_locator='a.mkv'").execute(cp.pool_for_test()).await.unwrap();
+        reject_bad_proof(&f).await;
     }
 
     #[tokio::test]

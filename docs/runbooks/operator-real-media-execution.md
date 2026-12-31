@@ -528,7 +528,10 @@ budget, usage, pause and queue priority across restarts and selections.
   verified groups. Top-level `superseded` counts lost membership during
   paging and superseded requests linked to that capture once per key.
   New arrivals need another inventory and selection. Paging can finish
-  with requests still waiting.
+  with requests still waiting. Recovery prices up to 32 candidates per
+  idle pass from their saved groups. It remembers its position across
+  restarts and equal-capacity windows. A long oversize prefix may need
+  several passes. Increasing available capacity restarts the search.
 - On a configured root, even an idle `inventory verify` can return
   `waiting`. Explicit requests take priority and promote matching work.
   After three foreground admissions, the oldest eligible background
@@ -553,7 +556,11 @@ budget, usage, pause and queue priority across restarts and selections.
   reservations. This budget cannot cap SMB traffic.
 
 Coverage and list show the current root. `verified` includes full-scan
-evidence. Check `oldest_verification_age_seconds` and per-entry
+evidence. A later inventory can retain a verification only while the
+sightings and membership still agree. If the catalog contradicts the
+recorded publication or queue position, recovery stops with a database
+error. Preserve the catalog and logs for diagnosis. Avoid editing
+timestamps or cursors by hand. Check `oldest_verification_age_seconds` and per-entry
 `verification_age_seconds`. Filter by literal case-sensitive path
 substring and one `--state`. Repeat both filters with `--after-id`.
 `pending` selects current groups lacking verification, including active

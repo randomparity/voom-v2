@@ -1274,3 +1274,52 @@ async fn migration_0068_preserves_existing_queue() {
         0
     );
 }
+
+#[tokio::test]
+async fn migration_0068_binds_inherited_publications_and_checks_protected_replacements() {
+    use crate::repo::scan::sessions::SqliteScanSessionRepo;
+    let (pool, _tmp) = pool_one_behind().await;
+    apply_through_version(&pool, 27).await;
+    crate::test_support::seed_test_rooted_location(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO node_incarnations (incarnation_id,node_id,status,started_at,last_seen_at)
+         VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',9000001,'active','1970-01-01T00:00:00Z','1970-01-01T00:00:00Z');
+         INSERT INTO scan_sessions(id,storage_root_id,root_epoch,owner_node_id,owner_incarnation_id,status,
+         idle_timeout_seconds,progress_deadline_at,requested_at,started_at,next_sequence,batch_count,observation_count,scope,
+         terminal_at,location_high_watermark_id)
+         SELECT value,9000001,1,9000001,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','succeeded',300,
+         '1970-01-01T00:05:00Z','1970-01-01T00:00:00Z','1970-01-01T00:00:01Z',1,1,2,
+         iif(value=1,'full','inventory'),'1970-01-01T00:00:03Z',9000001 FROM json_each('[1,2]');
+         INSERT INTO scan_observation_batches(scan_session_id,sequence,request_hash,observation_count,accepted_at,cumulative_observation_count,published_at_acceptance)
+         SELECT id,0,printf('%064x',id),2,'1970-01-01T00:00:02Z',2,1 FROM scan_sessions;
+         INSERT INTO scan_observations(scan_session_id,batch_sequence,ordinal,provider_relative_locator,provider_object_identity,size_bytes,
+         modified_at,stability_started_at,stability_confirmed_at,evidence_json)
+         SELECT s.id,0,k.value,iif(k.value=0,'one.mkv','workflow-fixture.mkv'),'movie',1,
+         '1970-01-01T00:00:00Z','1970-01-01T00:00:00Z','1970-01-01T00:00:00Z',
+         CASE WHEN s.id=1 THEN json_object('size_bytes',1,'modified_at','1970-01-01T00:00:00Z','content_hash','blake3:'||printf('%064x',1),'probe_snapshot',json('{}'),'sidecars',json('[]')) END
+         FROM scan_sessions s CROSS JOIN json_each('[0,1]') k;
+         INSERT INTO inventory_entries(storage_root_id,provider_relative_locator,last_session_id,verified_at)
+         VALUES (9000001,'one.mkv',2,'1970-01-01T00:00:02Z'),(9000001,'workflow-fixture.mkv',2,NULL);"
+    ).execute(&pool).await.unwrap();
+    crate::init::init_on(&pool).await.unwrap();
+    let publishers: Vec<Option<i64>> =
+        sqlx::query_scalar("SELECT verified_session_id FROM inventory_entries ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(publishers, [Some(1), None]);
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let root = voom_core::StorageRootId(9_000_001);
+    let page = repo.inventory_page(root, None, 10).await.unwrap();
+    assert!(page[0].verified_at.is_some());
+    assert!(page[1].verified_at.is_none());
+    // Simulate an older fabricated timestamp with the source chosen in backfill.
+    sqlx::query("UPDATE inventory_entries SET verified_session_id=1,verified_at='1970-01-01T00:00:02Z' WHERE id=2")
+      .execute(&pool).await.unwrap();
+    assert!(matches!(
+        repo.inventory_page(root, None, 10).await,
+        Err(voom_core::VoomError::Database { .. })
+    ));
+}
