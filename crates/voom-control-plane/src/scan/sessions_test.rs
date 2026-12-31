@@ -5409,26 +5409,82 @@ mod batch_publication {
         .await;
     }
 
+    async fn queued_walk(
+        f: &Fixture,
+        inventory: bool,
+    ) -> voom_store::repo::scan::sessions::ScanRequest {
+        let cp = &f.cp;
+        publish_inventory(f, &["a"], vec![]).await;
+        let (active, _) = select_group(f).await;
+        let submitted = if inventory {
+            cp.request_inventory(f.root_id, 30).await
+        } else {
+            cp.request_scan_run(f.root_id, 30).await
+        };
+        let ScanRunOutcome::Queued(walk) = submitted.unwrap() else {
+            panic!("walk must wait")
+        };
+        cp.cancel_scan_session(active, ScanTerminalReason::new("stop").unwrap())
+            .await
+            .unwrap();
+        cp.remote_recover(T0).await.unwrap();
+        cp.scan_request(walk.request_id).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn verification_history_inventory_binding_repair_preserves_replay_keys() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let walk = queued_walk(&f, true).await;
+        let session = walk.scan_session_id.unwrap();
+        let lease = acquire_scan_lease(&f, walk.ticket_id.unwrap(), Duration::seconds(5)).await;
+        let bind = |id: Option<i64>| async move {
+            sqlx::query("UPDATE scan_sessions SET scoped_lease_id=? WHERE id=?")
+                .bind(id)
+                .bind(i64::try_from(session.0).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+        };
+        let stored = Some(i64::try_from(lease.id.0).unwrap());
+        let start = || {
+            cp.start_scoped_scan_session(start_input(&f, session, "repair-walk"), Some(lease.id))
+        };
+        bind(stored).await;
+        let result = start().await;
+        assert!(
+            matches!(result, Err(voom_core::VoomError::Database { .. })),
+            "{result:?}"
+        );
+        assert_eq!(replay_rows_for_key(cp, "repair-walk").await, 0);
+        bind(None).await;
+        start().await.unwrap();
+
+        let batch = batch_of(
+            &f,
+            session,
+            0,
+            "repair-walk-batch",
+            vec![seen("b.mkv", 'b', None)],
+        );
+        bind(None).await;
+        let result = cp.accept_scan_observation_batch(batch.clone()).await;
+        assert!(
+            matches!(result, Err(voom_core::VoomError::Database { .. })),
+            "{result:?}"
+        );
+        assert_eq!(replay_rows_for_key(cp, "repair-walk-batch").await, 0);
+        bind(stored).await;
+        cp.accept_scan_observation_batch(batch).await.unwrap();
+        assert_eq!(observation_count(cp, session).await, 1);
+    }
+
     #[tokio::test]
     async fn verification_history_queued_traversals_require_a_parent_before_publication() {
         for inventory in [false, true] {
             let f = fixture().await;
             let cp = &f.cp;
-            publish_inventory(&f, &["a"], vec![]).await;
-            let (active, _) = select_group(&f).await;
-            let submitted = if inventory {
-                cp.request_inventory(f.root_id, 30).await
-            } else {
-                cp.request_scan_run(f.root_id, 30).await
-            };
-            let ScanRunOutcome::Queued(walk) = submitted.unwrap() else {
-                panic!("walk must wait")
-            };
-            cp.cancel_scan_session(active, ScanTerminalReason::new("stop").unwrap())
-                .await
-                .unwrap();
-            cp.remote_recover(T0).await.unwrap();
-            let admitted = cp.scan_request(walk.request_id).await.unwrap();
+            let admitted = queued_walk(&f, inventory).await;
             let session = admitted.scan_session_id.unwrap();
             let start = start_input(&f, session, "start-walk");
             if inventory {

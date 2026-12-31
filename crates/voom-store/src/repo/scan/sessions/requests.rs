@@ -473,7 +473,8 @@ impl SqliteScanSessionRepo {
         session: &ScanSession,
     ) -> Result<Option<AdmittedScanAttempt>, VoomError> {
         let row = sqlx::query(
-            "SELECT s.request_id, a.request_id AS parent, a.attempt, a.ticket_id, a.failed_by_routing,
+            "SELECT s.request_id, s.scoped_lease_id, a.request_id AS parent,
+                a.attempt, a.ticket_id, a.failed_by_routing,
                 r.*, i.provider_relative_locator AS target_locator, i.storage_root_id AS entry_root,
                 root.id AS linked_root,
                 (SELECT count(*) FROM scan_sessions WHERE request_id=r.id) AS linked_sessions,
@@ -481,10 +482,12 @@ impl SqliteScanSessionRepo {
              FROM scan_sessions s LEFT JOIN scan_request_attempts a ON a.session_id=s.id
              LEFT JOIN scan_requests r ON r.id=a.request_id
              LEFT JOIN inventory_entries i ON i.id=r.entry_id
-             LEFT JOIN library_roots root ON root.id=r.storage_root_id WHERE s.id=?"
+             LEFT JOIN library_roots root ON root.id=r.storage_root_id WHERE s.id=?",
         )
         .bind(i64_from_u64(session.id.0, "request session")?)
-        .fetch_one(tx.raw_conn()).await.map_err(database)?;
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(database)?;
         let id = optional_u64_column(&row, "request_id")?.map(ScanRequestId);
         if id != optional_u64_column(&row, "parent")?.map(ScanRequestId) {
             return Err(invalid());
@@ -495,6 +498,13 @@ impl SqliteScanSessionRepo {
         let request = decode_request(&row)?;
         let number = checked_u32(&row, "attempt")?;
         validate_count(&request, number)?;
+        // A broken inventory binding must not consume a start or batch replay key.
+        if session.scope == ScanScope::Inventory
+            && optional_u64_column(&row, "scoped_lease_id")?.is_some()
+                != session.started_at.is_some()
+        {
+            return Err(invalid());
+        }
         if request.status != Status::Admitted
             || request.request_id != request_id
             || checked_u32(&row, "failed_by_routing")? != 0
