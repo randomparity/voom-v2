@@ -80,6 +80,7 @@ durable entity. The serde-transparent IDs preserve the historical JSON number re
   verification, commit-record, worker, and use-lease IDs;
 - use-lease events use `UseLeaseId` and `FileLocationId`;
 - external-system events use `ExternalSystemId` and `ExternalSystemLinkId`.
+- scan request transitions use `ScanRequestId`, `StorageRootId`, `ScanRequestStatus` and optional `ScanSessionId` and `TicketId`.
 - scan-session events use `ScanSessionId`, `StorageRootId`, and `ScanSessionStatus`.
 
 `IdentityEvidenceRecordedPayload.assertion_type` uses `AssertionKind`. Its canonical JSON remains

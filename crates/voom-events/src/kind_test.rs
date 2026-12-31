@@ -32,6 +32,7 @@ fn each_kind_has_distinct_wire_string() {
         EventKind::StorageRootValidationLost,
         EventKind::StorageRootReactivated,
         EventKind::StorageRootRetired,
+        EventKind::ScanRequestChanged,
         EventKind::ScanSessionRequested,
         EventKind::ScanSessionStarted,
         EventKind::ScanObservationBatchAccepted,
@@ -97,6 +98,7 @@ fn issue_lifecycle_event_kinds_use_dotted_wire_format() {
 #[test]
 fn scan_session_event_kinds_use_exact_dotted_wire_format() {
     for (kind, wire) in [
+        (EventKind::ScanRequestChanged, "scan_request.changed"),
         (EventKind::ScanSessionRequested, "scan_session.requested"),
         (EventKind::ScanSessionStarted, "scan_session.started"),
         (
@@ -170,6 +172,7 @@ fn every_kind_round_trips_through_as_str_and_from_str() {
         EventKind::StorageRootValidationLost,
         EventKind::StorageRootReactivated,
         EventKind::StorageRootRetired,
+        EventKind::ScanRequestChanged,
         EventKind::ScanSessionRequested,
         EventKind::ScanSessionStarted,
         EventKind::ScanObservationBatchAccepted,

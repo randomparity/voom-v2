@@ -89,7 +89,7 @@ pub mod ids {
         FileLocationId, FileVersionId, InventoryEntryId, IssueId, JobId, LeaseId, LibraryId,
         MediaSnapshotId, MediaVariantId, MediaWorkId, NodeId, NodeIncarnationId, OriginalSwapId,
         PolicyDocumentId, PolicyInputSetId, PolicySyntheticTargetId, PolicyVersionId,
-        ScanSessionId, StorageRootId, TicketId, UseLeaseId, WorkerId,
+        ScanRequestId, ScanSessionId, StorageRootId, TicketId, UseLeaseId, WorkerId,
     };
 }
 
@@ -167,8 +167,8 @@ pub use ids::{
     EvidenceId, ExternalPathMappingId, ExternalSystemId, ExternalSystemLinkId, FileAssetId,
     FileLocationId, FileVersionId, InventoryEntryId, IssueId, JobId, LeaseId, LibraryId,
     MediaSnapshotId, MediaVariantId, MediaWorkId, NodeId, NodeIncarnationId, PolicyDocumentId,
-    PolicyInputSetId, PolicySyntheticTargetId, PolicyVersionId, ScanSessionId, StorageRootId,
-    TicketId, UseLeaseId, WorkerId,
+    PolicyInputSetId, PolicySyntheticTargetId, PolicyVersionId, ScanRequestId, ScanSessionId,
+    StorageRootId, TicketId, UseLeaseId, WorkerId,
 };
 pub use issue::{IssuePriority, IssueSeverity};
 pub use operation_kind::OperationKind;
@@ -190,7 +190,7 @@ pub use taxonomy::execution_vocab::{
     NodeIncarnationEndReason, NodeIncarnationStatus, NodeKind, NodeStatus, WorkerKind,
     WorkerReadiness, WorkerStatus,
 };
-pub use taxonomy::scan::{ScanSessionStatus, ScanTerminalReason};
+pub use taxonomy::scan::{ScanRequestStatus, ScanSessionStatus, ScanTerminalReason};
 pub use taxonomy::scan_evidence::{
     FileKeyFacts, HashSource, InventoryGroup, InventoryMember, MAX_EVIDENCE_BYTES,
     MAX_EVIDENCE_SIDECARS, ScanObservationEvidence, ScanSidecarEvidence,

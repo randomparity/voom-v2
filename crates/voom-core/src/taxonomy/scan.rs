@@ -4,6 +4,56 @@ use crate::VoomError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ScanRequestStatus {
+    Waiting,
+    Admitted,
+    Running,
+    Retry,
+    Blocked,
+    Superseded,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl ScanRequestStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Admitted => "admitted",
+            Self::Running => "running",
+            Self::Retry => "retry",
+            Self::Blocked => "blocked",
+            Self::Superseded => "superseded",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Parses a persisted scan-request status, reporting unknown values as corruption.
+    pub fn parse_database(field: &str, value: String) -> Result<Self, VoomError> {
+        match value.as_str() {
+            "waiting" => Ok(Self::Waiting),
+            "admitted" => Ok(Self::Admitted),
+            "running" => Ok(Self::Running),
+            "retry" => Ok(Self::Retry),
+            "blocked" => Ok(Self::Blocked),
+            "superseded" => Ok(Self::Superseded),
+            "succeeded" => Ok(Self::Succeeded),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            _ => Err(VoomError::database(format!(
+                "{field} {:?} not in scan request status vocab",
+                value.into_boxed_str()
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ScanSessionStatus {
     Requested,
     Running,

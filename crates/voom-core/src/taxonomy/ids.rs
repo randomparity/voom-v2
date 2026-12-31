@@ -182,6 +182,7 @@ define_id!(BackupId);
 // --- Library config (Sprint 17, T11) ---
 define_id!(LibraryId);
 define_id!(StorageRootId);
+define_id!(ScanRequestId);
 define_id!(ScanSessionId);
 define_id!(InventoryEntryId);
 
