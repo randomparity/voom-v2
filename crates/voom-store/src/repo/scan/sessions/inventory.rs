@@ -191,6 +191,63 @@ fn validate_sidecar_metadata(proof: &voom_core::ScanObservationEvidence) -> Resu
     Ok(())
 }
 
+#[derive(Default)]
+struct PublicationPage {
+    boundary: Option<(ScanSessionId, u64)>,
+    // One root per page. Walks ending at the same sighting share a range.
+    sources_by_end: BTreeMap<ScanSessionId, BTreeMap<ScanSessionId, u64>>,
+}
+
+impl PublicationPage {
+    // Inheritance can stop at an omission or an epoch advance. Epoch order
+    // remains mandatory through the last sighting, even with cleared proof.
+    async fn check_epochs(
+        self,
+        tx: &mut StoreTx<'_>,
+        root: StorageRootId,
+    ) -> Result<(), VoomError> {
+        for (end, sources) in self.sources_by_end {
+            let mut starts = sources.into_iter().peekable();
+            let Some((mut after, mut previous)) = starts.next() else {
+                continue;
+            };
+            while after < end {
+                let rows = sqlx::query(
+                    "SELECT id, root_epoch FROM scan_sessions
+                     WHERE storage_root_id=? AND scope IN ('inventory','full')
+                       AND id>? AND id<=? ORDER BY id LIMIT 32",
+                )
+                .bind(i64_from_u64(root.0, "inventory root")?)
+                .bind(i64_from_u64(after.0, "previous walk")?)
+                .bind(i64_from_u64(end.0, "last sighting")?)
+                .fetch_all(tx.raw_conn())
+                .await
+                .map_err(|e| VoomError::database_context("inventory epoch order", e))?;
+                if rows.is_empty() {
+                    return Err(invalid_publication());
+                }
+                for row in rows {
+                    after = ScanSessionId(checked_u64(&row, "id")?);
+                    let epoch = checked_u64(&row, "root_epoch")?;
+                    // Selected verification sources are not walks. Compare
+                    // each source with its first following walk, too.
+                    while let Some(&(source, start_epoch)) = starts.peek()
+                        && source < after
+                    {
+                        previous = previous.max(start_epoch);
+                        starts.next();
+                    }
+                    if epoch < previous {
+                        return Err(VoomError::database("inventory root epoch decreased"));
+                    }
+                    previous = epoch;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A processed full batch can contain a protected replacement. Conversely,
 /// a valid full publication may differ from its earlier discovery metadata.
 async fn validate_publication(
@@ -198,7 +255,7 @@ async fn validate_publication(
     row: &sqlx::sqlite::SqliteRow,
     missing: bool,
     verified_at: Option<OffsetDateTime>,
-    boundary: &mut Option<(ScanSessionId, u64)>,
+    page: &mut PublicationPage,
 ) -> Result<(), VoomError> {
     held_location(row, verified_at)?;
     let publisher = super::optional_scan_session_id(row, "verified_session_id")?;
@@ -235,6 +292,10 @@ async fn validate_publication(
     let session = super::row_to_mutation_session(&source)?;
     if id != latest {
         super::requests::check_evidence_binding(tx, &session).await?;
+        page.sources_by_end
+            .entry(latest)
+            .or_default()
+            .insert(id, session.root_epoch);
     }
     let batch = validate_prior_batch(&source, &session)?;
     let observed = super::decode_observation_row(&source).map_err(|_| invalid_publication())?;
@@ -282,10 +343,12 @@ async fn validate_publication(
             // A full batch can predate the index. Only a witnessed index
             // boundary makes loss of inherited proof demonstrable.
             if !selected && required && verified_at.is_none() {
-                if boundary.is_none() {
-                    *boundary = Some(indexed_from(tx, session.storage_root_id).await?);
+                if page.boundary.is_none() {
+                    page.boundary = Some(indexed_from(tx, session.storage_root_id).await?);
                 }
-                required = boundary.is_some_and(|start| (id, batch.sequence) >= start);
+                required = page
+                    .boundary
+                    .is_some_and(|start| (id, batch.sequence) >= start);
             }
         }
     }
@@ -465,7 +528,7 @@ async fn check_inheritance(
 async fn entry(
     tx: &mut StoreTx<'_>,
     row: &sqlx::sqlite::SqliteRow,
-    boundary: &mut Option<(ScanSessionId, u64)>,
+    page: &mut PublicationPage,
 ) -> Result<InventoryEntry, VoomError> {
     let root = StorageRootId(checked_u64(row, "storage_root_id")?);
     if root.0 != checked_u64(row, "observed_root")? {
@@ -489,7 +552,7 @@ async fn entry(
     }
     let last = evidence_session(tx, last_session_id).await?;
     super::requests::check_evidence_binding(tx, &last).await?;
-    validate_publication(tx, row, missing, verified_at, boundary).await?;
+    validate_publication(tx, row, missing, verified_at, page).await?;
     let verified_at = verified_at.map(iso8601).transpose()?;
     let epoch = checked_u64(row, "observed_epoch")?;
     let stale = epoch != checked_u64(row, "current_epoch")?;
@@ -5281,10 +5344,11 @@ impl SqliteScanSessionRepo {
         .await
         .map_err(|e| VoomError::database_context("list inventory", e))?;
         let mut entries = Vec::with_capacity(rows.len());
-        let mut boundary = None;
+        let mut page = PublicationPage::default();
         for row in &rows {
-            entries.push(entry(&mut tx, row, &mut boundary).await?);
+            entries.push(entry(&mut tx, row, &mut page).await?);
         }
+        page.check_epochs(&mut tx, root).await?;
         tx.commit()
             .await
             .map_err(|e| VoomError::database_context("list inventory", e))?;
@@ -5308,8 +5372,11 @@ impl SqliteScanSessionRepo {
             .await
             .map_err(|e| VoomError::database_context("inspect inventory", e))?
             .ok_or_else(not_found)?;
+        let mut page = PublicationPage::default();
+        let item = entry(tx, &row, &mut page).await?;
+        page.check_epochs(tx, item.storage_root_id).await?;
         Ok((
-            entry(tx, &row, &mut None).await?,
+            item,
             super::optional_scan_session_id(&row, "membership_session_id")?,
         ))
     }

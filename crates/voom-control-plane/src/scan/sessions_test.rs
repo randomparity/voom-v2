@@ -5340,13 +5340,70 @@ mod batch_publication {
     }
 
     async fn unread_full_walk(f: &Fixture) -> ScanSessionId {
-        let full = running_session(f, 30).await;
-        let mut input = complete_input(f, full.id, "unread", None, 0);
+        let id = request(f).await.id;
+        f.cp.start_scan_session(start_input(f, id, &format!("start-{id}")))
+            .await
+            .unwrap();
+        let mut input = complete_input(f, id, &format!("unread-{id}"), None, 0);
         input
             .unread
             .push(ProviderRelativeLocator::new("a.mkv".into()).unwrap());
         f.cp.complete_scan_session(input).await.unwrap();
-        full.id
+        id
+    }
+
+    // A legitimate advance clears verification. Its absence cannot excuse
+    // an impossible sequence between the publisher and the new inventory.
+    async fn cleared_after_advance(walks: usize) -> (Fixture, ScanSessionId) {
+        let f = fixture().await;
+        sqlx::query("UPDATE library_roots SET root_epoch=2 WHERE id=?")
+            .bind(i64::try_from(f.root_id.0).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
+        apply_start_root_fence(&f, StartRootFence::EpochDrift).await;
+        for _ in 1..walks {
+            unread_full_walk(&f).await;
+        }
+        let gap = unread_full_walk(&f).await;
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        let entries = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(!entries[0].stale_root && entries[0].verified_at.is_none());
+        select_entry(&f, entries[1].id).await;
+        (f, gap)
+    }
+
+    #[tokio::test]
+    async fn inventory_epoch_order_allows_clearing_and_waiting_on_an_advance() {
+        let (f, _) = cleared_after_advance(1).await;
+        let id = f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        f.cp.request_inventory_verification(id, 30).await.unwrap();
+        let (_, status, attempts) = request_state(&f, id).await;
+        assert_eq!((status.as_str(), attempts), ("waiting", 0));
+    }
+
+    #[tokio::test]
+    async fn inventory_epoch_order_rejects_a_reversal_with_cleared_proof() {
+        let (f, gap) = cleared_after_advance(1).await;
+        sqlx::query("UPDATE scan_sessions SET root_epoch=1 WHERE id=?")
+            .bind(i64::try_from(gap.0).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_epoch_order_keeps_the_last_epoch_across_walk_pages() {
+        let (f, gap) = cleared_after_advance(33).await;
+        // Walk 33 still matches the publisher, but precedes walk 32 in epoch.
+        sqlx::query("UPDATE scan_sessions SET root_epoch=2 WHERE id=?")
+            .bind(i64::try_from(gap.0).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
     }
 
     async fn reject_unread_epoch_reversal(publisher_epoch: i64, unread_epoch: i64) {
