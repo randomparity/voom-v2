@@ -1,4 +1,4 @@
-# 0193 — Admit verification under a durable root budget
+# 0193 — Check inventory evidence before reporting verification
 
 ## Status
 
@@ -6,53 +6,36 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 
 ## Context
 
-An operator may want one completed inventory verified in the background
-and still need prompt verification of a particular movie. A paused queue
-or a full budget has to survive process restart and concurrent clients.
+Operators need to know which groups still require a read. A later
+inventory can carry forward an earlier publication. A full discovery
+can precede a replacement, and a processed batch can include a protected
+location that was never published.
 
 ## Decision
 
-Capture an explicitly named complete inventory once. Commit a page of
-outstanding file requests together with its historical group cursor.
-Use the existing request and attempt records, including their recovery
-rules. An explicit selection promotes a shared background request.
+Bind retained verification times to their publishing session. Use the
+same checked entry for current selection, listing and coverage. Check
+batch positions, the path through later sightings and the group link
+before classification. Keep request progress separate from publication.
 
-Opting in also establishes root limits. Route subsequent file admissions
-through the recovery pass. Under the writer reservation, honor waiting
-traversals first, then pause and remaining bytes. Give the oldest fitting
-background request the next slot after three foreground admissions.
-Keep foreground preference otherwise. Commit the charge and fairness
-state with the attempt, session, ticket and audit events.
-
-Advance a bounded search by request ID across equal-capacity passes.
-Compute prices from checked groups. A stored price must never veto an
-otherwise eligible successor. Tie a verification timestamp to the full
-or selected session that published it and check this pair in both
-selection and reporting.
-
-Reserve three primary lengths plus one length per sidecar on each attempt,
-including a retry. This covers the hash and both probe rechecks in the
-[fallback](../media-evidence-baseline/probe-reads.md). Report actual
-measurements separately where available.
+This is the reporting phase of #1338. Explicit drains, budgets, oversize
+diagnostics and scheduling belong to #1463. No report starts a read.
 
 ## Consequences
 
-Pause preserves admitted work. Budget and pause also govern new explicit
-requests and upgrades after the captured page sequence ends. A reservation
-can exceed actual hashing on early failure. File growth, tool reads and
-network traffic can exceed the estimate. Traversals keep their own contract.
+Upgrade binaries before applying migration 0068 with `voom init`.
+Back up the catalog first. Restore the backup and old binaries to roll
+back. The migration identifies a source for existing timestamps. It
+cannot create proof for a catalog predating inventory indexing.
 
-Back up before applying migration 0068 with upgraded binaries and
-`voom init`. Restore the backup with the old binaries for rollback.
-
-A long oversize prefix can take multiple recovery passes to inspect.
-An increase in available capacity reopens it to earlier eligible work.
+A report may read multiple catalog pages. Pending bytes estimate the
+logical reads for one attempt. Tool reads and physical traffic can vary.
 
 ## Considered & rejected
 
-- **Keep manual selection alone.** verified: #1338 requires opt-in bulk work.
-- **Page the current listing.** verified: at 682a7b41 the store's
-  `sessions/inventory.rs` reads the latest observation per entry. It
-  includes new arrivals outside the operator's selection.
-- **A separate background scheduler.** judgment: sharing the transaction
-  that already admits a single movie makes root limits easier to audit.
+- **Treat a timestamp as proof.** verified: the fourth review recorded
+  in [#1338](https://github.com/randomparity/voom-v2/issues/1338#issuecomment-8253452463)
+  confirmed the need for a checked reader. A timestamp has no group linkage.
+- **Reverify while listing.** verified: #1329 requires on-demand work.
+- **Separate membership rules for reporting.** judgment: divergence
+  would make selection hard to explain to operators.
