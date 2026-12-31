@@ -5032,6 +5032,31 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_drain_capture_excludes_provisional_requests_not_in_completed_walk() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["old"], vec![]).await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let (walk, lease) = start_reinventory(&f).await;
+        let id = drain_selection(&f, entry).await;
+        cp.complete_scoped_scan_session(complete_input(&f, walk, "empty", None, 0), Some(0))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+        cp.drain_inventory(f.root_id, walk, 3, 10).await.unwrap();
+        cp.remote_recover(T0).await.unwrap();
+        assert_eq!(
+            cp.scan_request(id).await.unwrap().status,
+            voom_core::ScanRequestStatus::Superseded
+        );
+        assert_eq!(
+            cp.inventory_coverage(f.root_id).await.unwrap().superseded,
+            0,
+            "a provisional selection never joined this empty capture"
+        );
+    }
+
+    #[tokio::test]
     async fn inventory_drain_capture_rejects_corrupt_cursor_before_eligibility() {
         let f = fixture().await;
         let cp = &f.cp;

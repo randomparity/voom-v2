@@ -239,8 +239,20 @@ impl Repo {
            VALUES(?,?,?,?,?,0,0,0)")
             .bind(id).bind(root).bind(i64_from_u64(source.root_epoch,"epoch")?).bind(budget)
             .bind(i64_from_u64(count,"group count")?).execute(tx.raw_conn()).await.map_err(db)?;
-        sqlx::query("UPDATE scan_requests SET included=1 WHERE storage_root_id=? AND revision_id=? AND status IN ('waiting','retry','admitted')")
-            .bind(root).bind(id).execute(tx.raw_conn()).await.map_err(db)?;
+        // A provisional request made during this walk can name a primary
+        // that did not survive into the completed revision.
+        sqlx::query(
+            "UPDATE scan_requests AS r SET included=1 WHERE storage_root_id=? AND revision_id=?
+            AND status IN ('waiting','retry','admitted') AND EXISTS(
+                SELECT 1 FROM inventory_entries i JOIN inventory_groups g
+                ON g.primary_locator=i.provider_relative_locator AND g.session_id=r.revision_id
+                WHERE i.id=r.entry_id AND i.storage_root_id=r.storage_root_id)",
+        )
+        .bind(root)
+        .bind(id)
+        .execute(tx.raw_conn())
+        .await
+        .map_err(db)?;
         self.drain_in_tx(tx, source.id).await?.ok_or_else(invalid)
     }
 
@@ -313,7 +325,9 @@ impl Repo {
     ) -> Result<(), VoomError> {
         single(sqlx::query("UPDATE scan_requests AS r SET background=?,
             included=included OR (EXISTS(SELECT 1 FROM inventory_drains d JOIN inventory_entries i ON i.id=r.entry_id
+                JOIN inventory_groups g ON g.session_id=d.inventory_id AND g.primary_locator=i.provider_relative_locator
                 WHERE d.inventory_id=r.revision_id AND d.storage_root_id=r.storage_root_id
+                AND i.storage_root_id=r.storage_root_id
                 AND (d.cursor IS NULL OR d.cursor<i.provider_relative_locator))
                 AND NOT EXISTS(SELECT 1 FROM scan_requests p WHERE p.included=1
                     AND p.entry_id=r.entry_id AND p.revision_id=r.revision_id))
