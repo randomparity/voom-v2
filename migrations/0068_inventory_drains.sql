@@ -1,5 +1,5 @@
 -- Identify the last direct sighting behind a retained timestamp.
--- Readers validate its publication and intervening observations.
+-- The reference alone cannot establish a successful publication.
 ALTER TABLE inventory_entries ADD COLUMN verified_session_id INTEGER REFERENCES scan_sessions(id);
 CREATE INDEX inventory_proof ON inventory_entries(verified_session_id);
 CREATE INDEX inventory_walks ON scan_sessions(storage_root_id,id) WHERE scope IN ('inventory','full');

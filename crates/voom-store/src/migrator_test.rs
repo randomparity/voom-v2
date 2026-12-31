@@ -1276,7 +1276,7 @@ async fn migration_0068_preserves_existing_queue() {
 }
 
 #[tokio::test]
-async fn migration_0068_binds_inherited_publications_and_checks_protected_replacements() {
+async fn migration_0068_binds_only_existing_timestamps() {
     use crate::repo::scan::sessions::SqliteScanSessionRepo;
     let (pool, _tmp) = pool_one_behind().await;
     apply_through_version(&pool, 27).await;
@@ -1315,11 +1315,4 @@ async fn migration_0068_binds_inherited_publications_and_checks_protected_replac
     let page = repo.inventory_page(root, None, 10).await.unwrap();
     assert!(page[0].verified_at.is_some());
     assert!(page[1].verified_at.is_none());
-    // Simulate an older fabricated timestamp with the source chosen in backfill.
-    sqlx::query("UPDATE inventory_entries SET verified_session_id=1,verified_at='1970-01-01T00:00:02Z' WHERE id=2")
-      .execute(&pool).await.unwrap();
-    assert!(matches!(
-        repo.inventory_page(root, None, 10).await,
-        Err(voom_core::VoomError::Database { .. })
-    ));
 }

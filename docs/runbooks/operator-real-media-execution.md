@@ -432,7 +432,7 @@ For a large first import, start with metadata. Back up an existing database
 and deploy matching binaries before applying migrations with `voom init`.
 Direct verification uses migration
 0066 (physical 26) and durable requests use 0067 (physical 27). Migration
-0068 (physical 28) records which scan session published the verification.
+0068 (physical 28) records a publishing session reference for verification timestamps.
 Follow the [release procedure](../release-process.md) to
 stop ticket creation, drain unfinished media work and finish or cancel scans
 before switching versions in either direction. Deploy protocol 24 on the
@@ -502,15 +502,17 @@ inventory and select the listed entry again. A later inventory attempt, even
 an interrupted one, or a later full sighting of that path requires a fresh
 inventory. No background sweep starts on its own.
 
-Listing and selection check retained proof against the publishing scan,
-intervening inventories and the current group. Even a failed verification
-can leave a saved group assignment. If the catalog contradicts these facts,
-selection can return a database error before a request enters the queue.
-Preserve the database and inspect the scan history. Do not edit timestamps
-or session references by hand.
+Listing and selection check current membership, including any saved
+assignment, and the owner and ticket links. Even a failed verification
+can leave an assignment. If current records disagree, selection can
+return a database error before a request enters the queue. Preserve
+the database and inspect scan history. Do not edit timestamps or
+session references by hand.
 
-This phase adds proof checks. Coverage and filters are tracked in #1464,
-and drain scheduling and root limits in #1463.
+The publisher reference alone cannot establish that a verification
+was valid. Checking earlier publications and intervening walks is
+tracked in #1465. Coverage and filters follow in #1464, and drain
+scheduling and root limits in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug
 binaries, run `python3 scripts/inventory-membership.py`. It generates 5,463
