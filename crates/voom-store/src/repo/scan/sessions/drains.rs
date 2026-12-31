@@ -198,6 +198,31 @@ impl Repo {
         {
             return Err(invalid());
         }
+        if let Some(cursor) = &drain.cursor {
+            // Check the ordinal, not just cursor existence. Completed captures
+            // remain on the admission path, so seek straight to their final key.
+            let sql = if drain.visited == drain.total {
+                "SELECT primary_locator FROM inventory_groups WHERE session_id=?
+                 ORDER BY primary_locator DESC LIMIT 1 OFFSET ?"
+            } else {
+                "SELECT primary_locator FROM inventory_groups WHERE session_id=?
+                 ORDER BY primary_locator LIMIT 1 OFFSET ?"
+            };
+            let offset = if drain.visited == drain.total {
+                0
+            } else {
+                drain.visited - 1
+            };
+            let expected: Option<String> = sqlx::query_scalar(sql)
+                .bind(i64_from_u64(id.0, "inventory")?)
+                .bind(i64_from_u64(offset, "inventory cursor")?)
+                .fetch_optional(tx.raw_conn())
+                .await
+                .map_err(db)?;
+            if expected.as_deref() != Some(cursor.as_str()) {
+                return Err(invalid());
+            }
+        }
         if let Some(walk_id) = drain.walk_id {
             let walk = self
                 .mutation_session_in_tx(tx, walk_id)

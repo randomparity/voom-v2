@@ -5088,6 +5088,47 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_drain_capture_rejects_shifted_and_false_final_cursors() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let names: Vec<_> = (0..100).map(|i| format!("movie-{i:02}")).collect();
+        let refs: Vec<_> = names.iter().map(String::as_str).collect();
+        let rev = publish_inventory(&f, &refs, vec![]).await;
+        cp.drain_inventory(f.root_id, rev, 1, 10).await.unwrap();
+        cp.remote_recover(T0).await.unwrap();
+        // Remove every waiting file so the cursor must itself drive recovery.
+        for item in cp
+            .inventory_listing(f.root_id, None, 100, None, Some("waiting"))
+            .await
+            .unwrap()
+        {
+            cp.cancel_scan_request(item.request.unwrap().request_id)
+                .await
+                .unwrap();
+        }
+        for (visited, cursor) in [(32, "movie-32.mkv"), (100, "movie-31.mkv")] {
+            sqlx::query("UPDATE inventory_drains SET visited=?,cursor=?")
+                .bind(visited)
+                .bind(cursor)
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            assert!(matches!(
+                cp.drain_inventory(f.root_id, rev, 1, 10).await,
+                Err(voom_core::VoomError::Database { .. })
+            ));
+            assert!(matches!(
+                cp.inventory_coverage(f.root_id).await,
+                Err(voom_core::VoomError::Database { .. })
+            ));
+            assert!(matches!(
+                cp.remote_recover(T0).await,
+                Err(voom_core::VoomError::Database { .. })
+            ));
+        }
+        assert_eq!(session_count(cp).await, 1);
+    }
+    #[tokio::test]
     async fn inventory_drain_capture_rejects_corrupt_cursor_before_eligibility() {
         let f = fixture().await;
         let cp = &f.cp;

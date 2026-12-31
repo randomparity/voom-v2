@@ -677,7 +677,9 @@ impl SqliteScanSessionRepo {
         let rows = sqlx::query(
             "SELECT storage_root_id FROM (
                SELECT storage_root_id FROM scan_requests WHERE status IN ('waiting','retry')
-               UNION SELECT storage_root_id FROM inventory_drains WHERE visited<total
+               UNION SELECT storage_root_id FROM inventory_drains d
+                 WHERE visited<>total OR cursor IS NOT (
+                    SELECT max(primary_locator) FROM inventory_groups WHERE session_id=d.inventory_id)
              ) r WHERE NOT EXISTS (
                 SELECT 1 FROM scan_sessions s WHERE s.storage_root_id=r.storage_root_id
                 AND s.status IN ('requested','running'))
