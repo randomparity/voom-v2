@@ -26,6 +26,12 @@ queuing, even after a failed attempt with no batch. An intermediate bound
 inventory can support inherited proof only with a surviving lease
 and matching group. Preserve unbound legacy history without groups.
 
+Check every surviving source of ticket identity. A request attempt,
+scoped inventory lease or verification pin can supply the ticket.
+Require their agreement and check the ticket against its scan.
+Migration 0066 pins can survive without a request. An ended lease
+can still identify the ticket.
+
 This is the proof phase of #1338. #1464 owns reporting, coverage,
 filters and retry diagnostics. #1463 owns scheduling and root limits.
 

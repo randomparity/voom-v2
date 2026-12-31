@@ -89,13 +89,39 @@ An interrupted walk can have staged groups. It cannot replace completed
 membership. Preserve provisional waiting keys and existing zero-attempt
 request semantics. No catalog read grants authority over media bytes.
 
+## Ticket identity
+
+A root can advance to another epoch with the same owner. Validate the
+owner and reject a future epoch. Compare session and attempt request
+links, retaining the indexed parent and count checks. Before treating
+any evidence as unbound, resolve every surviving ticket identity.
+
+- A request attempt names its ticket. Its verification pin must agree
+  with its expected inventory revision. A started linked inventory
+  needs its scoped lease.
+- A scoped inventory lease identifies its ticket even when admitted
+  directly on an idle root.
+- A verification pin identifies its ticket and any associated lease.
+  Check for a pin on every evidence session. A pin on a full or
+  inventory walk is contradictory, including on an intervening walk.
+  Migration 0066 introduced pins before 0067 introduced requests.
+  Preserve that intermediate shape and older unpinned verification.
+
+Require the available identities to agree and check the shared ticket
+once per binding read against the session, owner, root and scope.
+Validate its recorded lease without requiring it to be live. Preserve
+the existing valid unlinked and unbound cases. A provisional waiting
+key carries no proof. Reject contradictions as database errors before
+a domain conflict, admission, waiting request or event.
+
 ## Success
 
 Prove upgrade and legacy compatibility, historical and current group
 checks, accepted positions, direct and inherited publication, interruption
 and exclusions. Reject a malformed group during contention without
 adding a request or event. Reject a lost intermediate binding with
-three revisions. Exercise the existing CLI envelope and generated
+three revisions. Test valid upgraded 0066 proof and a redirected pin
+before and after unchanged re-inventory. Exercise the existing CLI envelope and generated
 membership acceptance. Keep reporting controls out of this phase.
 
 ## Failure model
