@@ -45,8 +45,13 @@ projection. Never mutate a request or reserve replay keys during reads.
    and root against the session. These are historical identity fields.
    Current filters, rights and proposed leases remain control-plane
    checks. An unrelated offered lease retains its conflict semantics.
-2. A file attempt needs a completed revision, matching pin, ticket and
-   bound lease if started. Reuse the checked observation ledger. Allow
+   A linked inventory session has a bound lease exactly when started.
+   Check the lease points to its attempt ticket.
+2. A file attempt needs a completed revision with matching owner and
+   root epoch, a matching pin and ticket, and a bound lease if started.
+   Read the saved entry's root and locator independently of current
+   eligibility so a later inventory cannot erase its history.
+   Reuse the checked observation ledger. Allow
    at most one accepted primary. Success requires one published primary.
    Empty successful traversals remain valid.
 3. Waiting has no attempts. Admitted has a requested or running session.

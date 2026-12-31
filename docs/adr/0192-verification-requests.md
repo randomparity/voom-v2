@@ -29,8 +29,10 @@ rejection remains terminal even after its ticket fails.
 
 ## Consequences
 
-Upgrade binaries before applying migration 0067 with `voom init`. Old
-sessions remain unlinked. Issue #1337 provides the schema, checked reads
+Save a pre-0067 snapshot and upgrade binaries before applying the
+migration with `voom init`. [Rollback](../runbooks/migration-rollback.md)
+requires the snapshot and matching binaries. Recreate disposable databases
+that applied a draft of 0067 because its checksum changed. Old sessions remain unlinked. Issue #1337 provides the schema, checked reads
 and audit vocabulary. It leaves current submission behavior in place.
 
 Issue #1458 orders owner rejection before settlement. Issue #1459 will
@@ -44,6 +46,9 @@ continue to route work. Events record transitions.
   in migration 0001 prevents a second active session during a walk.
 - **Reuse a ticket and session.** verified: migration 0066 binds a
   verification session to a unique ticket and a single lease.
-- **Infer interruption from a failed ticket.** judgment: settlement can
-  follow an explicit owner rejection. Retaining the origin of the failure
-  distinguishes it from loss of routing even if the messages match.
+- **Infer interruption from a failed ticket.** verified: in
+  `voom-node-agent/src/scan_session.rs`, `pump_scan_session` schedules a
+  failure report that can finish before settlement. The control plane's
+  `scan/recovery.rs` leaves an already terminal session unchanged in
+  `fail_scan_for_failed_ticket_in_tx`. Retain the origin even if the
+  messages match.
