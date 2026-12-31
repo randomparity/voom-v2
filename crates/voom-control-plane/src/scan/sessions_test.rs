@@ -5057,6 +5057,37 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_drain_capture_missing_limits_never_reopens_unmetered_admission() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let rev = publish_inventory(&f, &["a"], vec![]).await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        cp.drain_inventory(f.root_id, rev, 1, 10).await.unwrap();
+        cp.remote_recover(T0).await.unwrap();
+        cp.pause_inventory(f.root_id, true, None).await.unwrap();
+        let mut conn = cp.pool_for_test().acquire().await.unwrap();
+        conn.close_on_drop();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM verification_limits")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        assert!(matches!(
+            cp.request_inventory_verification(entry, 30).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert!(matches!(
+            cp.remote_recover(T0).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert_eq!(session_count(cp).await, 1);
+    }
+
+    #[tokio::test]
     async fn inventory_drain_capture_rejects_corrupt_cursor_before_eligibility() {
         let f = fixture().await;
         let cp = &f.cp;

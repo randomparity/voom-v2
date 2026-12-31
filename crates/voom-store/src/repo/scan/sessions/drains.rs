@@ -104,7 +104,17 @@ impl Repo {
         .fetch_optional(tx.raw_conn())
         .await
         .map_err(db)?;
-        let Some(row) = row else { return Ok(None) };
+        let Some(row) = row else {
+            // A missing parent must never restore unrestricted admission.
+            let orphan: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM inventory_drains WHERE storage_root_id=?)",
+            )
+            .bind(i64_from_u64(root.0, "verification root")?)
+            .fetch_one(tx.raw_conn())
+            .await
+            .map_err(db)?;
+            return if orphan { Err(invalid()) } else { Ok(None) };
+        };
         let limits = VerificationLimits {
             storage_root_id: root,
             budget_bytes: checked_u64(&row, "budget_bytes")?,
