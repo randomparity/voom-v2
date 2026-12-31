@@ -101,6 +101,8 @@ pub enum Event {
     StorageRootReactivated(StorageRootReactivatedPayload),
     #[serde(rename = "storage_root.retired")]
     StorageRootRetired(StorageRootRetiredPayload),
+    #[serde(rename = "scan_request.changed")]
+    ScanRequestChanged(ScanRequestChangedPayload),
     #[serde(rename = "scan_session.requested")]
     ScanSessionRequested(ScanSessionLifecyclePayload),
     #[serde(rename = "scan_session.started")]
@@ -249,6 +251,7 @@ impl Event {
             Self::StorageRootValidationLost(_) => EventKind::StorageRootValidationLost,
             Self::StorageRootReactivated(_) => EventKind::StorageRootReactivated,
             Self::StorageRootRetired(_) => EventKind::StorageRootRetired,
+            Self::ScanRequestChanged(_) => EventKind::ScanRequestChanged,
             Self::ScanSessionRequested(_) => EventKind::ScanSessionRequested,
             Self::ScanSessionStarted(_) => EventKind::ScanSessionStarted,
             Self::ScanObservationBatchAccepted(_) => EventKind::ScanObservationBatchAccepted,

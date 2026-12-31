@@ -16,7 +16,8 @@ use voom_store::repo::execution::remote_idempotency::{
 use voom_store::repo::library::library_roots::EffectiveLibraryRoot;
 use voom_store::repo::scan::sessions::{
     CompleteScanSessionInput, NewScanObservationBatch, NewScanSession, ScanBatchOutcome,
-    ScanCompletionRecord, SqliteScanSessionRepo, is_completion_commit_lock_conflict,
+    ScanCompletionRecord, SqliteScanSessionRepo, group_digest, is_completion_commit_lock_conflict,
+    matches_inventory,
 };
 pub use voom_store::repo::scan::sessions::{
     ScanObservation, ScanReconciliationEvidence, ScanReconciliationPage, ScanReconciliationQuery,
@@ -329,7 +330,7 @@ impl ControlPlane {
                 if pin.lease_id == lease
                     && lease.is_some()
                     && &group.primary.provider_relative_locator == path
-                    && super::run::group_digest(pin.inventory_session_id, group)? == pin.digest =>
+                    && group_digest(pin.inventory_session_id, group)? == pin.digest =>
             {
                 Ok(())
             }
@@ -1261,35 +1262,6 @@ fn error_with_stale_context(error: VoomError, id: ScanSessionId) -> VoomError {
         }
         other => other,
     }
-}
-
-fn matches_inventory(observation: &ScanObservation, group: &voom_core::InventoryGroup) -> bool {
-    let Some(evidence) = &observation.evidence else {
-        return false;
-    };
-    let primary = &group.primary;
-    observation.provider_relative_locator == primary.provider_relative_locator
-        && observation.provider_object_identity == primary.provider_object_identity
-        && observation.size_bytes == primary.size_bytes
-        && voom_core::format_iso8601(observation.modified_at) == primary.modified_at
-        && evidence.size_bytes == primary.size_bytes
-        && OffsetDateTime::parse(
-            &evidence.modified_at,
-            &time::format_description::well_known::Rfc3339,
-        ) == Ok(observation.modified_at)
-        && evidence.file_key.is_some_and(|key| {
-            format!("dev={};ino={}", key.dev, key.ino) == primary.provider_object_identity
-        })
-        && evidence.sidecars.len() == group.sidecars.len()
-        && evidence
-            .sidecars
-            .iter()
-            .zip(&group.sidecars)
-            .all(|(seen, saved)| {
-                seen.provider_relative_locator == saved.provider_relative_locator.as_str()
-                    && Some(seen.role.as_str()) == saved.kind.as_deref()
-                    && seen.size_bytes == saved.size_bytes
-            })
 }
 
 fn start_outcome(session: &ScanSession) -> Result<RemoteScanStartOutcome, VoomError> {

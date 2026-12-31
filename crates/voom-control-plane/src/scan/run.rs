@@ -10,7 +10,7 @@
 
 use serde_json::json;
 use voom_core::{InventoryEntryId, ScanPatterns, ScanScope, ScanSessionStatus};
-use voom_store::repo::scan::sessions::{InventoryEntry, SqliteScanSessionRepo};
+use voom_store::repo::scan::sessions::{InventoryEntry, SqliteScanSessionRepo, group_digest};
 
 use voom_core::{
     LibraryId, OperationKind, ScanSessionId, StorageRootId, TicketId, TicketOperation, VoomError,
@@ -401,17 +401,6 @@ impl RootBlockReason {
             RootAvailabilityReason::OwnerRetired => Some(Self::OwnerRetired),
         }
     }
-}
-
-// Sidecar observations carry digests but omit object identity and mtime.
-// Bind the ordered, typed facts delivered at start to the admitted revision.
-pub(super) fn group_digest(
-    revision: ScanSessionId,
-    group: &voom_core::InventoryGroup,
-) -> Result<[u8; 32], VoomError> {
-    let encoded = serde_json::to_vec(&(revision, group))
-        .map_err(|e| VoomError::database_context("encode verification membership", e))?;
-    Ok(*blake3::hash(&encoded).as_bytes())
 }
 
 fn validate_scan_ticket(

@@ -130,6 +130,9 @@ const MIGRATION_0062_SQL: &str = include_str!("../../../migrations/0062_quality_
 const MIGRATION_0063_SQL: &str =
     include_str!("../../../migrations/0063_video_profile_deinterlace_film.sql");
 
+/// Migration 0067 (physical version 27) records scan requests and their attempts.
+const MIGRATION_0067_SQL: &str = include_str!("../../../migrations/0067_verification_requests.sql");
+
 /// Migration 0066 (physical version 26) pins direct verification to a completed group.
 const MIGRATION_0066_SQL: &str =
     include_str!("../../../migrations/0066_verification_membership.sql");
@@ -329,6 +332,13 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
             Cow::Borrowed("verification_membership"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0066_SQL),
+            false,
+        ),
+        Migration::new(
+            27,
+            Cow::Borrowed("verification_requests"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0067_SQL),
             false,
         ),
     ]),

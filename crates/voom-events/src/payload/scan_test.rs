@@ -102,3 +102,22 @@ fn scan_payloads_reject_unknown_fields() {
         retired_location_count: 1,
     });
 }
+
+#[test]
+fn scan_request_event_preserves_request_and_attempt_identity() {
+    let wire = serde_json::json!({
+        "scan_request_id":11, "storage_root_id":22, "status":"admitted",
+        "scan_session_id":33, "ticket_id":44
+    });
+    let kind = EventKind::from_str("scan_request.changed");
+    assert!(
+        kind.is_ok(),
+        "request transitions must be searchable audit facts"
+    );
+    let mut event = serde_json::json!({"kind":"scan_request.changed","payload":wire});
+    let decoded: Event = serde_json::from_value(event.clone()).unwrap();
+    assert_eq!(decoded.kind(), kind.unwrap());
+    assert_eq!(serde_json::to_value(decoded).unwrap(), event);
+    event["payload"]["unknown"] = true.into();
+    assert!(serde_json::from_value::<Event>(event).is_err());
+}

@@ -1,0 +1,454 @@
+//! Read committed request histories (ADR 0192). Live root eligibility,
+//! proposed leases and dispatch decisions belong to the control plane.
+use sqlx::{Row, sqlite::SqliteRow};
+use voom_core::{
+    InventoryEntryId, InventoryGroup, OperationKind, ScanRequestId, ScanRequestStatus as Status,
+    ScanScope, ScanSessionId, ScanSessionStatus as SessionStatus, ScanTerminalReason,
+    StorageRootId, TicketId, VoomError,
+};
+
+use super::{
+    ScanSession, SqliteScanSessionRepo, StorePool, StoreTx, checked_u32, checked_u64,
+    inventory::decode_scope, optional_scan_session_id, optional_u64_column, string_column,
+    validate_completion_high_watermark_in_tx, validate_completion_ledger_in_tx,
+    validate_scan_session_integrity,
+};
+use crate::repo::execution::{
+    leases::SqliteLeaseRepo,
+    tickets::{SqliteTicketRepo, Ticket, TicketState},
+};
+
+/// Request plus the latest attempt. A retry retains its interrupted attempt
+/// until admission links a new one. Both attempts are checked on every read.
+#[derive(Debug, Clone)]
+pub struct ScanRequest {
+    pub request_id: ScanRequestId,
+    pub storage_root_id: StorageRootId,
+    pub scope: ScanScope,
+    pub entry_id: Option<InventoryEntryId>,
+    pub expected_inventory_id: Option<ScanSessionId>,
+    pub waiting_for_session_id: Option<ScanSessionId>,
+    pub status: Status,
+    pub reason: Option<String>,
+    pub attempts: u32,
+    pub scan_session_id: Option<ScanSessionId>,
+    pub ticket_id: Option<TicketId>,
+    pub membership_session_id: Option<ScanSessionId>,
+    pub observation_count: u64,
+    pub idle_timeout_seconds: u32,
+}
+
+struct HistoricalRevision {
+    source: ScanSession,
+    group: InventoryGroup,
+    digest: [u8; 32],
+}
+
+fn database(e: sqlx::Error) -> VoomError {
+    VoomError::database_context("scan request", e)
+}
+
+fn invalid() -> VoomError {
+    VoomError::database("invalid scan request or attempt linkage")
+}
+
+impl SqliteScanSessionRepo {
+    /// Return the same history for either attempt. An unlinked session
+    /// predating the migration or created directly has no request.
+    pub async fn request_for_session_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        session: ScanSessionId,
+    ) -> Result<Option<ScanRequest>, VoomError> {
+        let absent = || VoomError::NotFound(format!("scan session {session} not found"));
+        let row = sqlx::query(
+            "SELECT s.id, s.request_id, a.request_id AS attempt_request
+             FROM (SELECT ? AS id) k LEFT JOIN scan_sessions s ON s.id=k.id
+             LEFT JOIN scan_request_attempts a ON a.session_id=k.id",
+        )
+        .bind(i64::try_from(session.0).map_err(|_| absent())?)
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(database)?;
+        let id = optional_u64_column(&row, "request_id")?.map(ScanRequestId);
+        if id != optional_u64_column(&row, "attempt_request")?.map(ScanRequestId) {
+            return Err(invalid());
+        }
+        if optional_scan_session_id(&row, "id")?.is_none() {
+            return Err(absent());
+        }
+        let Some(id) = id else { return Ok(None) };
+        self.request_in_tx(tx, id).await.map(Some)
+    }
+
+    /// Inspect a request without consulting current group eligibility.
+    pub async fn request_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        id: ScanRequestId,
+    ) -> Result<ScanRequest, VoomError> {
+        let absent = || VoomError::NotFound(format!("scan request {id} not found"));
+        let key = i64::try_from(id.0).map_err(|_| absent())?;
+        let row = sqlx::query(
+            "SELECT r.*,i.provider_relative_locator AS target_locator,
+                i.storage_root_id AS entry_root, root.id AS linked_root,
+                (SELECT count(*) FROM scan_sessions WHERE request_id=r.id) AS linked_sessions
+             FROM scan_requests r LEFT JOIN inventory_entries i ON i.id=r.entry_id
+             LEFT JOIN library_roots root ON root.id=r.storage_root_id WHERE r.id=?",
+        )
+        .bind(key)
+        .fetch_optional(tx.raw_conn())
+        .await
+        .map_err(database)?;
+        let Some(row) = row else {
+            // A missing parent is a storage fault even when reached by ID.
+            let referenced: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM scan_sessions WHERE request_id=?)
+                 OR EXISTS(SELECT 1 FROM scan_request_attempts WHERE request_id=?)",
+            )
+            .bind(key)
+            .bind(key)
+            .fetch_one(tx.raw_conn())
+            .await
+            .map_err(database)?;
+            return Err(if referenced { invalid() } else { absent() });
+        };
+        let mut request = decode_request(&row)?;
+        let linked = checked_u32(&row, "linked_sessions")?;
+        let attempts = sqlx::query(
+            "SELECT a.*,s.request_id AS session_request,
+                (SELECT COUNT(*) FROM file_locations
+                 WHERE retired_by_scan_session_id=a.session_id) AS attributed_location_count
+             FROM scan_request_attempts a LEFT JOIN scan_sessions s ON s.id=a.session_id
+             WHERE a.request_id=? ORDER BY a.attempt",
+        )
+        .bind(key)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(database)?;
+        // Each attempt must point back to a distinct linked session. Check
+        // the reverse count too, so a lost attempt cannot hide publication.
+        if usize::try_from(linked).ok() != Some(attempts.len()) {
+            return Err(invalid());
+        }
+        validate_count(&request, linked)?;
+        let revision = self.revision_in_tx(tx, &request, linked).await?;
+        for attempt in &attempts {
+            self.read_attempt_in_tx(tx, &mut request, attempt, revision.as_ref(), linked)
+                .await?;
+        }
+        self.check_dependency_in_tx(tx, &request).await?;
+        Ok(request)
+    }
+
+    // Validate the revision even while waiting. Only linked attempts pin
+    // a historical group. Both attempts must match the same digest.
+    async fn revision_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        request: &ScanRequest,
+        count: u32,
+    ) -> Result<Option<HistoricalRevision>, VoomError> {
+        let Some(id) = request.expected_inventory_id else {
+            return Ok(None);
+        };
+        let source = self
+            .mutation_session_in_tx(tx, id)
+            .await?
+            .ok_or_else(invalid)?;
+        let provisional = request.waiting_for_session_id == Some(id) && count == 0;
+        if id.0 == 0
+            || source.storage_root_id != request.storage_root_id
+            || source.scope != ScanScope::Inventory
+            || request.waiting_for_session_id.is_some_and(|walk| walk < id)
+            || (!provisional && source.status != SessionStatus::Succeeded)
+            || (count != 0 && self.inventory_lease_in_tx(tx, &source).await?.is_none())
+        {
+            return Err(invalid());
+        }
+        if count == 0 {
+            return Ok(None);
+        }
+        let ScanScope::Verify(path) = &request.scope else {
+            return Err(invalid());
+        };
+        let group = super::membership::historical_group_in_tx(tx, &source, path).await?;
+        let digest = super::group_digest(source.id, &group)?;
+        Ok(Some(HistoricalRevision {
+            source,
+            group,
+            digest,
+        }))
+    }
+
+    async fn check_dependency_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        request: &ScanRequest,
+    ) -> Result<(), VoomError> {
+        let Some(id) = request.waiting_for_session_id else {
+            return Ok(());
+        };
+        let walk = self
+            .mutation_session_in_tx(tx, id)
+            .await?
+            .ok_or_else(invalid)?;
+        if id.0 == 0
+            || walk.storage_root_id != request.storage_root_id
+            || matches!(walk.scope, ScanScope::Verify(_))
+            || (request.expected_inventory_id.is_none() && walk.scope != ScanScope::Full)
+            || (request.status == Status::Superseded && walk.status != SessionStatus::Succeeded)
+        {
+            return Err(invalid());
+        }
+        if request.scan_session_id.is_some_and(|attempt| id < attempt)
+            && walk.status != SessionStatus::Succeeded
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    async fn read_attempt_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        request: &mut ScanRequest,
+        row: &SqliteRow,
+        revision: Option<&HistoricalRevision>,
+        total: u32,
+    ) -> Result<(), VoomError> {
+        let session_id = ScanSessionId(checked_u64(row, "session_id")?);
+        let ticket_id = TicketId(checked_u64(row, "ticket_id")?);
+        let n = checked_u32(row, "attempt")?;
+        let session = self
+            .mutation_session_in_tx(tx, session_id)
+            .await?
+            .ok_or_else(invalid)?;
+        if n != request.attempts + 1
+            || session_id.0 == 0
+            || ticket_id.0 == 0
+            || request
+                .scan_session_id
+                .is_some_and(|previous| previous >= session_id)
+            || ScanRequestId(checked_u64(row, "session_request")?) != request.request_id
+            || session.storage_root_id != request.storage_root_id
+            || session.scope != request.scope
+            || session.idle_timeout_seconds != request.idle_timeout_seconds
+            || (session.started_at.is_none() && session.observation_count != 0)
+        {
+            return Err(invalid());
+        }
+        validate_scan_session_integrity(&session, checked_u64(row, "attributed_location_count")?)?;
+        validate_completion_high_watermark_in_tx(tx, &session).await?;
+        let ticket = SqliteTicketRepo::new(StorePool::wrap(&self.pool))
+            .get_in_tx(tx, ticket_id)
+            .await?
+            .ok_or_else(invalid)?;
+        check_ticket(&ticket, &session)?;
+        // Check accepted counts even for interrupted walks. Full scans can
+        // have unpublished evidence and keep their own completion semantics.
+        let unpublished =
+            validate_completion_ledger_in_tx(tx, &session, revision.map(|r| &r.group)).await?;
+        let pin = Self::verification_pin_in_tx(tx, &session).await?;
+        let inventory_lease = self.inventory_lease_in_tx(tx, &session).await?;
+        match &session.scope {
+            ScanScope::Verify(_) => {
+                let HistoricalRevision { source, digest, .. } = revision.ok_or_else(invalid)?;
+                let pin = pin.ok_or_else(invalid)?;
+                if pin.ticket_id != ticket_id
+                    || pin.inventory_session_id != source.id
+                    || &pin.digest != digest
+                    || source.id >= session_id
+                    || source.owner_node_id != session.owner_node_id
+                    || source.root_epoch != session.root_epoch
+                    || session.observation_count > 1
+                    || (session.status == SessionStatus::Succeeded
+                        && session.observation_count != 1)
+                    || !unpublished.is_empty()
+                {
+                    return Err(invalid());
+                }
+                request.membership_session_id = Some(source.id);
+            }
+            ScanScope::Inventory => {
+                if inventory_lease.is_some() != session.started_at.is_some() {
+                    return Err(invalid());
+                }
+                if let Some(lease) = inventory_lease {
+                    let lease = SqliteLeaseRepo::new(StorePool::wrap(&self.pool))
+                        .get_in_tx(tx, lease)
+                        .await?
+                        .ok_or_else(invalid)?;
+                    if lease.ticket_id != ticket_id {
+                        return Err(invalid());
+                    }
+                }
+            }
+            ScanScope::Full => {}
+        }
+        let routing = match checked_u32(row, "failed_by_routing")? {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid()),
+        };
+        validate_outcome(request, &session, &ticket, routing, n == total)?;
+        request.attempts = n;
+        request.scan_session_id = Some(session_id);
+        request.ticket_id = Some(ticket_id);
+        request.observation_count = session.observation_count;
+        if request.status == Status::Admitted && session.status == SessionStatus::Running {
+            request.status = Status::Running;
+        }
+        Ok(())
+    }
+}
+
+// Compare the immutable identity fields emitted by scan/run.rs. The
+// control plane owns validation of the full workflow and access policy.
+fn check_ticket(ticket: &Ticket, session: &ScanSession) -> Result<(), VoomError> {
+    let payload = &ticket.payload;
+    let rendered = &payload["rendered_payload"];
+    let scan = OperationKind::ScanLibrary.as_str();
+    if ticket.kind.as_str() != "synthetic.workflow.operation.scan_library"
+        || ticket.job_id.is_some()
+        || ticket.max_attempts != 1
+        || ticket.state == TicketState::Pending
+        || session.owner_node_id.0 == 0
+        || payload["workflow_id"] != "scan-run"
+        || payload["operation"] != scan
+        || rendered["operation"] != scan
+        || payload["plan_id"] != session.id.to_string()
+        || payload["branch_id"] != format!("scan-run-{}", session.id)
+        || payload["node_id"] != session.owner_node_id.to_string()
+        || rendered["scan_session_id"] != session.id.to_string()
+        || rendered["source_storage_root_id"].as_u64() != Some(session.storage_root_id.0)
+        || rendered["scope"]
+            != serde_json::to_value(&session.scope)
+                .map_err(|e| VoomError::database_context("scan request scope", e))?
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn decode_request(row: &SqliteRow) -> Result<ScanRequest, VoomError> {
+    let scope = decode_scope(row)?;
+    let root = StorageRootId(checked_u64(row, "storage_root_id")?);
+    let entry = optional_u64_column(row, "entry_id")?.map(InventoryEntryId);
+    let revision = optional_scan_session_id(row, "revision_id")?;
+    let walk = optional_scan_session_id(row, "walk_id")?;
+    let idle = checked_u32(row, "idle_timeout_seconds")?;
+    let status = Status::parse_database("scan_requests.status", string_column(row, "status")?)?;
+    let id = ScanRequestId(checked_u64(row, "id")?);
+    if id.0 == 0
+        || root.0 == 0
+        || checked_u64(row, "linked_root")? != root.0
+        || !(1..=86400).contains(&idle)
+        || status == Status::Running
+        || entry.is_some() != matches!(scope, ScanScope::Verify(_))
+        || entry.is_some() != revision.or(walk).is_some()
+        || entry.is_some()
+            && (checked_u64(row, "entry_root")? != root.0 || entry == Some(InventoryEntryId(0)))
+    {
+        return Err(invalid());
+    }
+    Ok(ScanRequest {
+        request_id: id,
+        storage_root_id: root,
+        scope,
+        entry_id: entry,
+        expected_inventory_id: revision,
+        waiting_for_session_id: walk,
+        status,
+        reason: row.try_get("reason").map_err(database)?,
+        attempts: 0,
+        scan_session_id: None,
+        ticket_id: None,
+        membership_session_id: None,
+        observation_count: 0,
+        idle_timeout_seconds: idle,
+    })
+}
+
+fn validate_count(request: &ScanRequest, n: u32) -> Result<(), VoomError> {
+    let file = request.entry_id.is_some();
+    let valid = match request.status {
+        Status::Waiting => n == 0,
+        Status::Retry => file && n == 1,
+        Status::Blocked => n == 0 || (file && n == 1),
+        Status::Superseded => file && n <= 1,
+        Status::Cancelled => true,
+        Status::Admitted | Status::Running | Status::Succeeded | Status::Failed => n != 0,
+    };
+    let needs_reason = !matches!(
+        request.status,
+        Status::Waiting | Status::Admitted | Status::Succeeded
+    );
+    if !valid
+        || n > if file { 2 } else { 1 }
+        || request.reason.is_some() != needs_reason
+        || request
+            .reason
+            .as_ref()
+            .is_some_and(|reason| reason.trim_ascii().is_empty() || reason.contains('\0'))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn validate_outcome(
+    request: &ScanRequest,
+    session: &ScanSession,
+    ticket: &Ticket,
+    routing: bool,
+    current: bool,
+) -> Result<(), VoomError> {
+    let reason = session
+        .terminal_reason
+        .as_ref()
+        .map(ScanTerminalReason::as_str);
+    let stale = session.status == SessionStatus::Stale;
+    let failed = session.status == SessionStatus::Failed;
+    // The owner can supply any valid failure text. Only the stored origin
+    // distinguishes rejection from failed routing after lease settlement.
+    if routing
+        && (!failed
+            || ticket.state != TicketState::Failed
+            || reason != Some(format!("routing ticket {} failed", ticket.id).as_str()))
+    {
+        return Err(invalid());
+    }
+    let retryable = (stale || routing)
+        && session.observation_count == 0
+        && request.entry_id.is_some()
+        && request.attempts == 0;
+    // Only an interrupted first attempt can acquire a later dependency.
+    if request
+        .waiting_for_session_id
+        .is_some_and(|id| id > session.id)
+        && !retryable
+    {
+        return Err(invalid());
+    }
+    let same_reason = reason == request.reason.as_deref();
+    let valid = if current {
+        match request.status {
+            Status::Admitted => matches!(
+                session.status,
+                SessionStatus::Requested | SessionStatus::Running
+            ),
+            Status::Succeeded => session.status == SessionStatus::Succeeded,
+            Status::Failed => (failed || stale) && same_reason && !retryable,
+            Status::Cancelled => {
+                (session.status == SessionStatus::Cancelled && same_reason) || retryable
+            }
+            Status::Retry => retryable && same_reason,
+            Status::Blocked | Status::Superseded => retryable,
+            Status::Running | Status::Waiting => false,
+        }
+    } else {
+        retryable
+    };
+    if valid { Ok(()) } else { Err(invalid()) }
+}

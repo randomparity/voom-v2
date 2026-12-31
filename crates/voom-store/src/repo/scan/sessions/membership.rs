@@ -401,7 +401,7 @@ async fn check_groups(
     let completed = prior.status == ScanSessionStatus::Succeeded;
     if completed {
         // Paired group and sighting loss is visible only to the ledger.
-        super::validate_completion_ledger_in_tx(tx, prior).await?;
+        super::validate_completion_ledger_in_tx(tx, prior, None).await?;
         if count != prior.observation_count {
             return Err(VoomError::database("invalid completed inventory coverage"));
         }
@@ -652,6 +652,66 @@ fn superseded() -> VoomError {
     VoomError::Conflict("verification requires a current completed inventory. Run scan --root <id> --inventory-only and inventory list --root <id>".to_owned())
 }
 
+/// The live verification and its recorded observation must agree with
+/// the same identity and ordered membership facts.
+#[must_use]
+pub fn matches_inventory(observation: &super::ScanObservation, group: &InventoryGroup) -> bool {
+    let Some(evidence) = &observation.evidence else {
+        return false;
+    };
+    let primary = &group.primary;
+    observation.provider_relative_locator == primary.provider_relative_locator
+        && observation.provider_object_identity == primary.provider_object_identity
+        && observation.size_bytes == primary.size_bytes
+        && voom_core::format_iso8601(observation.modified_at) == primary.modified_at
+        && evidence.size_bytes == primary.size_bytes
+        && time::OffsetDateTime::parse(
+            &evidence.modified_at,
+            &time::format_description::well_known::Rfc3339,
+        ) == Ok(observation.modified_at)
+        && evidence.file_key.is_some_and(|key| {
+            format!("dev={};ino={}", key.dev, key.ino) == primary.provider_object_identity
+        })
+        && evidence.sidecars.len() == group.sidecars.len()
+        && evidence
+            .sidecars
+            .iter()
+            .zip(&group.sidecars)
+            .all(|(seen, saved)| {
+                seen.provider_relative_locator == saved.provider_relative_locator.as_str()
+                    && Some(seen.role.as_str()) == saved.kind.as_deref()
+                    && seen.size_bytes == saved.size_bytes
+            })
+}
+
+/// Sidecar observations carry digests but omit object identity and mtime.
+/// Bind the ordered, typed facts delivered at start to the admitted revision.
+pub fn group_digest(
+    revision: ScanSessionId,
+    group: &InventoryGroup,
+) -> Result<[u8; 32], VoomError> {
+    let encoded = serde_json::to_vec(&(revision, group))
+        .map_err(|e| VoomError::database_context("encode verification membership", e))?;
+    Ok(*blake3::hash(&encoded).as_bytes())
+}
+
+// Historical reads check the selected sighting on its original revision.
+// A newer inventory can change current eligibility without changing this group.
+pub(super) async fn historical_group_in_tx(
+    tx: &mut StoreTx<'_>,
+    source: &ScanSession,
+    path: &ProviderRelativeLocator,
+) -> Result<InventoryGroup, VoomError> {
+    let (observed, saved) = group_sighting(tx, source, path.as_str())
+        .await?
+        .ok_or_else(|| VoomError::database("missing completed inventory observation"))?;
+    decode_group(
+        &saved.ok_or_else(|| VoomError::database("missing completed inventory group"))?,
+        &observed,
+        false,
+    )
+}
+
 impl SqliteScanSessionRepo {
     /// Return the selected group and the indexed sighting that supports it.
     pub async fn pinned_group_in_tx(
@@ -670,14 +730,7 @@ impl SqliteScanSessionRepo {
             .await?
             .ok_or_else(|| VoomError::database("missing inventory revision"))?;
         let bound = self.inventory_lease_in_tx(tx, &source).await?;
-        let (observed, saved) = group_sighting(tx, &source, path.as_str())
-            .await?
-            .ok_or_else(|| VoomError::database("missing completed inventory observation"))?;
-        let group = decode_group(
-            &saved.ok_or_else(|| VoomError::database("missing completed inventory group"))?,
-            &observed,
-            false,
-        )?;
+        let group = historical_group_in_tx(tx, &source, path).await?;
         if source.scope != ScanScope::Inventory
             || source.status != ScanSessionStatus::Succeeded
             || source.storage_root_id != session.storage_root_id

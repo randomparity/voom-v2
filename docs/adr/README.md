@@ -172,3 +172,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0189](0189-scorers-are-workers.md) | Scorers of picture quality are workers | Accepted |
 | [0190](0190-apply-include-and-exclude-patterns.md) | Scans apply the include and exclude patterns of a root | Accepted |
 | [0191](0191-rebuild-film-pictures.md) | Rebuild the pictures of a film when the policy asks for it | Accepted |
+| [0192](0192-verification-requests.md) | Store verification intent separately from scan attempts | Proposed |

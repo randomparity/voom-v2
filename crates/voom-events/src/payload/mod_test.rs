@@ -57,6 +57,7 @@ fn _event_variants_are_exhaustive(e: &Event) {
         Event::StorageRootValidationLost(_) => {}
         Event::StorageRootReactivated(_) => {}
         Event::StorageRootRetired(_) => {}
+        Event::ScanRequestChanged(_) => {}
         Event::ScanSessionRequested(_) => {}
         Event::ScanSessionStarted(_) => {}
         Event::ScanObservationBatchAccepted(_) => {}
@@ -295,6 +296,13 @@ fn event_kind_matches_serde_tag() {
             storage_root_id: voom_core::StorageRootId(1),
             owner_node_id: Some(voom_core::NodeId(1)),
             root_epoch: 1,
+        }),
+        Event::ScanRequestChanged(ScanRequestChangedPayload {
+            scan_request_id: voom_core::ScanRequestId(10),
+            storage_root_id: voom_core::StorageRootId(20),
+            status: voom_core::ScanRequestStatus::Waiting,
+            scan_session_id: None,
+            ticket_id: None,
         }),
         Event::ScanSessionRequested(ScanSessionLifecyclePayload {
             scan_session_id: voom_core::ScanSessionId(1),
