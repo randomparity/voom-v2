@@ -236,7 +236,15 @@ pub(crate) async fn pump_scan_session(
     {
         Ok(outcome) => outcome,
         Err(failure) => {
-            fail_session_best_effort(scan_client, context, failure.session, &failure.reason);
+            let scope = failure.session.and_then(|id| scan_scope(dispatch, id).ok());
+            fail_session_best_effort(
+                scan_client,
+                context,
+                failure.session,
+                &failure.reason,
+                scope,
+            )
+            .await;
             LeaseOutcome::Failure(failure.class, failure.reason, json!({}))
         }
     }
@@ -569,11 +577,12 @@ async fn record_contribution(
 
 /// Best-effort terminal failure of the durable session. A rejected or lost
 /// fail call must not mask the original failure: the lease still settles Fail.
-fn fail_session_best_effort(
+async fn fail_session_best_effort(
     scan_client: &ControlPlaneClient,
     context: &ScanPumpContext,
     session: Option<ScanSessionId>,
     reason: &str,
+    scope: Option<ScanScope>,
 ) {
     let Some(session) = session else {
         return;
@@ -589,9 +598,16 @@ fn fail_session_best_effort(
     };
     let client = scan_client.clone();
     let node_id = context.node_id;
-    drop(tokio::spawn(async move {
+    let report = async move {
         let _ = client.fail_scan_session(node_id, session, &request).await;
-    }));
+    };
+    if matches!(scope, Some(ScanScope::Verify(_))) {
+        // A known rejection must reach the session while we still hold the
+        // lease. Bound the wait even for clients with unbounded retries.
+        let _ = tokio::time::timeout(crate::client::REQUEST_TIMEOUT, report).await;
+    } else {
+        drop(tokio::spawn(report));
+    }
 }
 
 /// Terminal reasons are bounded at 1024 bytes; keep the head, which carries
