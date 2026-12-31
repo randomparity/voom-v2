@@ -22,7 +22,10 @@ isolated media for acceptance. No fresh SMB counters are available.
    before its group exists. Keep the expected walk separate from a
    confirmed membership. During a full walk wait for its result, then
    require the saved group to remain current. Never use the full walk
-   itself as a group source.
+   itself as a group source. Keep the validated historical revision
+   as a waiting key even if this full walk has already touched the
+   entry. A live entry with no saved inventory during a full walk
+   waits on the walk alone and cannot acquire a group from it.
 2. Persist the ID, root, scope, timeout and selection before allocating
    work. Serialize competing submissions. Reuse only an outstanding
    verification for that root, primary and expected revision. Preserve
@@ -48,7 +51,9 @@ isolated media for acceptance. No fresh SMB counters are available.
    publication, cancel the linked session and retire outstanding routing.
    Keep published evidence on cancellation or failure after acceptance.
    Retry only interrupted verification before an accepted batch, once,
-   using a fresh session, pin and ticket. Preserve earlier attempts.
+   using a fresh session, pin and ticket. Validate counters against
+   the batch and observation ledger and publication flag first. A
+   contradiction is a database error. Preserve earlier attempts.
    Never retry a cancelled request or an unsuccessful traversal.
 6. The existing API recovery pass processes expired sessions, lease loss
    and failed routing before admitting waiting work. Serialize readmission
@@ -64,7 +69,9 @@ isolated media for acceptance. No fresh SMB counters are available.
   waiting, blocked, admitted, running, retry, cancelled, superseded,
   failed and succeeded outcomes, including accepted count and reason.
 - A queued `scan --no-wait` reports its request. A waited scan follows
-  the request into the existing terminal polling path. Preserve immediate
+  the request into the existing terminal polling path. If the request
+  ends before admission, stop polling and emit one error envelope
+  carrying the request ID, state and reason. Preserve immediate
   scan envelopes, duplicate walk errors and retained-sighting warnings.
 - Verify cancellation, expiry, replay, restart, traversal priority,
   publication fencing and atomic rollback against SQLite. On the generated
