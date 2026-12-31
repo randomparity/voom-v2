@@ -429,7 +429,8 @@ VideoToolbox keeps claim/crash/retirement checks in a separate database.
 ### 3. Scan the library
 
 For a large first import, start with metadata. Back up an existing database
-before applying migrations with `voom init`. Direct verification uses migration
+and deploy matching binaries before applying migrations with `voom init`.
+Direct verification uses migration
 0066 (physical 26) and durable requests use 0067 (physical 27). Migration
 0068 (physical 28) records which scan session published the verification.
 Follow the [release procedure](../release-process.md) to
@@ -501,42 +502,15 @@ inventory and select the listed entry again. A later inventory attempt, even
 an interrupted one, or a later full sighting of that path requires a fresh
 inventory. No background sweep starts on its own.
 
-#### Check verification coverage
-
-```
-voom inventory coverage --root 7
-voom inventory list --root 7 --state pending --path 'Films/' --limit 20
-voom inventory list --root 7 --state retry
-```
-
-Each command reads one snapshot. Neither starts verification. The
-reporting phase of ADR 0193 keeps verification explicit. Issue #1463
-tracks scheduling and root limits.
-
-- `verified` includes full-scan evidence. A later inventory retains
-  verification only while sightings and membership agree. Check
-  `oldest_verification_age_seconds` and per-entry `verification_age_seconds`.
-  Ages are whole seconds, zero for future timestamps and null if unknown.
-- `pending` selects current groups lacking verification, including active
-  work. `missing`, `stale` (changed root epoch) and `ungrouped` (other
-  entries without current membership) explain exclusions. States can
-  overlap. A latest `request` status such as `failed`, `retry` or
-  `cancelled` can coexist with older verification. Check `attempts`,
-  `reason` and, after interruption, `retry_reason` on that request.
-- `pending_bytes` sums per-entry `logical_bytes` for unverified current
-  groups and queued refreshes or retries once each, excluding active
-  reads. One attempt estimates three primary lengths (hash plus two
-  probe rechecks) and one length per sidecar. Values above the unsigned
-  64-bit range are decimal strings. Actual hash, tool and network bytes
-  are null when unmeasured. Additional tool reads and file growth can
-  change actual use. This estimate cannot predict SMB traffic.
-
-Filter by a literal case-sensitive path substring and one state or
-request status. Repeat both filters with `--after-id` set to
-`next_cursor` until that field disappears. Each page can see newer
-data. If the catalog contradicts a publication or membership record,
-preserve the catalog and logs for diagnosis. Avoid editing timestamps
+Listing and selection check retained proof against the publishing scan,
+intervening inventories and the current group. Even a failed verification
+can leave a saved group assignment. If the catalog contradicts these facts,
+selection can return a database error before a request enters the queue.
+Preserve the database and inspect the scan history. Do not edit timestamps
 or session references by hand.
+
+This phase adds proof checks. Coverage and filters are tracked in #1464,
+and drain scheduling and root limits in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug
 binaries, run `python3 scripts/inventory-membership.py`. It generates 5,463

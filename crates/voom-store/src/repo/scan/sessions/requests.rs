@@ -31,8 +31,6 @@ pub struct ScanRequest {
     pub status: Status,
     pub reason: Option<String>,
     pub attempts: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub retry_reason: Option<String>,
     pub scan_session_id: Option<ScanSessionId>,
     pub ticket_id: Option<TicketId>,
     pub membership_session_id: Option<ScanSessionId>,
@@ -287,16 +285,6 @@ impl SqliteScanSessionRepo {
             _ => return Err(invalid()),
         };
         validate_outcome(request, &session, &ticket, routing, n == total)?;
-        if n == 1
-            && (routing || session.status == SessionStatus::Stale)
-            && request.entry_id.is_some()
-            && session.observation_count == 0
-        {
-            request.retry_reason = session
-                .terminal_reason
-                .as_ref()
-                .map(|reason| reason.as_str().to_owned());
-        }
         request.attempts = n;
         request.scan_session_id = Some(session_id);
         request.ticket_id = Some(ticket_id);
@@ -370,7 +358,6 @@ fn decode_request(row: &SqliteRow) -> Result<ScanRequest, VoomError> {
         status,
         reason: row.try_get("reason").map_err(database)?,
         attempts: 0,
-        retry_reason: None,
         scan_session_id: None,
         ticket_id: None,
         membership_session_id: None,

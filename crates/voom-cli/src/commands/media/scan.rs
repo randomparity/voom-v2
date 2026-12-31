@@ -73,7 +73,6 @@ pub async fn inventory(
     command: InventoryCommand,
 ) -> io::Result<i32> {
     let label = match command {
-        InventoryCommand::Coverage { .. } => "inventory coverage",
         InventoryCommand::List { .. } => "inventory list",
         InventoryCommand::Verify { .. } => "inventory verify",
         InventoryCommand::Status { .. } => "inventory status",
@@ -88,34 +87,24 @@ pub async fn inventory(
             root,
             after_id,
             limit,
-            path,
-            state,
         } => {
             match cp
-                .inventory_listing(
+                .inventory_page(
                     StorageRootId(root),
                     after_id.map(InventoryEntryId),
                     limit + 1,
-                    path.as_deref(),
-                    state.as_deref(),
                 )
                 .await
             {
                 Ok(mut items) => {
                     let cursor = if items.len() > limit as usize {
                         items.pop();
-                        items.last().map(|item| item.entry.id.0)
+                        items.last().map(|item| item.id.0)
                     } else {
                         None
                     };
                     emit_ok_page(label, items, cursor, Some(local), Vec::new()).map(|()| 0)
                 }
-                Err(e) => emit_voom_error(label, &e, local),
-            }
-        }
-        InventoryCommand::Coverage { root } => {
-            match cp.inventory_coverage(StorageRootId(root)).await {
-                Ok(data) => emit_ok(label, data, Some(local), Vec::new()).map(|()| 0),
                 Err(e) => emit_voom_error(label, &e, local),
             }
         }

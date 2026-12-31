@@ -59,17 +59,6 @@ pub enum InventoryCommand {
         after_id: Option<u64>,
         #[arg(long,default_value_t=100,value_parser=clap::value_parser!(u32).range(1..=1000))]
         limit: u32,
-        /// Literal substring of the provider-relative path.
-        #[arg(long)]
-        path: Option<String>,
-        /// Verification state or latest request status.
-        #[arg(long,value_parser=["verified","pending","stale","missing","ungrouped","waiting","admitted","running","retry","blocked","superseded","succeeded","failed","cancelled"])]
-        state: Option<String>,
-    },
-    /// Show verification coverage, pending bytes and exclusions.
-    Coverage {
-        #[arg(long)]
-        root: u64,
     },
     /// Show a queued or admitted scan request and its progress.
     Status {

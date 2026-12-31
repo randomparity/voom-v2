@@ -4868,14 +4868,8 @@ mod batch_publication {
 
     async fn reject_bad_proof(f: &Fixture) {
         let cp = &f.cp;
-        assert!(matches!(
-            cp.inventory_listing(f.root_id, None, 32, None, None).await,
-            Err(voom_core::VoomError::Database { .. })
-        ));
-        assert!(matches!(
-            cp.inventory_coverage(f.root_id).await,
-            Err(voom_core::VoomError::Database { .. })
-        ));
+        let events = total_event_count(cp).await;
+        let page = cp.inventory_page(f.root_id, None, 32).await;
         let (entry, before): (i64, i64) = sqlx::query_as(
             "SELECT id,(SELECT count(*) FROM scan_requests) FROM inventory_entries
              WHERE provider_relative_locator='a.mkv'",
@@ -4888,11 +4882,72 @@ mod batch_publication {
             cp.request_inventory_verification(id, 30).await,
             Err(voom_core::VoomError::Database { .. })
         ));
+        assert_eq!(events, total_event_count(cp).await);
+        assert!(matches!(page, Err(voom_core::VoomError::Database { .. })));
         let after: i64 = sqlx::query_scalar("SELECT count(*) FROM scan_requests")
             .fetch_one(cp.pool_for_test())
             .await
             .unwrap();
         assert_eq!(before, after);
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_selection_checks_members_before_queueing() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        let entries = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        select_entry(&f, entries[1].id).await;
+        // b keeps admission busy. The request and event for a must never commit.
+        sqlx::query(
+            "UPDATE inventory_groups SET sidecars_json='[[]]' WHERE primary_locator='a.mkv'",
+        )
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_selection_checks_assignments_even_without_a_batch() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        let (id, lease) = select_group(&f).await;
+        cp.fail_scan_session(fail_input(&f, id, "before-batch"))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), cp.clock().now())
+            .await
+            .unwrap();
+        let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        select_entry(&f, entries[1].id).await;
+        // A singleton decodes successfully but disagrees with the first assignment.
+        sqlx::query("UPDATE inventory_groups SET sidecars_json='[]' WHERE primary_locator='a.mkv'")
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_selection_checks_every_inherited_binding() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        verify_keyed_group(&f).await;
+        let middle = publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        assert!(
+            f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
+                .verified_at
+                .is_some()
+        );
+        // The publisher and the new group both check out independently.
+        sqlx::query("UPDATE scan_sessions SET scoped_lease_id=NULL WHERE id=?")
+            .bind(i64::try_from(middle.0).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
     }
 
     #[tokio::test]
@@ -4902,9 +4957,10 @@ mod batch_publication {
             whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
             let middle = publish_inventory(&f, &["a"], vec![]).await;
             publish_inventory(&f, &["a"], vec![]).await;
-            assert_eq!(
-                f.cp.inventory_coverage(f.root_id).await.unwrap().verified,
-                1
+            assert!(
+                f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
+                    .verified_at
+                    .is_some()
             );
             sqlx::query("UPDATE scan_observations SET ordinal=7 WHERE scan_session_id=?")
                 .bind(if publisher {
@@ -4924,9 +4980,10 @@ mod batch_publication {
         let f = fixture().await;
         let revision = publish_inventory(&f, &["a"], vec![]).await;
         whole_scan(&f, vec![seen("a.mkv", 'a', None)]).await;
-        assert_eq!(
-            f.cp.inventory_coverage(f.root_id).await.unwrap().ungrouped,
-            1
+        assert!(
+            f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
+                .membership_session_id
+                .is_none()
         );
         // The old reference still resolves, but cannot restore eligibility
         // after a newer full sighting, even one that supplied no proof.
@@ -4962,15 +5019,16 @@ mod batch_publication {
             .unread
             .push(ProviderRelativeLocator::new("a.mkv".into()).unwrap());
         f.cp.complete_scan_session(input).await.unwrap();
-        assert_eq!(
-            f.cp.inventory_coverage(f.root_id).await.unwrap().verified,
-            1
+        assert!(
+            f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
+                .verified_at
+                .is_some()
         );
         assert_eq!(
             whole_scan(&f, vec![seen("b.mkv", 'b', Some("other"))]).await,
             1
         );
-        assert_eq!(f.cp.inventory_coverage(f.root_id).await.unwrap().missing, 1);
+        assert!(f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].missing);
         sqlx::query(
             "UPDATE inventory_entries SET missing=0,
             verified_at=(SELECT accepted_at FROM scan_observation_batches WHERE scan_session_id=1),
@@ -5066,12 +5124,13 @@ mod batch_publication {
 
         // The latest request checks a newer revision. Retained evidence still
         // depends on the revision pinned by the first request.
-        let cancelled = cp
-            .inventory_listing(f.root_id, None, 1, None, Some("cancelled"))
-            .await
-            .unwrap();
-        assert_eq!(cancelled[0].entry.id, entry);
-        assert!(cancelled[0].entry.verified_at.is_some());
+        assert_eq!(
+            cp.scan_request(refresh.request_id).await.unwrap().status,
+            voom_core::ScanRequestStatus::Cancelled
+        );
+        let cancelled = cp.inventory_page(f.root_id, None, 1).await.unwrap();
+        assert_eq!(cancelled[0].id, entry);
+        assert!(cancelled[0].verified_at.is_some());
         assert!(cp.scan_request(first).await.is_ok());
         sqlx::query("UPDATE scan_sessions SET scoped_lease_id=NULL WHERE id=?")
             .bind(i64::try_from(source.0).unwrap())
@@ -5101,7 +5160,7 @@ mod batch_publication {
         ] {
             let f=fixture().await;
             whole_scan(&f,vec![with_sidecar(seen("a.mkv",'a',Some("movie")),"a.srt",'5')]).await;
-            assert_eq!(f.cp.inventory_coverage(f.root_id).await.unwrap().verified,1);
+            assert!(f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].verified_at.is_some());
             sqlx::query(damage).execute(f.cp.pool_for_test()).await.unwrap();
             reject_bad_proof(&f).await;
         }
@@ -5117,7 +5176,11 @@ mod batch_publication {
             if inherited {
                 publish_inventory(&f, &["a"], vec![keyed_group()]).await;
             }
-            assert_eq!(cp.inventory_coverage(f.root_id).await.unwrap().verified, 1);
+            assert!(
+                cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
+                    .verified_at
+                    .is_some()
+            );
             // Correctly typed evidence still has to match its pinned file.
             for inode in [3, 2] {
                 sqlx::query("UPDATE scan_observations SET evidence_json=json_set(evidence_json,'$.file_key.ino',?) WHERE scan_session_id=?")
@@ -5156,15 +5219,13 @@ mod batch_publication {
             whole_scan(&f, vec![file]).await;
             for n in [1, expected] {
                 assert_eq!(
-                    cp.inventory_listing(f.root_id, None, 32, None, Some("verified"))
+                    cp.inventory_page(f.root_id, None, 32)
                         .await
                         .unwrap()
-                        .len(),
+                        .iter()
+                        .filter(|e| e.verified_at.is_some())
+                        .count(),
                     n
-                );
-                assert_eq!(
-                    cp.inventory_coverage(f.root_id).await.unwrap().verified,
-                    u64::try_from(n).unwrap()
                 );
                 publish_inventory(&f, &["a"], vec![]).await;
             }
@@ -5177,108 +5238,19 @@ mod batch_publication {
         let cp = &f.cp;
         whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
         publish_inventory(&f, &["b"], vec![]).await;
-        let report = cp.inventory_coverage(f.root_id).await.unwrap();
-        assert_eq!(
-            (report.missing, report.pending, report.pending_bytes),
-            (1, 1, 3)
-        );
+        let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(entries[0].missing && !entries[1].missing);
         publish_inventory(&f, &["a"], vec![]).await;
-        assert_eq!(cp.inventory_coverage(f.root_id).await.unwrap().verified, 0);
+        assert!(
+            cp.inventory_page(f.root_id, None, 2)
+                .await
+                .unwrap()
+                .iter()
+                .all(|entry| entry.verified_at.is_none())
+        );
         sqlx::query("UPDATE inventory_entries SET verified_at=(SELECT accepted_at FROM scan_observation_batches WHERE scan_session_id=1),
             verified_session_id=1,withheld_location_id=NULL WHERE provider_relative_locator='a.mkv'").execute(cp.pool_for_test()).await.unwrap();
         reject_bad_proof(&f).await;
-    }
-
-    #[tokio::test]
-    async fn inventory_projection_counts_wide_costs_and_filters_before_pagination() {
-        let f = fixture().await;
-        let cp = &f.cp;
-        let (id, lease) = start_reinventory(&f).await;
-        let mut large = seen("x%.mkv", 'a', None);
-        large.size_bytes = u64::try_from(i64::MAX).unwrap();
-        cp.accept_scan_observation_batch(batch_of(
-            &f,
-            id,
-            0,
-            "sizes",
-            vec![large, seen("y.mkv", 'b', None)],
-        ))
-        .await
-        .unwrap();
-        cp.complete_scoped_scan_session(complete_input(&f, id, "sizes-done", Some(0), 2), Some(0))
-            .await
-            .unwrap();
-        cp.release_lease(lease.id, json!({}), T0).await.unwrap();
-        let report = cp.inventory_coverage(f.root_id).await.unwrap();
-        assert_eq!(report.pending_bytes, 27_670_116_110_564_327_424);
-        let data = serde_json::to_value(report).unwrap();
-        assert_eq!(data["pending_bytes"], "27670116110564327424");
-        assert_eq!(data["measured_network_bytes"], json!(null));
-        let first = cp
-            .inventory_listing(f.root_id, None, 1, Some("%"), Some("pending"))
-            .await
-            .unwrap();
-        assert_eq!(first.len(), 1);
-        let second = cp
-            .inventory_listing(f.root_id, Some(first[0].entry.id), 1, None, Some("pending"))
-            .await
-            .unwrap();
-        assert_eq!(second[0].entry.provider_relative_locator.as_str(), "y.mkv");
-        assert!(
-            cp.inventory_listing(f.root_id, None, 1, None, Some("typo"))
-                .await
-                .is_err()
-        );
-        cp.remote_recover(T0).await.unwrap();
-        assert_eq!(session_count(cp).await, 1);
-    }
-
-    #[tokio::test]
-    async fn inventory_projection_preserves_age_across_cancelled_refresh() {
-        let f = fixture().await;
-        let cp = &f.cp;
-        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
-        verify_keyed_group(&f).await;
-        f.clock.advance(Duration::seconds(5));
-        cp.remote_recover(cp.clock().now()).await.unwrap();
-        assert_eq!(
-            session_count(cp).await,
-            2,
-            "already verified group was not selected"
-        );
-        let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
-        cp.request_inventory_verification(entries[1].id, 30)
-            .await
-            .unwrap();
-        let ScanRunOutcome::Queued(request) = cp
-            .request_inventory_verification(entries[0].id, 30)
-            .await
-            .unwrap()
-        else {
-            panic!("second request must wait for the active group")
-        };
-        let queued = cp.inventory_coverage(f.root_id).await.unwrap();
-        assert_eq!(
-            (queued.pending, queued.pending_bytes),
-            (1, 4),
-            "a refresh reserves bytes without discarding proof"
-        );
-        cp.cancel_scan_request(request.request_id).await.unwrap();
-        let report = cp.inventory_coverage(f.root_id).await.unwrap();
-        assert_eq!(
-            (report.verified, report.oldest_verification_age_seconds),
-            (1, Some(5))
-        );
-        assert_eq!(report.pending_bytes, 0);
-        for state in ["verified", "cancelled"] {
-            assert_eq!(
-                cp.inventory_listing(f.root_id, None, 1, None, Some(state))
-                    .await
-                    .unwrap()
-                    .len(),
-                1
-            );
-        }
     }
 
     async fn request_state(f: &Fixture, entry: voom_core::InventoryEntryId) -> (i64, String, i64) {
@@ -5689,16 +5661,6 @@ mod batch_publication {
         f.clock.advance(Duration::seconds(6));
         cp.remote_recover(cp.clock().now()).await.unwrap();
         assert_eq!(request_state(&f, entry).await.2, 2);
-        let items = cp
-            .inventory_listing(f.root_id, None, 1, None, Some("admitted"))
-            .await
-            .unwrap();
-        let request = items[0].request.as_ref().unwrap();
-        assert_eq!(request.attempts, 2);
-        assert!(
-            request.retry_reason.is_some(),
-            "retain the interruption after readmission"
-        );
         assert!(
             cp.accept_scan_observation_batch(batch_of(
                 &f,
@@ -6037,13 +5999,6 @@ mod batch_publication {
             .unwrap();
         let retry = cp.scan_request(id).await.unwrap();
         assert_eq!(retry.status, voom_core::ScanRequestStatus::Retry);
-        let items = cp
-            .inventory_listing(f.root_id, None, 1, None, Some("retry"))
-            .await
-            .unwrap();
-        let request = items[0].request.as_ref().unwrap();
-        assert!(request.retry_reason.is_some());
-        assert_eq!(request.retry_reason, retry.retry_reason);
         assert_eq!(retry.waiting_for_session_id, Some(scan));
         cp.fail_scan_session(fail_input(&f, scan, "failed-walk"))
             .await
@@ -6051,8 +6006,6 @@ mod batch_publication {
         cp.remote_recover(cp.clock().now()).await.unwrap();
         let blocked = cp.scan_request(id).await.unwrap();
         assert_eq!(blocked.status, voom_core::ScanRequestStatus::Blocked);
-        let report = cp.inventory_coverage(f.root_id).await.unwrap();
-        assert_eq!((report.blocked, report.pending_bytes), (1, 3));
         assert_eq!(
             (blocked.attempts, blocked.scan_session_id),
             (1, Some(first))
