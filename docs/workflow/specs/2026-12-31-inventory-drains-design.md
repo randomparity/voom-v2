@@ -49,7 +49,14 @@ or changed membership. Never infer publication from a hash alone. Validate
 the root, epoch, scope, path, timestamp against the accepted batch and
 observation identity, size, modification time and evidence before using
 the projection. A direct selected observation on a present entry needs
-its publication. Full observations can lack published evidence. Missing
+its publication. Full observations can lack published evidence.
+A full publication can differ from discovery size or mtime. Require
+agreement for reuse and for pinned selections. Check proven publication
+or nonpublication against an unmoved location present at scan start.
+Reject restored proof across an inventory omission, attributable full
+retirement or an intervening change in discovery or group. Reject lost
+proof where uninterrupted inheritance is established. An unread full
+gap can be ambiguous. Preserve the existing full-scan semantics. Missing
 or contradictory references are database errors before classification,
 even for stale entries. Do not discard valid proof because an accepted
 batch's session later failed. Keep existing owner and publication checks.
@@ -78,7 +85,9 @@ outcomes and skipped requests consume neither bytes nor turns.
 Examine at most 32 candidates in priority order per pass. Calculate each price from the checked historical
 group. Store no per-request price. Persist an unfinished search by last
 inspected request ID per priority and the remaining capacity at inspection.
-Never store a cursor for an admitted item. Continue through an oversize
+Cross-check each boundary against the inspected request's independently
+stored remaining capacity. A shifted boundary or false capacity is a
+database error. Never store a cursor for an admitted item. Continue through an oversize
 prefix even if several windows elapsed at equal capacity. Clear the search
 on increased capacity, a traversal, an upgrade from background, admission
 (including a retry), or a complete search with no fit. End a search with
