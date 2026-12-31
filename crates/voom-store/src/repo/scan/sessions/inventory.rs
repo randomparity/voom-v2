@@ -314,9 +314,10 @@ async fn validate_publication(
         id == latest,
         verified_at,
     )?;
-    if verified_at.is_some() {
+    // A cleared timestamp does not remove the direct evidence used below.
+    if let Some(proof) = &observed.evidence {
         validate_proof_shape(&source)?;
-        validate_sidecar_metadata(observed.evidence.as_ref().ok_or_else(invalid_publication)?)?;
+        validate_sidecar_metadata(proof)?;
     }
     let publication = established_publication(&source, &session, &observed)?;
     let selected = matches!(session.scope, ScanScope::Verify(_));

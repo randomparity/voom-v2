@@ -5594,6 +5594,91 @@ mod batch_publication {
         reject_bad_proof(&f).await;
     }
 
+    async fn cleared_direct_proof(selected: bool) -> Fixture {
+        let f = fixture().await;
+        if selected {
+            publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+            verify_keyed_group(&f).await;
+        } else {
+            whole_scan(
+                &f,
+                vec![with_sidecar(
+                    seen("a.mkv", 'a', Some("movie")),
+                    "a.srt",
+                    '5',
+                )],
+            )
+            .await;
+        }
+        assert!(
+            f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
+                .verified_at
+                .is_some()
+        );
+        // Only the sidecar identity changes for selected proof. For full
+        // proof the primary also changes, ending inheritance before comparison.
+        let mut changed = keyed_group();
+        changed.sidecars[0].provider_object_identity = "replacement".into();
+        publish_inventory(&f, &["a", "b"], vec![changed]).await;
+        let entries = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(entries[0].verified_at.is_none());
+        select_entry(&f, entries[1].id).await;
+        f
+    }
+
+    #[tokio::test]
+    async fn inventory_cleared_direct_evidence_allows_a_new_request() {
+        for selected in [true, false] {
+            let f = cleared_direct_proof(selected).await;
+            let id = f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+            f.cp.request_inventory_verification(id, 30).await.unwrap();
+            let (_, status, attempts) = request_state(&f, id).await;
+            assert_eq!((status.as_str(), attempts), ("waiting", 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_cleared_direct_evidence_requires_named_sidecars() {
+        for selected in [true, false] {
+            let f = cleared_direct_proof(selected).await;
+            // Keep every decoded fact identical to the original sidecar.
+            let changed = sqlx::query(
+                "UPDATE scan_observations SET evidence_json=json_set(evidence_json,
+                 '$.sidecars[0]',json_array('a.srt','external_subtitle',?,1))
+                 WHERE evidence_json IS NOT NULL",
+            )
+            .bind("5".repeat(64))
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            reject_bad_proof(&f).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_cleared_direct_evidence_requires_valid_full_sidecar_metadata() {
+        for (path, value) in [
+            (
+                "$.sidecars[0].provider_relative_locator",
+                r#""../other.srt""#,
+            ),
+            ("$.sidecars[0].size_bytes", "9223372036854775808"),
+        ] {
+            let f = cleared_direct_proof(false).await;
+            sqlx::query(
+                "UPDATE scan_observations SET evidence_json=json_set(evidence_json,?,json(?))
+                 WHERE evidence_json IS NOT NULL",
+            )
+            .bind(path)
+            .bind(value)
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+            reject_bad_proof(&f).await;
+        }
+    }
+
     #[tokio::test]
     async fn inventory_projection_retained_full_proof_requires_named_valid_sidecars() {
         for damage in [
