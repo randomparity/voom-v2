@@ -12,7 +12,7 @@ use serde::Serialize;
 use voom_control_plane::scan::{RootScanBlocked, ScanRequest, ScanRunOutcome};
 use voom_core::{
     ErrorCode, InventoryEntryId, ScanRequestId, ScanRequestStatus as Status, ScanScope,
-    ScanSessionId, StorageRootId, VoomError,
+    StorageRootId, VoomError,
 };
 
 use crate::commands::common::open_control_plane;
@@ -67,26 +67,12 @@ impl From<RootScanBlocked> for BlockedData {
     }
 }
 
-fn inventory_result(
-    label: &'static str,
-    local: Local,
-    result: Result<impl Serialize, VoomError>,
-) -> io::Result<i32> {
-    match result {
-        Ok(data) => emit_ok(label, data, Some(local), Vec::new()).map(|()| 0),
-        Err(e) => emit_voom_error(label, &e, local),
-    }
-}
-
 pub async fn inventory(
     database_url: &str,
     local: Local,
     command: InventoryCommand,
 ) -> io::Result<i32> {
     let label = match command {
-        InventoryCommand::Drain { .. } => "inventory drain",
-        InventoryCommand::Pause { .. } => "inventory pause",
-        InventoryCommand::Resume { .. } => "inventory resume",
         InventoryCommand::Coverage { .. } => "inventory coverage",
         InventoryCommand::List { .. } => "inventory list",
         InventoryCommand::Verify { .. } => "inventory verify",
@@ -127,88 +113,53 @@ pub async fn inventory(
                 Err(e) => emit_voom_error(label, &e, local),
             }
         }
-        InventoryCommand::Drain {
-            root,
-            inventory_id,
-            budget_bytes,
-            window_seconds,
-        } => inventory_result(
-            label,
-            local,
-            cp.drain_inventory(
-                StorageRootId(root),
-                ScanSessionId(inventory_id),
-                budget_bytes,
-                window_seconds,
-            )
-            .await,
-        ),
-        InventoryCommand::Pause { root } => inventory_result(
-            label,
-            local,
-            cp.pause_inventory(StorageRootId(root), true, None).await,
-        ),
-        InventoryCommand::Resume { root, budget_bytes } => inventory_result(
-            label,
-            local,
-            cp.pause_inventory(StorageRootId(root), false, budget_bytes)
-                .await,
-        ),
-        InventoryCommand::Coverage { root } => inventory_result(
-            label,
-            local,
-            cp.inventory_coverage(StorageRootId(root)).await,
-        ),
+        InventoryCommand::Coverage { root } => {
+            match cp.inventory_coverage(StorageRootId(root)).await {
+                Ok(data) => emit_ok(label, data, Some(local), Vec::new()).map(|()| 0),
+                Err(e) => emit_voom_error(label, &e, local),
+            }
+        }
         InventoryCommand::Status { request_id } | InventoryCommand::Cancel { request_id } => {
             let id = ScanRequestId(request_id);
             let cancel = matches!(command, InventoryCommand::Cancel { .. });
             inventory_request(&cp, id, cancel, label, local).await
         }
         InventoryCommand::Verify { id } => {
-            inventory_verify(&cp, InventoryEntryId(id), label, local).await
+            match cp
+                .request_inventory_verification(InventoryEntryId(id), DEFAULT_IDLE_TIMEOUT_SECONDS)
+                .await
+            {
+                Ok(ScanRunOutcome::Queued(request)) => {
+                    emit_ok(label, request, Some(local), Vec::new()).map(|()| 0)
+                }
+                Ok(ScanRunOutcome::Requested(r)) => emit_ok(
+                    label,
+                    serde_json::json!({
+                        "request_id":r.request_id,
+                        "status":r.status,
+                        "scan_session_id":r.scan_session_id,
+                        "ticket_id":r.ticket_id,
+                        "membership_session_id":r.membership_session_id,
+                    }),
+                    Some(local),
+                    Vec::new(),
+                )
+                .map(|()| 0),
+                Ok(ScanRunOutcome::Blocked(blocked)) => {
+                    emit_err_with_data_and_warnings(
+                        label,
+                        BlockedData::from(blocked),
+                        ErrorCode::Blocked.as_str(),
+                        "verification root is blocked".to_owned(),
+                        None,
+                        Some(local),
+                        Vec::new(),
+                    )?;
+                    Ok(2)
+                }
+                Err(e) => emit_voom_error(label, &e, local),
+            }
         }
-    }
-}
-
-async fn inventory_verify(
-    cp: &voom_control_plane::ControlPlane,
-    id: InventoryEntryId,
-    label: &'static str,
-    local: Local,
-) -> io::Result<i32> {
-    match cp
-        .request_inventory_verification(id, DEFAULT_IDLE_TIMEOUT_SECONDS)
-        .await
-    {
-        Ok(ScanRunOutcome::Queued(request)) => {
-            emit_ok(label, request, Some(local), Vec::new()).map(|()| 0)
-        }
-        Ok(ScanRunOutcome::Requested(r)) => emit_ok(
-            label,
-            serde_json::json!({
-                "request_id":r.request_id,
-                "status":r.status,
-                "scan_session_id":r.scan_session_id,
-                "ticket_id":r.ticket_id,
-                "membership_session_id":r.membership_session_id,
-            }),
-            Some(local),
-            Vec::new(),
-        )
-        .map(|()| 0),
-        Ok(ScanRunOutcome::Blocked(blocked)) => {
-            emit_err_with_data_and_warnings(
-                label,
-                BlockedData::from(blocked),
-                ErrorCode::Blocked.as_str(),
-                "verification root is blocked".to_owned(),
-                None,
-                Some(local),
-                Vec::new(),
-            )?;
-            Ok(2)
-        }
-        Err(e) => emit_voom_error(label, &e, local),
     }
 }
 

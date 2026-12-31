@@ -130,7 +130,7 @@ const MIGRATION_0062_SQL: &str = include_str!("../../../migrations/0062_quality_
 const MIGRATION_0063_SQL: &str =
     include_str!("../../../migrations/0063_video_profile_deinterlace_film.sql");
 
-/// Migration 0068 (physical version 28) stores opt-in root limits and inventory progress.
+/// Migration 0068 (physical version 28) records the inventory proof publisher.
 const MIGRATION_0068_SQL: &str = include_str!("../../../migrations/0068_inventory_drains.sql");
 
 /// Migration 0067 (physical version 27) records scan requests and their attempts.
@@ -346,7 +346,7 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
         ),
         Migration::new(
             28,
-            Cow::Borrowed("inventory_drains"),
+            Cow::Borrowed("inventory_proof"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0068_SQL),
             false,

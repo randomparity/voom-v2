@@ -6633,6 +6633,43 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_projection_preserves_pre_index_full_sightings() {
+        for marked in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            remove_batch_update_guard(&pool).await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let first = w.start(ScanScope::Full).await;
+            // Both acceptance formats predate the first indexed sighting.
+            w.repo
+                .accepted_batch_in_tx(&mut w.tx, batch(first, 0, 'a', vec![full(1)]))
+                .await
+                .unwrap();
+            w.finish(first).await;
+            if !marked {
+                sqlx::query("UPDATE scan_observation_batches SET published_at_acceptance=0")
+                    .execute(w.tx.raw_conn())
+                    .await
+                    .unwrap();
+            }
+            w.legacy(film(1), false).await;
+            let id: i64 = sqlx::query_scalar("SELECT id FROM inventory_entries")
+                .fetch_one(w.tx.raw_conn())
+                .await
+                .unwrap();
+            let (entry, rev) = SqliteScanSessionRepo::inventory_selection_in_tx(
+                &mut w.tx,
+                voom_core::InventoryEntryId(u64::try_from(id).unwrap()),
+            )
+            .await
+            .unwrap();
+            assert_eq!((entry.verified_at, rev), (None, None));
+            w.tx.commit().await.unwrap();
+            let page = w.repo.inventory_page(w.root, None, 1).await.unwrap();
+            assert_eq!(page[0].verified_at, None);
+        }
+    }
+
+    #[tokio::test]
     async fn first_inventory_does_not_invent_proof_for_a_pre_index_full_batch() {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;

@@ -31,7 +31,6 @@ pub struct ScanRequest {
     pub status: Status,
     pub reason: Option<String>,
     pub attempts: u32,
-    pub background: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_reason: Option<String>,
     pub scan_session_id: Option<ScanSessionId>,
@@ -359,11 +358,7 @@ fn decode_request(row: &SqliteRow) -> Result<ScanRequest, VoomError> {
     let idle = checked_u32(row, "idle_timeout_seconds")?;
     let status = Status::parse_database("scan_requests.status", string_column(row, "status")?)?;
     let id = ScanRequestId(checked_u64(row, "id")?);
-    let background = super::drains::flag(row, "background")?;
-    let included = super::drains::flag(row, "included")?;
     if id.0 == 0
-        || (background && !included)
-        || (included && revision.is_none())
         || root.0 == 0
         || checked_u64(row, "linked_root")? != root.0
         || !(1..=86400).contains(&idle)
@@ -385,7 +380,6 @@ fn decode_request(row: &SqliteRow) -> Result<ScanRequest, VoomError> {
         status,
         reason: row.try_get("reason").map_err(database)?,
         attempts: 0,
-        background,
         retry_reason: None,
         scan_session_id: None,
         ticket_id: None,
@@ -672,12 +666,8 @@ impl SqliteScanSessionRepo {
         tx: &mut StoreTx<'_>,
     ) -> Result<Vec<StorageRootId>, VoomError> {
         let rows = sqlx::query(
-            "SELECT storage_root_id FROM (
-               SELECT storage_root_id FROM scan_requests WHERE status IN ('waiting','retry')
-               UNION SELECT storage_root_id FROM inventory_drains d
-                 WHERE visited<>total OR cursor IS NOT (
-                    SELECT max(primary_locator) FROM inventory_groups WHERE session_id=d.inventory_id)
-             ) r WHERE NOT EXISTS (
+            "SELECT DISTINCT storage_root_id FROM scan_requests r
+             WHERE status IN ('waiting','retry') AND NOT EXISTS (
                 SELECT 1 FROM scan_sessions s WHERE s.storage_root_id=r.storage_root_id
                 AND s.status IN ('requested','running'))
              ORDER BY storage_root_id",
@@ -729,22 +719,11 @@ impl SqliteScanSessionRepo {
             self.request_in_tx(tx, ScanRequestId(checked_u64(&row, "id")?))
                 .await?;
         }
-        Self::reset_search_in_tx(tx, session.storage_root_id).await?;
         sqlx::query(
             "UPDATE scan_requests SET walk_id=? WHERE storage_root_id=? AND scope='verify'
             AND revision_id IS NOT NULL AND status IN ('waiting','retry')
             AND (walk_id IS NULL OR
               EXISTS(SELECT 1 FROM scan_sessions WHERE id=walk_id AND status='succeeded'))",
-        )
-        .bind(i64_from_u64(session.id.0, "blocking walk")?)
-        .bind(i64_from_u64(session.storage_root_id.0, "walk root")?)
-        .execute(tx.raw_conn())
-        .await
-        .map_err(database)?;
-        sqlx::query(
-            "UPDATE inventory_drains SET walk_id=? WHERE storage_root_id=? AND visited<total
-            AND (walk_id IS NULL OR EXISTS(
-                SELECT 1 FROM scan_sessions WHERE id=walk_id AND status='succeeded'))",
         )
         .bind(i64_from_u64(session.id.0, "blocking walk")?)
         .bind(i64_from_u64(session.storage_root_id.0, "walk root")?)

@@ -1254,17 +1254,17 @@ async fn migration_0068_preserves_existing_queue() {
             .migrations_applied,
         1
     );
-    let row: (String, i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT status,background,included,(SELECT count(*) FROM verification_limits),
-         (SELECT count(*) FROM inventory_drains) FROM scan_requests",
+    let row: (String, i64) = sqlx::query_as(
+        "SELECT status,(SELECT count(*) FROM sqlite_master
+         WHERE name IN ('verification_limits','inventory_drains')) FROM scan_requests",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(
         row,
-        ("waiting".into(), 0, 0, 0, 0),
-        "upgrade must not opt in or demote an existing request"
+        ("waiting".into(), 0),
+        "the evidence migration keeps existing requests without adding scheduling"
     );
     assert_eq!(
         crate::init::init_on(&pool)

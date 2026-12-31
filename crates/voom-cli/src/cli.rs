@@ -63,33 +63,10 @@ pub enum InventoryCommand {
         #[arg(long)]
         path: Option<String>,
         /// Verification state or latest request status.
-        #[arg(long,value_parser=["verified","pending","stale","missing","ungrouped","oversize","waiting","admitted","running","retry","blocked","superseded","succeeded","failed","cancelled"])]
+        #[arg(long,value_parser=["verified","pending","stale","missing","ungrouped","waiting","admitted","running","retry","blocked","superseded","succeeded","failed","cancelled"])]
         state: Option<String>,
     },
-    /// Select a complete inventory and configure the root's verification budget.
-    Drain {
-        #[arg(long)]
-        root: u64,
-        #[arg(long)]
-        inventory_id: u64,
-        #[arg(long,value_parser=clap::value_parser!(u64).range(1..=9223372036854775807))]
-        budget_bytes: u64,
-        #[arg(long,value_parser=clap::value_parser!(u32).range(1..))]
-        window_seconds: u32,
-    },
-    /// Pause new verifications on a configured root. Admitted work can finish.
-    Pause {
-        #[arg(long)]
-        root: u64,
-    },
-    /// Resume verification and optionally raise the cap without resetting use.
-    Resume {
-        #[arg(long)]
-        root: u64,
-        #[arg(long,value_parser=clap::value_parser!(u64).range(1..=9223372036854775807))]
-        budget_bytes: Option<u64>,
-    },
-    /// Show verification coverage, exclusions and drain progress.
+    /// Show verification coverage, pending bytes and exclusions.
     Coverage {
         #[arg(long)]
         root: u64,

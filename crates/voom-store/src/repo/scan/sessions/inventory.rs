@@ -117,15 +117,17 @@ pub(super) const SELECT_ENTRY: &str =
         AND publisher.storage_root_id=i.storage_root_id AND publisher.scope IN ('full','verify')
       ORDER BY d.scan_session_id DESC LIMIT 1) AS direct_id,
     (SELECT max(id) FROM scan_sessions WHERE storage_root_id=i.storage_root_id AND scope='inventory') AS latest_inventory,
-    g.session_id AS grouped_revision, v.inventory_session_id AS verified_revision,
+    inventory_lease.id AS inventory_lease, g.session_id AS grouped_revision, v.inventory_session_id AS verified_revision,
     l.id AS verification_lease, s.scope, s.target_locator,
     o.provider_relative_locator, o.size_bytes, o.modified_at, s.storage_root_id AS observed_root,
     s.root_epoch AS observed_epoch, r.root_epoch AS current_epoch
     FROM inventory_entries i LEFT JOIN scan_sessions s ON s.id = i.last_session_id
     LEFT JOIN library_roots r ON r.id = i.storage_root_id
-    LEFT JOIN scan_sessions source ON source.id=i.membership_session_id
-        AND source.scope='inventory' AND source.status='succeeded'
-        AND source.storage_root_id=i.storage_root_id AND source.scoped_lease_id IS NOT NULL
+    LEFT JOIN scan_sessions source ON source.id=(
+        SELECT max(id) FROM scan_sessions WHERE storage_root_id=i.storage_root_id
+        AND scope='inventory' AND status='succeeded')
+        AND source.scoped_lease_id IS NOT NULL
+    LEFT JOIN leases inventory_lease ON inventory_lease.id=source.scoped_lease_id
     LEFT JOIN inventory_groups g ON g.session_id=source.id
         AND g.primary_locator=i.provider_relative_locator
     LEFT JOIN verification_membership v ON v.session_id=i.last_session_id
@@ -162,6 +164,7 @@ async fn validate_publication(
     row: &sqlx::sqlite::SqliteRow,
     missing: bool,
     verified_at: Option<OffsetDateTime>,
+    boundary: &mut Option<(ScanSessionId, u64)>,
 ) -> Result<(), VoomError> {
     held_location(row, verified_at)?;
     let publisher = super::optional_scan_session_id(row, "verified_session_id")?;
@@ -176,20 +179,27 @@ async fn validate_publication(
     }
     let latest = ScanSessionId(checked_u64(row, "last_session_id")?);
     let path = string_column(row, "provider_relative_locator")?;
-    let source=sqlx::query(
-        "SELECT s.*,o.*,b.published_at_acceptance,b.accepted_at,
-         incarnation.node_id=s.owner_node_id AS owner_incarnation_valid,
+    let sql = proof_sql(
+        "SELECT o.*,o.scan_session_id AS incoming_ordinal,
          l.id AS live_id,l.epoch AS live_epoch,v.size_bytes AS live_size,v.content_hash AS live_hash
-         FROM scan_sessions s
-         LEFT JOIN node_incarnations incarnation ON incarnation.incarnation_id=s.owner_incarnation_id
-         LEFT JOIN scan_observations o ON o.scan_session_id=s.id AND o.provider_relative_locator=?1
-         LEFT JOIN scan_observation_batches b ON b.scan_session_id=s.id AND b.sequence=o.batch_sequence
-         LEFT JOIN file_locations l ON l.storage_root_id=s.storage_root_id AND l.address_state='rooted'
+         FROM scan_observations o
+         LEFT JOIN file_locations l ON l.storage_root_id=?3 AND l.address_state='rooted'
            AND l.provider_relative_locator=?1 AND l.retired_at IS NULL
-         LEFT JOIN file_versions v ON v.id=l.file_version_id WHERE s.id=?2")
-        .bind(&path).bind(i64_from_u64(id.0,"publication")?).fetch_one(tx.raw_conn()).await
-        .map_err(|e|VoomError::database_context("inventory publication",e))?;
+         LEFT JOIN file_versions v ON v.id=l.file_version_id
+         WHERE o.provider_relative_locator=?1 AND o.scan_session_id=?2",
+    );
+    let source = sqlx::query(&sql)
+        .bind(&path)
+        .bind(i64_from_u64(id.0, "publication")?)
+        .bind(i64_from_u64(
+            checked_u64(row, "storage_root_id")?,
+            "inventory root",
+        )?)
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("inventory publication", e))?;
     let session = super::row_to_mutation_session(&source)?;
+    let batch = validate_prior_batch(&source, &session)?;
     let observed = super::decode_observation_row(&source).map_err(|_| invalid_publication())?;
     // Prior full batches processed only at completion predate this index.
     if !super::published_at_acceptance(&source)?
@@ -228,6 +238,14 @@ async fn validate_publication(
             let (unchanged, certain) = check_inheritance(tx, &session, latest, &observed).await?;
             possible &= unchanged;
             required &= agrees && unchanged && certain;
+            // A full batch can predate the index. Only a witnessed index
+            // boundary makes loss of inherited proof demonstrable.
+            if !selected && required && verified_at.is_none() {
+                if boundary.is_none() {
+                    *boundary = Some(indexed_from(tx, session.storage_root_id).await?);
+                }
+                required = boundary.is_some_and(|start| (id, batch.sequence) >= start);
+            }
         }
     }
     if (verified_at.is_some() && !possible) || (verified_at.is_none() && required) {
@@ -295,40 +313,42 @@ async fn check_inheritance(
 ) -> Result<(bool, bool), VoomError> {
     let mut certain = true;
     let mut after = source.id;
-    while after < latest {
-        let rows=sqlx::query(
-            "SELECT s.id,s.scope,s.status,s.root_epoch,o.*,b.published_at_acceptance,b.accepted_at,
+    let sql = proof_sql(
+            "SELECT s.id AS incoming_ordinal,s.scope AS walk_scope,s.status AS walk_status,o.*,
                 CASE WHEN s.scoped_lease_id IS NOT NULL AND s.status='succeeded' THEN s.id END AS grouped_source,
                 g.sidecars_json AS group_members,old.session_id AS previous_group,old.sidecars_json AS previous_members,
                 EXISTS(SELECT 1 FROM file_locations l WHERE l.retired_by_scan_session_id=s.id
                   AND l.storage_root_id=?1 AND l.provider_relative_locator=?2) AS retired
              FROM scan_sessions s LEFT JOIN scan_observations o
                 ON o.scan_session_id=s.id AND o.provider_relative_locator=?2
-             LEFT JOIN scan_observation_batches b ON b.scan_session_id=s.id AND b.sequence=o.batch_sequence
              LEFT JOIN inventory_groups g ON g.session_id=s.id AND g.primary_locator=?2
              LEFT JOIN inventory_groups old ON old.primary_locator=?2 AND old.session_id=(
                 SELECT id FROM scan_sessions WHERE storage_root_id=?1 AND scope='inventory'
                   AND status='succeeded' AND id<s.id ORDER BY id DESC LIMIT 1)
              WHERE s.storage_root_id=?1 AND s.scope IN ('inventory','full')
-                AND s.id>?3 AND s.id<=?4 ORDER BY s.id LIMIT 32")
-            .bind(i64_from_u64(source.storage_root_id.0,"inventory root")?)
+                AND s.id>?3 AND s.id<=?4 ORDER BY s.id LIMIT 32");
+    while after < latest {
+        let rows = sqlx::query(&sql)
+            .bind(i64_from_u64(source.storage_root_id.0, "inventory root")?)
             .bind(direct.provider_relative_locator.as_str())
-            .bind(i64_from_u64(after.0,"previous inventory")?)
-            .bind(i64_from_u64(latest.0,"current inventory")?)
-            .fetch_all(tx.raw_conn()).await.map_err(|e|VoomError::database_context("inventory proof continuity",e))?;
+            .bind(i64_from_u64(after.0, "previous inventory")?)
+            .bind(i64_from_u64(latest.0, "current inventory")?)
+            .fetch_all(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("inventory proof continuity", e))?;
         if rows.is_empty() {
             return Err(invalid_publication());
         }
         for row in rows {
-            after = ScanSessionId(checked_u64(&row, "id")?);
+            after = ScanSessionId(checked_u64(&row, "incoming_ordinal")?);
             if super::optional_scan_session_id(&row, "scan_session_id")?.is_none() {
                 if voom_core::ScanSessionStatus::parse_database(
                     "walk status",
-                    string_column(&row, "status")?,
+                    string_column(&row, "walk_status")?,
                 )? == voom_core::ScanSessionStatus::Succeeded
                 {
-                    if string_column(&row, "scope")? == "inventory"
-                        || super::drains::flag(&row, "retired")?
+                    if string_column(&row, "walk_scope")? == "inventory"
+                        || checked_u64(&row, "retired")? != 0
                     {
                         return Ok((false, true));
                     }
@@ -336,10 +356,12 @@ async fn check_inheritance(
                 }
                 continue;
             }
+            let inherited = super::row_to_mutation_session(&row)?;
+            validate_prior_batch(&row, &inherited)?;
             let sighting =
                 super::decode_observation_row(&row).map_err(|_| invalid_publication())?;
             supports_discovery(&row, &sighting, &ScanScope::Inventory, false, None)?;
-            if checked_u64(&row, "root_epoch")? != source.root_epoch
+            if inherited.root_epoch != source.root_epoch
                 || sighting.size_bytes != direct.size_bytes
                 || sighting.modified_at != direct.modified_at
                 || sighting.provider_object_identity != direct.provider_object_identity
@@ -355,6 +377,7 @@ async fn check_inheritance(
 pub(super) async fn entry(
     tx: &mut StoreTx<'_>,
     row: &sqlx::sqlite::SqliteRow,
+    boundary: &mut Option<(ScanSessionId, u64)>,
 ) -> Result<InventoryEntry, VoomError> {
     let root = StorageRootId(checked_u64(row, "storage_root_id")?);
     if root.0 != checked_u64(row, "observed_root")? {
@@ -363,7 +386,7 @@ pub(super) async fn entry(
         ));
     }
     let (missing, verified_at) = entry_state(row)?;
-    validate_publication(tx, row, missing, verified_at).await?;
+    validate_publication(tx, row, missing, verified_at, boundary).await?;
     let verified_at = verified_at.map(iso8601).transpose()?;
     let stale = checked_u64(row, "observed_epoch")? != checked_u64(row, "current_epoch")?;
     let revision = super::optional_scan_session_id(row, "membership_session_id")?;
@@ -374,7 +397,10 @@ pub(super) async fn entry(
         &string_column(row, "provider_relative_locator")?,
     )?;
     let grouped = super::optional_scan_session_id(row, "grouped_revision")?;
-    if revision != grouped || revision.is_some_and(|id| id > last_session_id) {
+    if revision != grouped
+        || revision.is_some_and(|id| id > last_session_id)
+        || (grouped.is_some() && super::optional_u64_column(row, "inventory_lease")?.is_none())
+    {
         return Err(VoomError::database("invalid inventory revision reference"));
     }
     // A pre-upgrade verification performed a new walk. It could have
@@ -5140,8 +5166,9 @@ impl SqliteScanSessionRepo {
         .await
         .map_err(|e| VoomError::database_context("list inventory", e))?;
         let mut entries = Vec::with_capacity(rows.len());
+        let mut boundary = None;
         for row in &rows {
-            entries.push(entry(&mut tx, row).await?);
+            entries.push(entry(&mut tx, row, &mut boundary).await?);
         }
         tx.commit()
             .await
@@ -5167,7 +5194,7 @@ impl SqliteScanSessionRepo {
             .map_err(|e| VoomError::database_context("inspect inventory", e))?
             .ok_or_else(not_found)?;
         Ok((
-            entry(tx, &row).await?,
+            entry(tx, &row, &mut None).await?,
             super::optional_scan_session_id(&row, "membership_session_id")?,
         ))
     }

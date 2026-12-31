@@ -500,75 +500,42 @@ inventory and select the listed entry again. A later inventory attempt, even
 an interrupted one, or a later full sighting of that path requires a fresh
 inventory. No background sweep starts on its own.
 
-#### Drain a captured inventory
-
-Inventory alone schedules no file verification. To opt in, use the
-`scan_session_id` of the latest successful `--inventory-only` run.
-An incomplete newer inventory prevents selection, even if it saw no files.
-For example, reserve up to 30 GiB of logical reads per hour on root 7
-from inventory session 42.
+#### Check verification coverage
 
 ```
-voom inventory drain --root 7 --inventory-id 42 --budget-bytes 32212254720 --window-seconds 3600
 voom inventory coverage --root 7
 voom inventory list --root 7 --state pending --path 'Films/' --limit 20
-voom inventory pause --root 7
-voom inventory list --root 7 --state oversize
-voom inventory resume --root 7 --budget-bytes 64424509440
+voom inventory list --root 7 --state retry
 ```
 
-The API recovery pass pages up to 32 captured primaries per idle root.
-Keep it running. The same selection with the original limits returns
-its saved cursor, even after a pause, budget increase or later selection.
-A newer inventory needs its own explicit drain after paging finishes.
-Reuse the current cap and original window length. The root keeps its
-budget, usage, pause and queue priority across restarts and selections.
+Each command reads one snapshot. Neither starts verification. The
+reporting phase of ADR 0193 keeps verification explicit. Issue #1463
+tracks scheduling and root limits.
 
-- `drain.visited` out of `drain.total` tracks selection, including skipped
-  verified groups. Top-level `superseded` counts lost membership during
-  paging and superseded requests linked to that capture once per key.
-  New arrivals need another inventory and selection. Paging can finish
-  with requests still waiting. Recovery prices up to 32 candidates per
-  idle pass from their saved groups. It remembers its position across
-  restarts and equal-capacity windows. A long oversize prefix may need
-  several passes. Increasing available capacity restarts the search.
-- On a configured root, even an idle `inventory verify` can return
-  `waiting`. Explicit requests take priority and promote matching work.
-  After three foreground admissions, the oldest eligible background
-  request has priority. Traversals still go first. A traversal checks
-  the history of every waiting request on that root before replacing
-  walk dependencies. Large queues can lengthen that transaction. If
-  recovery repeatedly times out, check the API logs, storage latency
-  and queue depth before retrying. Pause stops paging
-  and all new file admissions, including retries and explicit requests.
-  Admitted work may finish. Resume without a budget to keep the cap.
-- `limits.used_bytes` reserves three primary lengths (hash plus two
-  probe rechecks) and one length per sidecar on each admission, including
-  retries. Cancellation and failure do not refund a charge. Windows start
-  at opt-in and renew on admission after expiry. Coverage previews the
-  available window. A fitting request can pass a larger one. An oversize
-  group exceeds the entire cap and needs a raise. Raising the cap never
-  resets use. Budgets accept 1 through 9223372036854775807 bytes.
-- `pending_bytes` counts unverified current groups and queued refreshes
-  once per entry, excluding admitted work. Totals above the unsigned
-  64-bit range are decimal strings. Actual hash, tool and network byte
-  fields are null when unmeasured. Growth and tool reads can exceed
-  reservations. This budget cannot cap SMB traffic.
+- `verified` includes full-scan evidence. A later inventory retains
+  verification only while sightings and membership agree. Check
+  `oldest_verification_age_seconds` and per-entry `verification_age_seconds`.
+  Ages are whole seconds, zero for future timestamps and null if unknown.
+- `pending` selects current groups lacking verification, including active
+  work. `missing`, `stale` (changed root epoch) and `ungrouped` (other
+  entries without current membership) explain exclusions. States can
+  overlap. A latest `request` status such as `failed`, `retry` or
+  `cancelled` can coexist with older verification. Check `attempts`,
+  `reason` and, after interruption, `retry_reason` on that request.
+- `pending_bytes` sums per-entry `logical_bytes` for unverified current
+  groups and queued refreshes or retries once each, excluding active
+  reads. One attempt estimates three primary lengths (hash plus two
+  probe rechecks) and one length per sidecar. Values above the unsigned
+  64-bit range are decimal strings. Actual hash, tool and network bytes
+  are null when unmeasured. Additional tool reads and file growth can
+  change actual use. This estimate cannot predict SMB traffic.
 
-Coverage and list show the current root. `verified` includes full-scan
-evidence. A later inventory can retain a verification only while the
-sightings and membership still agree. If the catalog contradicts the
-recorded publication or queue position, recovery stops with a database
-error. Preserve the catalog and logs for diagnosis. Avoid editing
-timestamps or cursors by hand. Check `oldest_verification_age_seconds` and per-entry
-`verification_age_seconds`. Filter by literal case-sensitive path
-substring and one `--state`. Repeat both filters with `--after-id`.
-`pending` selects current groups lacking verification, including active
-work. `missing`, `stale` (changed root epoch) and `ungrouped` (other
-entries without current membership) explain exclusions. Filters can
-overlap. A latest `request` status such as `failed`, `retry` or `cancelled`
-can coexist with older verified evidence. Check `background`, `attempts`,
-`reason` and, after interruption, `retry_reason` on that request.
+Filter by a literal case-sensitive path substring and one state or
+request status. Repeat both filters with `--after-id` set to
+`next_cursor` until that field disappears. Each page can see newer
+data. If the catalog contradicts a publication or membership record,
+preserve the catalog and logs for diagnosis. Avoid editing timestamps
+or session references by hand.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug
 binaries, run `python3 scripts/inventory-membership.py`. It generates 5,463

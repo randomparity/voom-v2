@@ -1035,7 +1035,7 @@ async fn wait_for_queued_walk(pool: &sqlx::SqlitePool) -> i64 {
 }
 
 #[tokio::test]
-async fn inventory_drain_commands() {
+async fn inventory_reporting() {
     let seeded = seed().await;
     let root = voom_store::test_support::TEST_STORAGE_ROOT_ID.to_string();
     let run = |action: &str, args: &[&str], exit| {
@@ -1066,22 +1066,48 @@ async fn inventory_drain_commands() {
         run("list", &["--state", "unknown"], 1)["error"]["code"],
         "BAD_ARGS"
     );
-    for action in ["pause", "resume"] {
-        assert_eq!(run(action, &[], 2)["error"]["code"], "NOT_FOUND");
-    }
-    for (value, exit) in [("0", 1), ("30", 2)] {
-        let result = run(
-            "drain",
-            &[
-                "--inventory-id",
-                "1",
-                "--budget-bytes",
-                value,
-                "--window-seconds",
-                "10",
-            ],
-            exit,
-        );
-        assert!(result["error"]["code"].is_string());
+    let names = ["a.mp4", "b%.mp4", "c.mp4", "d%.mp4"];
+    let paths = names.map(|name| seeded.root.path().join(name));
+    let files: Vec<_> = names
+        .iter()
+        .zip(&paths)
+        .map(|(&locator, path)| {
+            std::fs::write(path, locator.as_bytes()).unwrap();
+            SeedFile {
+                locator,
+                path,
+                probe_snapshot: basic_mp4_probe_snapshot(),
+                sidecars: Vec::new(),
+            }
+        })
+        .collect();
+    let cp = ControlPlane::open(&seeded.url).await.unwrap();
+    seed_scanned_files(
+        &cp,
+        &seeded.url,
+        voom_store::test_support::TEST_STORAGE_ROOT_ID,
+        &files,
+    )
+    .await
+    .unwrap();
+    let mut filters = vec!["--state", "verified", "--path", "%", "--limit", "1"];
+    let first = run("list", &filters, 0);
+    assert_eq!(first["data"][0]["provider_relative_locator"], "b%.mp4");
+    let cursor = first["next_cursor"].as_u64().unwrap();
+    assert_eq!(first["data"][0]["id"], cursor);
+    let after = cursor.to_string();
+    filters.extend(["--after-id", &after]);
+    let last = run("list", &filters, 0);
+    assert_eq!(last["data"][0]["provider_relative_locator"], "d%.mp4");
+    assert!(last["data"][0]["id"].as_u64().unwrap() > cursor);
+    assert!(last.get("next_cursor").is_none());
+    assert!(coverage["data"].get("limits").is_none());
+    assert!(last["data"][0].get("oversize").is_none());
+    assert_eq!(
+        run("list", &["--state", "oversize"], 1)["error"]["code"],
+        "BAD_ARGS"
+    );
+    for action in ["pause", "resume", "drain"] {
+        assert_eq!(run(action, &[], 1)["error"]["code"], "BAD_ARGS");
     }
 }

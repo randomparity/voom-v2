@@ -5,9 +5,9 @@
 //! the durable session state machine and its remote routes' inputs; `publish`
 //! turns evidence into identity inside the completion transaction.
 
-mod drains;
 pub(crate) mod publish;
 mod recovery;
+mod reporting;
 mod requests;
 pub use voom_store::repo::scan::sessions::ScanRequest;
 pub mod run;

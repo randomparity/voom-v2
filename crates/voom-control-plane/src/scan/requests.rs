@@ -9,7 +9,7 @@ use voom_events::{Event, SubjectType, payload::ScanRequestChangedPayload};
 use voom_store::StoreTx;
 use voom_store::repo::execution::tickets::TicketState;
 use voom_store::repo::scan::sessions::{
-    NewScanRequest, ScanRequest, ScanSession, SqliteScanSessionRepo as Repo, VerificationLimits,
+    NewScanRequest, ScanRequest, ScanSession, SqliteScanSessionRepo as Repo,
 };
 use voom_store::tx::{begin_read_only, begin_read_then_write, begin_savepoint};
 
@@ -210,63 +210,14 @@ impl ControlPlane {
     ) -> Result<(), VoomError> {
         let mut tx = begin_read_then_write(&self.pool, "admit waiting scan").await?;
         let repo = self.scan_session_repo();
-        if repo.active_for_root_in_tx(&mut tx, root).await?.is_none() {
+        if repo.active_for_root_in_tx(&mut tx, root).await?.is_none()
+            && let Some(request) = repo.next_request_in_tx(&mut tx, root).await?
+        {
             // Waiting for the writer must not consume the new idle interval.
-            // The recovery cutoff is not a clock for replenishing the budget.
-            let clock = self.clock().now();
-            let now = clock.max(cutoff);
-            let head = repo.next_request_in_tx(&mut tx, root).await?;
-            let limits = Repo::limits_in_tx(&mut tx, root).await?;
-            if head.as_ref().is_some_and(|r| r.entry_id.is_none()) || limits.is_none() {
-                if let Some(request) = head {
-                    self.recover_request_in_tx(&mut tx, &request, now, None)
-                        .await?;
-                }
-            } else if let Some(mut limits) = limits
-                && !limits.paused
-            {
-                limits.at(clock)?;
-                if limits.foreground != 3 || !limits.searching() {
-                    self.select_page_in_tx(&mut tx, root, now).await?;
-                }
-                self.admit_priced_in_tx(&mut tx, &mut limits, now).await?;
-            }
+            let now = self.clock().now().max(cutoff);
+            self.recover_request_in_tx(&mut tx, &request, now).await?;
         }
         commit_tx(tx).await
-    }
-
-    async fn admit_priced_in_tx(
-        &self,
-        tx: &mut StoreTx<'_>,
-        limits: &mut VerificationLimits,
-        now: OffsetDateTime,
-    ) -> Result<(), VoomError> {
-        let repo = self.scan_session_repo();
-        let mut remaining = 32;
-        let reserved = limits.foreground == 3;
-        for background in [reserved, !reserved] {
-            let candidates =
-                Repo::priced_candidates_in_tx(tx, limits, background, remaining).await?;
-            for id in candidates {
-                let request = repo.request_in_tx(tx, id).await?;
-                self.recover_request_in_tx(tx, &request, now, Some(limits))
-                    .await?;
-                if repo
-                    .active_for_root_in_tx(tx, limits.storage_root_id)
-                    .await?
-                    .is_some()
-                {
-                    return Ok(());
-                }
-                limits.advance(background, id);
-                remaining -= 1;
-                if remaining == 0 {
-                    return limits.save_search_in_tx(tx).await;
-                }
-            }
-        }
-        limits.reset();
-        limits.save_search_in_tx(tx).await
     }
 
     async fn recover_request_in_tx(
@@ -274,7 +225,6 @@ impl ControlPlane {
         tx: &mut StoreTx<'_>,
         r: &ScanRequest,
         now: OffsetDateTime,
-        limits: Option<&mut VerificationLimits>,
     ) -> Result<(), VoomError> {
         let root = r.storage_root_id;
         let id = r.request_id;
@@ -322,18 +272,6 @@ impl ControlPlane {
                 .change_request_in_tx(tx, id, Status::Blocked, Some(reason.as_str()), now)
                 .await;
         }
-        let price = if let Some(window) = limits.as_ref() {
-            let price = self
-                .scan_session_repo()
-                .verification_cost_in_tx(tx, r)
-                .await?;
-            if price > u128::from(window.budget_bytes - window.used_bytes) {
-                return Ok(());
-            }
-            u64::try_from(price).map_err(|_| VoomError::database("invalid reservation"))?
-        } else {
-            0
-        };
         let input = NewScanRequest {
             root,
             scope: r.scope.clone(),
@@ -347,19 +285,7 @@ impl ControlPlane {
             .admit_scan_in_tx(&mut admission, &effective.root, &input, Some(r), now)
             .await
         {
-            Ok(_) => {
-                if let Some(window) = limits {
-                    window.reset();
-                    window.used_bytes += price;
-                    window.foreground = if r.background {
-                        0
-                    } else {
-                        (window.foreground + 1).min(3)
-                    };
-                    window.save_in_tx(&mut admission).await?;
-                }
-                commit_tx(admission).await
-            }
+            Ok(_) => commit_tx(admission).await,
             Err(VoomError::Conflict(reason)) => {
                 admission
                     .rollback()
