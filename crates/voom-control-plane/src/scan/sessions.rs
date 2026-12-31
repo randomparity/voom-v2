@@ -16,7 +16,7 @@ use voom_store::repo::execution::remote_idempotency::{
 use voom_store::repo::library::library_roots::EffectiveLibraryRoot;
 use voom_store::repo::scan::sessions::{
     CompleteScanSessionInput, NewScanObservationBatch, NewScanSession, ScanBatchOutcome,
-    ScanCompletionRecord, SqliteScanSessionRepo, is_completion_commit_lock_conflict,
+    ScanCompletionRecord, SqliteScanSessionRepo, group_digest, is_completion_commit_lock_conflict,
 };
 pub use voom_store::repo::scan::sessions::{
     ScanObservation, ScanReconciliationEvidence, ScanReconciliationPage, ScanReconciliationQuery,
@@ -329,7 +329,7 @@ impl ControlPlane {
                 if pin.lease_id == lease
                     && lease.is_some()
                     && &group.primary.provider_relative_locator == path
-                    && super::run::group_digest(pin.inventory_session_id, group)? == pin.digest =>
+                    && group_digest(pin.inventory_session_id, group)? == pin.digest =>
             {
                 Ok(())
             }

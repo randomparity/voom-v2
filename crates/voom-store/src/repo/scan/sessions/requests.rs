@@ -132,12 +132,14 @@ impl SqliteScanSessionRepo {
         Ok(request)
     }
 
+    // Validate the revision even while waiting. Only linked attempts pin
+    // a historical group. Both attempts must match the same digest.
     async fn revision_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         request: &ScanRequest,
         count: u32,
-    ) -> Result<Option<ScanSession>, VoomError> {
+    ) -> Result<Option<(ScanSession, [u8; 32])>, VoomError> {
         let Some(id) = request.expected_inventory_id else {
             return Ok(None);
         };
@@ -155,13 +157,15 @@ impl SqliteScanSessionRepo {
         {
             return Err(invalid());
         }
-        if count != 0 {
-            let ScanScope::Verify(path) = &request.scope else {
-                return Err(invalid());
-            };
-            super::membership::historical_group_in_tx(tx, &source, path).await?;
+        if count == 0 {
+            return Ok(None);
         }
-        Ok(Some(source))
+        let ScanScope::Verify(path) = &request.scope else {
+            return Err(invalid());
+        };
+        let group = super::membership::historical_group_in_tx(tx, &source, path).await?;
+        let digest = super::group_digest(source.id, &group)?;
+        Ok(Some((source, digest)))
     }
 
     async fn check_dependency_in_tx(
@@ -197,7 +201,7 @@ impl SqliteScanSessionRepo {
         tx: &mut StoreTx<'_>,
         request: &mut ScanRequest,
         row: &SqliteRow,
-        revision: Option<&ScanSession>,
+        revision: Option<&(ScanSession, [u8; 32])>,
         total: u32,
     ) -> Result<(), VoomError> {
         let session_id = ScanSessionId(checked_u64(row, "session_id")?);
@@ -233,10 +237,11 @@ impl SqliteScanSessionRepo {
         let inventory_lease = self.inventory_lease_in_tx(tx, &session).await?;
         match &session.scope {
             ScanScope::Verify(_) => {
-                let source = revision.ok_or_else(invalid)?;
+                let (source, digest) = revision.ok_or_else(invalid)?;
                 let pin = pin.ok_or_else(invalid)?;
                 if pin.ticket_id != ticket_id
                     || pin.inventory_session_id != source.id
+                    || &pin.digest != digest
                     || source.id >= session_id
                     || source.owner_node_id != session.owner_node_id
                     || source.root_epoch != session.root_epoch

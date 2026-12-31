@@ -376,6 +376,33 @@ async fn revisionless_keys_require_a_full_walk_and_only_outstanding_keys_are_uni
 }
 
 #[tokio::test]
+async fn a_right_sized_digest_must_still_bind_the_historical_group() {
+    let f = Fixture::admitted().await;
+    let digest: Vec<u8> = sqlx::query_scalar("SELECT digest FROM verification_groups")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let mut damaged = digest.clone();
+    damaged[0] ^= 1;
+    sqlx::query("UPDATE verification_groups SET digest=?")
+        .bind(damaged)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.corrupt(2).await;
+    sqlx::query("UPDATE verification_groups SET digest=?")
+        .bind(digest)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.read().await.unwrap().membership_session_id,
+        Some(ScanSessionId(1))
+    );
+    assert_eq!(f.linked(2).await.unwrap().unwrap().status, Status::Admitted);
+}
+
+#[tokio::test]
 async fn a_pin_requires_a_valid_historical_sighting_and_group() {
     let f = Fixture::admitted().await;
     for (damage, repair) in [

@@ -652,6 +652,17 @@ fn superseded() -> VoomError {
     VoomError::Conflict("verification requires a current completed inventory. Run scan --root <id> --inventory-only and inventory list --root <id>".to_owned())
 }
 
+/// Sidecar observations carry digests but omit object identity and mtime.
+/// Bind the ordered, typed facts delivered at start to the admitted revision.
+pub fn group_digest(
+    revision: ScanSessionId,
+    group: &InventoryGroup,
+) -> Result<[u8; 32], VoomError> {
+    let encoded = serde_json::to_vec(&(revision, group))
+        .map_err(|e| VoomError::database_context("encode verification membership", e))?;
+    Ok(*blake3::hash(&encoded).as_bytes())
+}
+
 // Historical reads check the selected sighting on its original revision.
 // A newer inventory can change current eligibility without changing this group.
 pub(super) async fn historical_group_in_tx(
