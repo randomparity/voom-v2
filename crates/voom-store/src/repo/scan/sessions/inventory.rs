@@ -117,7 +117,15 @@ pub(super) const SELECT_ENTRY: &str =
         AND publisher.storage_root_id=i.storage_root_id AND publisher.scope IN ('full','verify')
       ORDER BY d.scan_session_id DESC LIMIT 1) AS direct_id,
     (SELECT max(id) FROM scan_sessions WHERE storage_root_id=i.storage_root_id AND scope='inventory') AS latest_inventory,
-    inventory_lease.id AS inventory_lease, g.session_id AS grouped_revision, v.inventory_session_id AS verified_revision,
+    EXISTS(SELECT 1 FROM scan_observations later CROSS JOIN scan_sessions newer ON newer.id=later.scan_session_id
+      WHERE later.provider_relative_locator=i.provider_relative_locator AND later.scan_session_id>i.last_session_id
+        AND newer.storage_root_id=i.storage_root_id) AS superseded,
+    EXISTS(SELECT 1 FROM file_locations retired
+      WHERE retired.storage_root_id=i.storage_root_id AND retired.provider_relative_locator=i.provider_relative_locator
+        AND retired.retired_by_scan_session_id>i.last_session_id) AS later_retirement,
+    source.id AS completed_inventory, source.scoped_lease_id, inventory_lease.id AS inventory_lease,
+    primary_file.scan_session_id AS expected_revision, g.session_id AS grouped_revision,
+    v.inventory_session_id AS verified_revision,
     l.id AS verification_lease, s.scope, s.target_locator,
     o.provider_relative_locator, o.size_bytes, o.modified_at, s.storage_root_id AS observed_root,
     s.root_epoch AS observed_epoch, r.root_epoch AS current_epoch
@@ -126,8 +134,10 @@ pub(super) const SELECT_ENTRY: &str =
     LEFT JOIN scan_sessions source ON source.id=(
         SELECT max(id) FROM scan_sessions WHERE storage_root_id=i.storage_root_id
         AND scope='inventory' AND status='succeeded')
-        AND source.scoped_lease_id IS NOT NULL
     LEFT JOIN leases inventory_lease ON inventory_lease.id=source.scoped_lease_id
+    LEFT JOIN scan_observations primary_file ON primary_file.scan_session_id=source.id
+        AND primary_file.provider_relative_locator=i.provider_relative_locator
+        AND source.scoped_lease_id IS NOT NULL
     LEFT JOIN inventory_groups g ON g.session_id=source.id
         AND g.primary_locator=i.provider_relative_locator
     LEFT JOIN verification_membership v ON v.session_id=i.last_session_id
@@ -386,20 +396,37 @@ pub(super) async fn entry(
         ));
     }
     let (missing, verified_at) = entry_state(row)?;
+    let last_session_id = ScanSessionId(checked_u64(row, "last_session_id")?);
+    let completed = super::optional_scan_session_id(row, "completed_inventory")?;
+    // Inventory completion proves absence. A full walk may leave a path
+    // unread, so require an attributed retirement to infer absence there.
+    if checked_u64(row, "superseded")? != 0
+        || (!missing
+            && (completed.is_some_and(|id| id > last_session_id)
+                || checked_u64(row, "later_retirement")? != 0))
+    {
+        return Err(VoomError::database(
+            "inventory sighting contradicts later history",
+        ));
+    }
     validate_publication(tx, row, missing, verified_at, boundary).await?;
     let verified_at = verified_at.map(iso8601).transpose()?;
     let stale = checked_u64(row, "observed_epoch")? != checked_u64(row, "current_epoch")?;
     let revision = super::optional_scan_session_id(row, "membership_session_id")?;
     let latest = super::optional_scan_session_id(row, "latest_inventory")?;
-    let last_session_id = ScanSessionId(checked_u64(row, "last_session_id")?);
     let locator = ProviderRelativeLocator::parse_database(
         "inventory locator",
         &string_column(row, "provider_relative_locator")?,
     )?;
+    // A bound completion publishes a group for each observed primary,
+    // including singletons. A missing group and link cannot vouch for each other.
+    let expected = super::optional_scan_session_id(row, "expected_revision")?;
     let grouped = super::optional_scan_session_id(row, "grouped_revision")?;
     if revision != grouped
+        || grouped != expected
         || revision.is_some_and(|id| id > last_session_id)
-        || (grouped.is_some() && super::optional_u64_column(row, "inventory_lease")?.is_none())
+        || super::optional_u64_column(row, "scoped_lease_id")?
+            != super::optional_u64_column(row, "inventory_lease")?
     {
         return Err(VoomError::database("invalid inventory revision reference"));
     }

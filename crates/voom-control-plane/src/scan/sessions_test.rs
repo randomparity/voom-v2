@@ -4920,8 +4920,71 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_projection_requires_the_latest_sighting_on_the_root() {
+        let f = fixture().await;
+        let revision = publish_inventory(&f, &["a"], vec![]).await;
+        whole_scan(&f, vec![seen("a.mkv", 'a', None)]).await;
+        assert_eq!(
+            f.cp.inventory_coverage(f.root_id).await.unwrap().ungrouped,
+            1
+        );
+        // The old reference still resolves, but cannot restore eligibility
+        // after a newer full sighting, even one that supplied no proof.
+        sqlx::query("UPDATE inventory_entries SET last_session_id=?")
+            .bind(i64::try_from(revision.0).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_respects_an_omission_without_a_later_sighting() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a"], vec![]).await;
+        publish_inventory(&f, &["b"], vec![]).await;
+        sqlx::query(
+            "UPDATE inventory_entries SET missing=0 WHERE provider_relative_locator='a.mkv'",
+        )
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_distinguishes_retirement_from_a_full_unread_gap() {
+        let f = fixture().await;
+        whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
+        let full = running_session(&f, 30).await;
+        let mut input = complete_input(&f, full.id, "unread", None, 0);
+        input
+            .unread
+            .push(ProviderRelativeLocator::new("a.mkv".into()).unwrap());
+        f.cp.complete_scan_session(input).await.unwrap();
+        assert_eq!(
+            f.cp.inventory_coverage(f.root_id).await.unwrap().verified,
+            1
+        );
+        assert_eq!(
+            whole_scan(&f, vec![seen("b.mkv", 'b', Some("other"))]).await,
+            1
+        );
+        assert_eq!(f.cp.inventory_coverage(f.root_id).await.unwrap().missing, 1);
+        sqlx::query(
+            "UPDATE inventory_entries SET missing=0,
+            verified_at=(SELECT accepted_at FROM scan_observation_batches WHERE scan_session_id=1),
+            verified_session_id=1 WHERE provider_relative_locator='a.mkv'",
+        )
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
     async fn inventory_projection_requires_the_latest_group_and_lease() {
-        for target in ["missing", "redirected", "unbound"] {
+        for target in ["missing", "redirected", "unbound", "lost_group"] {
             let f = fixture().await;
             let old = publish_inventory(&f, &["a"], vec![]).await;
             let current = publish_inventory(&f, &["a"], vec![]).await;
@@ -4934,6 +4997,14 @@ mod batch_publication {
             } else {
                 sqlx::query("UPDATE inventory_entries SET membership_session_id=?")
                     .bind((target == "redirected").then_some(i64::try_from(old.0).unwrap()))
+                    .execute(f.cp.pool_for_test())
+                    .await
+                    .unwrap();
+            }
+            if target == "lost_group" {
+                // A completed bound walk installs even singleton groups.
+                sqlx::query("DELETE FROM inventory_groups WHERE session_id=?")
+                    .bind(i64::try_from(current.0).unwrap())
                     .execute(f.cp.pool_for_test())
                     .await
                     .unwrap();
@@ -5038,6 +5109,11 @@ mod batch_publication {
         let cp = &f.cp;
         whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
         publish_inventory(&f, &["b"], vec![]).await;
+        let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!(
+            (report.missing, report.pending, report.pending_bytes),
+            (1, 1, 3)
+        );
         publish_inventory(&f, &["a"], vec![]).await;
         assert_eq!(cp.inventory_coverage(f.root_id).await.unwrap().verified, 0);
         sqlx::query("UPDATE inventory_entries SET verified_at=(SELECT accepted_at FROM scan_observation_batches WHERE scan_session_id=1),
@@ -5562,6 +5638,16 @@ mod batch_publication {
         f.clock.advance(Duration::seconds(6));
         cp.remote_recover(cp.clock().now()).await.unwrap();
         assert_eq!(request_state(&f, entry).await.2, 2);
+        let items = cp
+            .inventory_listing(f.root_id, None, 1, None, Some("admitted"))
+            .await
+            .unwrap();
+        let request = items[0].request.as_ref().unwrap();
+        assert_eq!(request.attempts, 2);
+        assert!(
+            request.retry_reason.is_some(),
+            "retain the interruption after readmission"
+        );
         assert!(
             cp.accept_scan_observation_batch(batch_of(
                 &f,
@@ -5914,6 +6000,8 @@ mod batch_publication {
         cp.remote_recover(cp.clock().now()).await.unwrap();
         let blocked = cp.scan_request(id).await.unwrap();
         assert_eq!(blocked.status, voom_core::ScanRequestStatus::Blocked);
+        let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!((report.blocked, report.pending_bytes), (1, 3));
         assert_eq!(
             (blocked.attempts, blocked.scan_session_id),
             (1, Some(first))
