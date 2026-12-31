@@ -469,6 +469,23 @@ pub struct AdmittedScanAttempt {
     pub held_lease: Option<LeaseId>,
 }
 
+impl AdmittedScanAttempt {
+    /// Retire a checked, never-dispatched attempt under its original writer
+    /// reservation. A local stop can precede dispatch eligibility after a
+    /// backward clock adjustment.
+    pub async fn retire_ready_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        now: time::OffsetDateTime,
+    ) -> Result<Ticket, VoomError> {
+        if self.ticket.state != TicketState::Ready || self.held_lease.is_some() {
+            return Err(invalid());
+        }
+        SqliteTicketRepo::write_ready_failure_in_tx(tx, self.ticket.id, 0, 1, &super::iso8601(now)?)
+            .await
+    }
+}
+
 impl SqliteScanSessionRepo {
     /// Check linkage without rescanning a traversal's observation ledger
     /// on every batch. The session may have just reached its terminal state,

@@ -5794,6 +5794,35 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn verification_queue_stop_does_not_wait_for_dispatch_eligibility() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a"], vec![]).await;
+        let (active, _) = select_group(&f).await;
+        let ScanRunOutcome::Queued(walk) = cp.request_scan_run(f.root_id, 30).await.unwrap() else {
+            panic!("walk must wait")
+        };
+        cp.cancel_scan_session(active, ScanTerminalReason::new("stop").unwrap())
+            .await
+            .unwrap();
+        // Recovery uses its cutoff even when the local clock has moved back.
+        let cutoff = T0 + Duration::seconds(2);
+        cp.admit_waiting_scan(f.root_id, cutoff).await.unwrap();
+        let admitted = cp.scan_request(walk.request_id).await.unwrap();
+        let ticket = admitted.ticket_id.unwrap();
+        let stopped = cp.cancel_scan_request(walk.request_id).await.unwrap();
+        assert_eq!(stopped.status, voom_core::ScanRequestStatus::Cancelled);
+        f.clock.advance(Duration::seconds(2));
+        cp.remote_recover(cutoff).await.unwrap();
+        let state: String = sqlx::query_scalar("SELECT state FROM tickets WHERE id=?")
+            .bind(i64::try_from(ticket.0).unwrap())
+            .fetch_one(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert_eq!(state, "failed");
+    }
+
+    #[tokio::test]
     async fn verification_queue_cancel_after_batch_fences_the_lease_and_retains_proof() {
         let f = fixture().await;
         let cp = &f.cp;

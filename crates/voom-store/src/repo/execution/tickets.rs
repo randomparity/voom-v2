@@ -1130,13 +1130,25 @@ impl SqliteTicketRepo {
                 "pre-lease failure rejected: ticket {ticket_id} changed concurrently"
             )));
         }
+        Self::write_ready_failure_in_tx(tx, ticket_id, previous_attempt, next_attempt, &now).await
+    }
+
+    /// The caller has checked either dispatch eligibility or a local scan stop
+    /// in the same writer transaction.
+    pub(crate) async fn write_ready_failure_in_tx(
+        tx: &mut StoreTx<'_>,
+        ticket_id: TicketId,
+        previous_attempt: u32,
+        next_attempt: u32,
+        now: &str,
+    ) -> Result<Ticket, VoomError> {
         let row = sqlx::query(&format!(
             "UPDATE tickets SET state = 'failed', state_changed_at = ?, attempt = ?, \
              epoch = epoch + 1 \
              WHERE id = ? AND state = 'ready' AND attempt = ? \
              RETURNING {TICKET_RETURNING_COLS}"
         ))
-        .bind(&now)
+        .bind(now)
         .bind(i64::from(next_attempt))
         .bind(i64_from_u64(
             ticket_id.0,

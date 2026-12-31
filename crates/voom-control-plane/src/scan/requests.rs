@@ -115,7 +115,7 @@ impl ControlPlane {
             // Direct traversals and attempts from before migration 0067.
             return Ok(());
         };
-        let ticket = attempt.ticket;
+        let ticket = &attempt.ticket;
         if let Some(id) = failed_routing {
             if id != ticket.id {
                 return Err(VoomError::database(
@@ -161,7 +161,8 @@ impl ControlPlane {
             let detail = reason.unwrap_or("scan no longer active");
             match ticket.state {
                 TicketState::Ready => {
-                    self.fail_new_ready_ticket_in_tx(tx, &ticket, class, detail, now)
+                    let failed = attempt.retire_ready_in_tx(tx, now).await?;
+                    self.record_pre_lease_failure_in_tx(tx, &failed, detail, class, now)
                         .await?;
                 }
                 TicketState::Leased => {
