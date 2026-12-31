@@ -430,8 +430,9 @@ VideoToolbox keeps claim/crash/retirement checks in a separate database.
 
 For a large first import, start with metadata. Back up an existing database
 before applying migrations with `voom init`. Direct verification uses migration
-0066 (physical 26), durable requests use 0067 (physical 27) and root
-limits use 0068 (physical 28). Follow the [release procedure](../release-process.md) to
+0066 (physical 26) and durable requests use 0067 (physical 27). Migration
+0068 (physical 28) records which scan session published the verification.
+Follow the [release procedure](../release-process.md) to
 stop ticket creation, drain unfinished media work and finish or cancel scans
 before switching versions in either direction. Deploy protocol 24 on the
 CLI, API, agents, workers and custom quality scorers together. Restore the
