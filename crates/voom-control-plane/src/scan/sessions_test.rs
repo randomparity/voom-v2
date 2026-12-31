@@ -5253,6 +5253,11 @@ mod batch_publication {
         assert_eq!(drain_selection(&f, entries[0].id).await, id);
         assert!(!cp.scan_request(id).await.unwrap().background);
         let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!(
+            (report.pending, report.pending_bytes),
+            (2, 4),
+            "admitted unverified items still lack proof but reserve no further bytes"
+        );
         assert_eq!((report.oversize, report.limits.unwrap().used_bytes), (1, 3));
         let b = voom_core::ScanRequestId(
             u64::try_from(request_state(&f, entries[1].id).await.0).unwrap(),
@@ -5456,6 +5461,12 @@ mod batch_publication {
         );
         let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
         let request = drain_selection(&f, entry).await;
+        let queued = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!(
+            (queued.pending, queued.pending_bytes),
+            (0, 4),
+            "a refresh reserves bytes without discarding proof"
+        );
         cp.cancel_scan_request(request).await.unwrap();
         let report = cp.inventory_coverage(f.root_id).await.unwrap();
         assert_eq!(

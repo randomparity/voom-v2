@@ -537,6 +537,7 @@ impl InventoryCoverage {
         self.missing += u64::from(item.entry.missing);
         self.stale += u64::from(item.entry.stale_root);
         self.ungrouped += u64::from(item.matches("ungrouped"));
+        self.pending += u64::from(item.matches("pending"));
         if let Some(age) = item.verification_age_seconds {
             self.verified += 1;
             self.oldest_verification_age_seconds =
@@ -551,7 +552,6 @@ impl InventoryCoverage {
             _ => {}
         }
         if let Some(LogicalBytes(price)) = item.logical_bytes {
-            self.pending += 1;
             self.oversize += u64::from(item.oversize);
             self.pending_bytes = self.pending_bytes.checked_add(price).ok_or_else(invalid)?;
         }
