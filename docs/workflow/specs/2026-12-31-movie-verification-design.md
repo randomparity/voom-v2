@@ -44,6 +44,15 @@ generated media on Linux for acceptance. Fresh SMB counters are unavailable.
   epoch, lease, digest and member fences before accepting a single file
   batch. Corrupt durable links must roll back replay reservations so the
   original key works after repair. Unrelated proposed leases conflict.
+- Share the held-state, expiry, worker owner and incarnation checks
+  for fresh linked scan work. Keep the original inventory and verification
+  lease bindings. For a queued full walk, derive the unique held lease
+  from its single-attempt ticket. Keep its wire format and the existing
+  unlinked manual path. Validate the canonical filters and stored links
+  before classifying liveness. At start, batch, owner failure and
+  completion require the live owner lease even between expiry or
+  settlement and the next recovery pass. Exact replays still return the
+  original result.
 - Record the request outcome with session termination. Set the routing
   marker only where failed routing ends the live attempt. Owner rejection
   remains terminal even if the text matches a later failed ticket. Use a
@@ -65,7 +74,10 @@ generated media on Linux for acceptance. Fresh SMB counters are unavailable.
   admission into normal polling or reports a pre-admission terminal
   outcome with its ID. Preserve immediate walk responses.
 - Exercise SQLite contention, restart, rollback, repair, failed walks,
-  late reports and cancellation. On 5,463 generated primaries observe
+  late reports and cancellation. Prove a queued full walk before dispatch
+  or after lease loss cannot publish or retire a location. Check owner
+  mismatches and preserve unlinked full scan reconciliation.
+  On 5,463 generated primaries observe
   three selected paths, zero verification directory reads, full evidence
   parity and reassignment. A fresh selection after an interior edit with
   restored mtime must observe the changed content hash.
