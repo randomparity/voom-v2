@@ -17,7 +17,9 @@ including empty or incomplete runs. Require a successful lease-bound
 inventory with matching root, owner and epoch. Validate ledger and complete
 group coverage once. The session ID identifies the capture. Replay of that
 selection cannot restart a drain, change limits, or resume a pause.
-Reject changed parameters on replay. Allow a newer capture on that root
+Compare the named capture's original budget and immutable window on
+replay, including after a cap increase or newer capture. Reject a mismatch.
+Allow a newer capture on that root
 after the previous cursor reaches the end. Retain the configured window,
 usage and fairness across captures.
 
@@ -28,8 +30,11 @@ historical sightings and the current entry. Count lost membership as
 superseded, using the current filtered membership ID even after a direct
 verification moves the last observation. Skip current verified entries.
 Persist the remaining requests and their events in the cursor transaction.
-Keep a link to a request already outstanding at capture or selected before
-its page. Its cancellation or failure cannot cause automatic resubmission.
+The first request outstanding at capture or selected before
+its page owns the key's outcome instead of a page counter. Keep one link
+per revision and primary, including across an upgrade. Count supersession
+from either that linked request or the page once per key.
+Its cancellation or failure cannot cause automatic resubmission.
 A traversal that intervenes before paging must also fence unpaged work.
 Preserve a failed walk dependency, just as for waiting files.
 
@@ -49,6 +54,10 @@ consider later fitting requests, preserving the reservation when no
 background job fits. Reset the streak on background admission. Validate
 dependencies and current membership before charging. Ineligible terminal
 outcomes and skipped requests consume neither bytes nor turns.
+Examine at most 32 candidates in priority order per pass. Persist costs
+that did not fit so later ticks skip them until they fit. Invalidate these
+hints across walks and recheck the group before charging. Candidate
+exhaustion leaves priority unchanged for the next pass.
 
 The first window starts at opt-in. On expiration, use a fresh window on
 next admission. An earlier clock cannot replenish capacity. Use checked
@@ -66,10 +75,15 @@ shows live counts, verified age, exclusions (missing, stale, no current
 membership), pending logical bytes, oversize, retry and failure counts,
 capture progress including supersession, pause and window use. Keep measured
 hash, tool and network bytes separate and null where unobserved.
+Limit budgets to positive SQLite integers. Compute costs in u128, emitting
+decimal strings for byte totals above u64. An oversize group stays visible.
 `inventory list` keeps stable ID pagination. Apply literal path substring
 and state filters before the limit. Show verification age and distinguish
-verification state from the latest request, including priority, reason and
-attempts. Keep `inventory status` for a specific request.
+verification state from the latest request, including priority, reason and attempts.
+State filtering accepts verified, pending (current group lacking verification),
+stale, missing, ungrouped, oversize or a request status. These predicates
+can overlap. Reject unknown states.
+Keep `inventory status` for a specific request.
 
 ## Success
 
