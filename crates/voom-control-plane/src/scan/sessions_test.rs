@@ -5339,16 +5339,71 @@ mod batch_publication {
         reject_bad_proof(&f).await;
     }
 
-    #[tokio::test]
-    async fn inventory_projection_distinguishes_retirement_from_a_full_unread_gap() {
-        let f = fixture().await;
-        whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
-        let full = running_session(&f, 30).await;
-        let mut input = complete_input(&f, full.id, "unread", None, 0);
+    async fn unread_full_walk(f: &Fixture) -> ScanSessionId {
+        let full = running_session(f, 30).await;
+        let mut input = complete_input(f, full.id, "unread", None, 0);
         input
             .unread
             .push(ProviderRelativeLocator::new("a.mkv".into()).unwrap());
         f.cp.complete_scan_session(input).await.unwrap();
+        full.id
+    }
+
+    async fn reject_unread_epoch_reversal(publisher_epoch: i64, unread_epoch: i64) {
+        let f = fixture().await;
+        let cp = &f.cp;
+        sqlx::query("UPDATE library_roots SET root_epoch=? WHERE id=?")
+            .bind(publisher_epoch)
+            .bind(i64::try_from(f.root_id.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
+        let gap = unread_full_walk(&f).await;
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(entries[0].verified_at.is_some());
+        select_entry(&f, entries[1].id).await;
+        // Both epochs must be individually valid for the current root.
+        if unread_epoch > publisher_epoch {
+            apply_start_root_fence(&f, StartRootFence::EpochDrift).await;
+        }
+        sqlx::query("UPDATE scan_sessions SET root_epoch=? WHERE id=?")
+            .bind(unread_epoch)
+            .bind(i64::try_from(gap.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_unread_epoch_cannot_precede_the_publisher() {
+        reject_unread_epoch_reversal(2, 1).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_unread_epoch_cannot_follow_the_inheriting_inventory() {
+        reject_unread_epoch_reversal(1, 2).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_unread_epoch_advance_allows_cleared_proof() {
+        let f = fixture().await;
+        whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
+        apply_start_root_fence(&f, StartRootFence::EpochDrift).await;
+        unread_full_walk(&f).await;
+        publish_inventory(&f, &["a"], vec![]).await;
+        let entries = f.cp.inventory_page(f.root_id, None, 1).await.unwrap();
+        assert!(!entries[0].stale_root && entries[0].verified_at.is_none());
+        select_entry(&f, entries[0].id).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_distinguishes_retirement_from_a_full_unread_gap() {
+        let f = fixture().await;
+        whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
+        unread_full_walk(&f).await;
         assert!(
             f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
                 .verified_at

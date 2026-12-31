@@ -422,7 +422,12 @@ async fn check_inheritance(
             validate_walk_groups(&row)?;
             let inherited = evidence_session(tx, after).await?;
             super::requests::check_evidence_binding(tx, &inherited).await?;
+            // A root epoch change breaks continuity even for an unread path.
+            let changed_epoch = inherited.root_epoch != source.root_epoch;
             if super::optional_scan_session_id(&row, "scan_session_id")?.is_none() {
+                if changed_epoch {
+                    return Ok((false, true));
+                }
                 if inherited.status == voom_core::ScanSessionStatus::Succeeded {
                     if inherited.scope == ScanScope::Inventory || checked_u64(&row, "retired")? != 0
                     {
@@ -444,7 +449,7 @@ async fn check_inheritance(
             let sighting =
                 super::decode_observation_row(&row).map_err(|_| invalid_publication())?;
             supports_discovery(&row, &sighting, &ScanScope::Inventory, false, None)?;
-            if inherited.root_epoch != source.root_epoch
+            if changed_epoch
                 || sighting.size_bytes != direct.size_bytes
                 || sighting.modified_at != direct.modified_at
                 || sighting.provider_object_identity != direct.provider_object_identity
