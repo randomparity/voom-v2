@@ -55,7 +55,7 @@ acceptance-bootstrap-selftest:
 portable-checks: fmt-check test-wiring doc deny audit
 
 # Keep platform verification on both supported CI runners
-platform-checks: lint select-ffmpeg-asset-selftest \
+platform-checks: lint select-ffmpeg-asset-selftest film-judder-selftest \
     run-constrained-selftest constrained-recipes-selftest test
 
 # Pin the same workflow analyzers locally and in source CI jobs
@@ -223,6 +223,10 @@ stale-specs DAYS='60':
 # Self-test for the ffmpeg asset selector (keeps its pattern, floor and ordering honest)
 select-ffmpeg-asset-selftest:
     ./scripts/select-ffmpeg-asset-selftest.sh
+
+# Self-test for the survey of videos with film judder (needs ffmpeg)
+film-judder-selftest:
+    python3 scripts/film-judder-selftest.py
 
 # Self-test for the constrained-run wrapper (argument handling only; runs nothing)
 run-constrained-selftest:
