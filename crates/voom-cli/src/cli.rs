@@ -60,6 +60,16 @@ pub enum InventoryCommand {
         #[arg(long,default_value_t=100,value_parser=clap::value_parser!(u32).range(1..=1000))]
         limit: u32,
     },
+    /// Show a queued or admitted scan request and its progress.
+    Status {
+        #[arg(long)]
+        request_id: u64,
+    },
+    /// Stop a queued or active request, retaining accepted evidence.
+    Cancel {
+        #[arg(long)]
+        request_id: u64,
+    },
     /// Request full verification of one inventory entry and its sidecars.
     Verify {
         #[arg(long)]

@@ -133,7 +133,9 @@ async fn disabled_root_blocks_without_creating_rows() {
             assert_eq!(blocked.reason, RootBlockReason::RootDisabled);
             assert_eq!(blocked.storage_root_id, root.id);
         }
-        ScanRunOutcome::Requested(_) => panic!("disabled root must block the run"),
+        ScanRunOutcome::Requested(_) | ScanRunOutcome::Queued(_) => {
+            panic!("disabled root must block the run")
+        }
     }
     assert_eq!(session_count(&cp).await, sessions_before);
     assert_eq!(ticket_count(&cp).await, tickets_before);

@@ -80,6 +80,8 @@ impl ControlPlane {
                 )
                 .await?;
             append_lifecycle_event(self, tx, &failed, now).await?;
+            self.finish_scan_request_in_tx(tx, &failed, now, Some(ticket.id))
+                .await?;
         }
         Ok(())
     }

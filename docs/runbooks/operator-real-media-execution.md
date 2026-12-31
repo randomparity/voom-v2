@@ -430,7 +430,7 @@ VideoToolbox keeps claim/crash/retirement checks in a separate database.
 
 For a large first import, start with metadata. Back up an existing database
 before applying migrations with `voom init`. Direct verification uses migration
-0066 (physical 26). Follow the [release procedure](../release-process.md) to
+0066 (physical 26) and durable requests use 0067 (physical 27). Follow the [release procedure](../release-process.md) to
 stop ticket creation, drain unfinished media work and finish or cancel scans
 before switching versions in either direction. Deploy protocol 24 on the
 CLI, API, agents, workers and custom quality scorers together. Restore the
@@ -440,6 +440,7 @@ backup and prior binaries for rollback. Re-inventory legacy roots.
 voom scan --root <storage-root-id> --inventory-only
 voom inventory list --root <storage-root-id> --limit 100
 voom inventory verify --id <inventory-entry-id>
+voom inventory status --request-id <request-id>
 voom scan-session show --id <scan-session-id>
 ```
 
@@ -458,13 +459,39 @@ keeps accepted sightings and publishes no new groups. Buffered sightings
 can be lost. If the lease expires or the walk fails, inspect the session,
 resolve the cause and request another inventory when the root is idle.
 
-Wait for the root to be idle before requesting verification. Check
-`membership_session_id` on the listing and again on the response alongside
-the new session and ticket IDs. The response identifies the completed
-inventory used for this request. The owner checks access and metadata for
+Select one live entry with `inventory verify`, even during a walk. Save
+`request_id` and inspect `data.status` with `inventory status`. A second
+selection of the same primary and inventory on that root shares outstanding
+work. After a terminal result, selecting again requests fresh evidence.
+
+- `waiting` means no admission yet. A running inventory must finish before
+  its groups can be used. A full walk can invalidate the selected group.
+  `expected_inventory_id` is only the expected revision.
+- `admitted` and `running` identify the active `scan_session_id` and
+  `ticket_id`. For verification, `membership_session_id` identifies the
+  completed inventory used. Check `observation_count` and the scan session
+  for progress. A published observation can precede terminal success.
+- `retry` retains the prior IDs. An interrupted verification can be
+  admitted once more before publication. Check `attempts` and `reason`.
+  The API runs recovery at startup and periodically. Restart it to
+  resume waiting work and recover expired attempts.
+- `blocked` can indicate a failed walk or unavailable root. Fix the
+  cause, inventory the root again and select the current entry. Do the
+  same for `superseded` when the saved group is no longer current.
+- `succeeded`, `failed` and `cancelled` end the request. Use
+  `voom inventory cancel --request-id <request-id>` to stop a waiting
+  or active request. Cancellation affects the shared request. Failure
+  and cancellation retain evidence already accepted.
+
+A traversal requested during verification gets the next slot before
+waiting files. Use `scan --no-wait` to obtain its request ID immediately.
+The default scan waits through admission and completion. A second walk
+on a root with an active or queued walk still conflicts.
+
+The owner checks access and metadata for
 the named movie and its saved sidecars before hashing and after probing.
 Verification never enumerates the tree. A newly added, closer match stays
-undiscovered until another inventory. Repeat requests read the group afresh.
+undiscovered until another inventory. A fresh request reads the group again.
 
 Check the session for success. For a missing ID, list the root again. For
 a stale entry or changed group, check access and root settings, run a complete
@@ -478,6 +505,8 @@ primaries under the checkout's test temp root. Linux access watches count
 unique paths, with no measurement of read volume or SMB traffic. Local
 elapsed times cover the inventory and full scan commands through completion
 and the first verification request through observed session success.
+The fixture also changes interior bytes while restoring the original
+mtime and checks that explicit verification publishes a different hash.
 
 Inventory withholds changed and missing addresses from new policy inputs until verified again. To verify
 the whole root, refresh snapshots and reconcile missing locations, run a

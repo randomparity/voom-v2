@@ -78,7 +78,7 @@ async fn run() -> Result<(), StartupDiagnostic> {
         .await
         .map_err(|error| database_diagnostic("open_control_plane_database", &error))?;
     let termination = termination_signal()?;
-    let recovery = voom_api::recovery::run(control_plane.clone());
+    let recovery = Box::pin(voom_api::recovery::run(control_plane.clone()));
     let router = router_with_control_plane(health_plane, control_plane);
     let transport_label = server_config.transport().label();
     let server = RunningServer::start(server_config, router)

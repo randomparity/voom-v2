@@ -116,7 +116,7 @@ async fn scan_blocked_root_emits_blocked_envelope() {
 
 #[tokio::test]
 async fn scan_wait_reports_terminal_outcome() {
-    let (json, code) = waited_scan(None).await;
+    let (json, code) = waited_scan(None, false).await;
     assert_eq!(code, Some(0));
     assert_eq!(json["data"]["status"], "succeeded");
     assert_eq!(json["warnings"], serde_json::json!([]));
@@ -124,7 +124,7 @@ async fn scan_wait_reports_terminal_outcome() {
 
 #[tokio::test]
 async fn scan_wait_explains_what_an_unsuccessful_scan_keeps() {
-    let (json, code) = waited_scan(Some("worker stopped")).await;
+    let (json, code) = waited_scan(Some("worker stopped"), false).await;
     assert_eq!(code, Some(2));
     assert_eq!(json["data"]["status"], "failed");
     assert_eq!(
@@ -167,11 +167,31 @@ async fn a_waited_scan_gives_up_after_the_deadline_of_its_session() {
     assert_eq!(envelope(output.stdout)["error"]["code"], "REQUEST_TIMEOUT");
 }
 
-/// Run `voom scan` and end its session as the owner agent: fail it with
-/// `failure`, or complete it. Returns the envelope and the exit code.
-async fn waited_scan(failure: Option<&str>) -> (serde_json::Value, Option<i32>) {
-    let seeded = seed().await;
-    let cp = ControlPlane::open(&seeded.url).await.unwrap();
+#[tokio::test]
+async fn inventory_request_waited_walk_follows_admission() {
+    let (json, code) = waited_scan(None, true).await;
+    assert_eq!(code, Some(0));
+    assert_eq!(json["data"]["status"], "succeeded");
+}
+
+async fn admit_queued_walk(cp: &ControlPlane, pool: &sqlx::SqlitePool) {
+    let prior = wait_for_requested_session(pool).await;
+    cp.cancel_scan_session(
+        prior,
+        voom_core::ScanTerminalReason::new("release slot").unwrap(),
+    )
+    .await
+    .unwrap();
+    cp.remote_recover(cp.clock().now()).await.unwrap();
+}
+
+async fn register_scan_driver(
+    seeded: &Seeded,
+    cp: &ControlPlane,
+) -> (
+    voom_control_plane::workers::RegisteredNode,
+    sqlx::SqlitePool,
+) {
     // Claim the root to a driver node this test holds credentials for, so the
     // CLI-requested session can be pumped to completion from here.
     let registered = cp
@@ -210,6 +230,20 @@ async fn waited_scan(failure: Option<&str>) -> (serde_json::Value, Option<i32>) 
         .await
         .unwrap();
 
+    (registered, pool)
+}
+
+/// Run `voom scan` and end its session as the owner agent: fail it with
+/// `failure`, or complete it. Returns the envelope and the exit code.
+async fn waited_scan(failure: Option<&str>, queued: bool) -> (serde_json::Value, Option<i32>) {
+    let seeded = seed().await;
+    let cp = ControlPlane::open(&seeded.url).await.unwrap();
+    let (registered, pool) = register_scan_driver(&seeded, &cp).await;
+    let incarnation = DRIVER_INCARNATION.parse().unwrap();
+
+    if queued {
+        hold_verification_slot(&pool).await;
+    }
     // The waited CLI polls until the session reaches a terminal state; the
     // test plays the owner-node agent and completes it under the CLI's feet.
     let child = scan_command(&seeded)
@@ -217,6 +251,10 @@ async fn waited_scan(failure: Option<&str>) -> (serde_json::Value, Option<i32>) 
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    if queued {
+        wait_for_queued_walk(&pool).await;
+        admit_queued_walk(&cp, &pool).await;
+    }
     let scan_session_id = wait_for_requested_session(&pool).await;
     let token = registered.token;
     cp.start_scan_session(RemoteScanStartInput {
@@ -711,4 +749,147 @@ async fn inventory_verify_requires_completed_inventory_and_explains_recovery() {
         .await
         .unwrap();
     assert_eq!(active, 0);
+}
+
+fn inventory_request_command(seeded: &Seeded, action: &str, id: i64) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_voom"))
+        .args([
+            "--database-url",
+            &seeded.url,
+            "inventory",
+            action,
+            "--request-id",
+            &id.to_string(),
+        ])
+        .output()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn inventory_request_unknown_id_is_not_a_parse_failure() {
+    let seeded = seed().await;
+    for action in ["status", "cancel"] {
+        let output = inventory_request_command(&seeded, action, 123);
+        assert_status(&output, Some(2));
+        assert_eq!(envelope(output.stdout)["error"]["code"], "NOT_FOUND");
+    }
+}
+
+#[tokio::test]
+async fn inventory_request_queued_walk_can_end_before_admission() {
+    let seeded = seed().await;
+    let pool = voom_store::connect(&seeded.url).await.unwrap();
+    // A pre-upgrade verification still occupies the one active slot.
+    hold_verification_slot(&pool).await;
+    let output = scan_command(&seeded).arg("--no-wait").output().unwrap();
+    assert_status(&output, Some(0));
+    let data = &envelope(output.stdout)["data"];
+    assert_eq!(data["status"], "waiting");
+    assert!(data["ticket_id"].is_null());
+    let id = data["request_id"].as_i64().unwrap();
+    let cancelled = envelope(inventory_request_command(&seeded, "cancel", id).stdout);
+    assert_eq!(cancelled["data"]["status"], "cancelled");
+    assert_eq!(cancelled["warnings"], serde_json::json!([]));
+    let child = scan_command(&seeded)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let next = wait_for_queued_walk(&pool).await;
+    assert!(next > id);
+    assert_status(&inventory_request_command(&seeded, "cancel", next), Some(0));
+    let result = child.wait_with_output().unwrap();
+    assert_status(&result, Some(2));
+    let json = envelope(result.stdout);
+    assert_eq!(json["data"]["request_id"], next);
+    assert_eq!(json["data"]["status"], "cancelled");
+    assert!(json["data"]["reason"].is_string());
+}
+
+#[tokio::test]
+async fn inventory_request_cancellation_explains_retained_publication() {
+    let seeded = seed().await;
+    let cp = ControlPlane::open(&seeded.url).await.unwrap();
+    let (registered, pool) = register_scan_driver(&seeded, &cp).await;
+    for inventory in [false, true] {
+        hold_verification_slot(&pool).await;
+        let mut command = scan_command(&seeded);
+        if inventory {
+            command.arg("--inventory-only");
+        }
+        let output = command.arg("--no-wait").output().unwrap();
+        assert_status(&output, Some(0));
+        let id = envelope(output.stdout)["data"]["request_id"]
+            .as_i64()
+            .unwrap();
+        admit_queued_walk(&cp, &pool).await;
+        let warning = if inventory {
+            "Accepted sightings remain visible."
+        } else {
+            let session = wait_for_requested_session(&pool).await;
+            cp.start_scan_session(RemoteScanStartInput {
+                node_id: registered.node.id,
+                scan_session_id: session,
+                incarnation_id: DRIVER_INCARNATION.parse().unwrap(),
+                token: registered.token.clone(),
+                idempotency_key: "cancel-after-batch-start".to_owned(),
+                request_hash: DRIVER_REQUEST_HASH.to_owned(),
+            })
+            .await
+            .unwrap();
+            cp.accept_scan_observation_batch(super::scan_session_envelope::batch_input(
+                registered.node.id,
+                session,
+                &registered.token,
+            ))
+            .await
+            .unwrap();
+            "Previously published observations remain in the catalog."
+        };
+        let output = inventory_request_command(&seeded, "cancel", id);
+        assert_status(&output, Some(0));
+        let cancelled = envelope(output.stdout);
+        assert_eq!(
+            cancelled["data"]["observation_count"],
+            u64::from(!inventory)
+        );
+        assert!(
+            cancelled["warnings"][0]
+                .as_str()
+                .is_some_and(|text| text.contains(warning)),
+            "{cancelled}"
+        );
+    }
+}
+
+async fn hold_verification_slot(pool: &sqlx::SqlitePool) {
+    sqlx::query(
+        "INSERT INTO scan_sessions (storage_root_id,root_epoch,owner_node_id,status,
+        idle_timeout_seconds,progress_deadline_at,requested_at,scope,target_locator)
+        SELECT id,root_epoch,owner_node_id,'requested',600,
+        strftime('%Y-%m-%dT%H:%M:%SZ','now','+10 minutes'),strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+        'verify','held.mkv' FROM library_roots WHERE id=9000001",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn wait_for_queued_walk(pool: &sqlx::SqlitePool) -> i64 {
+    let started = Instant::now();
+    loop {
+        let row: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM scan_requests WHERE status='waiting' AND scope='full'",
+        )
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        if let Some(id) = row {
+            return id;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no waiting walk"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }

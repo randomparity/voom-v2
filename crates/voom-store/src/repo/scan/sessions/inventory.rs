@@ -4930,10 +4930,12 @@ impl SqliteScanSessionRepo {
         rows.iter().map(entry).collect()
     }
 
-    pub async fn inventory_target_in_tx(
+    /// The raw revision is a waiting key during a full walk, never proof
+    /// of membership. Only the filtered entry can authorize selection.
+    pub async fn inventory_selection_in_tx(
         tx: &mut StoreTx<'_>,
         id: InventoryEntryId,
-    ) -> Result<InventoryEntry, VoomError> {
+    ) -> Result<(InventoryEntry, Option<ScanSessionId>), VoomError> {
         let not_found = || {
             VoomError::NotFound(format!(
                 "inventory entry {id} not found. Run scan --root <id> --inventory-only and inventory list --root <id>"
@@ -4945,7 +4947,17 @@ impl SqliteScanSessionRepo {
             .await
             .map_err(|e| VoomError::database_context("inspect inventory", e))?
             .ok_or_else(not_found)?;
-        let item = entry(&row)?;
+        Ok((
+            entry(&row)?,
+            super::optional_scan_session_id(&row, "membership_session_id")?,
+        ))
+    }
+
+    pub async fn inventory_target_in_tx(
+        tx: &mut StoreTx<'_>,
+        id: InventoryEntryId,
+    ) -> Result<InventoryEntry, VoomError> {
+        let (item, _) = Self::inventory_selection_in_tx(tx, id).await?;
         if item.membership_session_id.is_none() {
             return Err(VoomError::Conflict(format!(
                 "inventory entry {id} is missing, stale or has no current group. Run scan --root {0} --inventory-only and inventory list --root {0}",

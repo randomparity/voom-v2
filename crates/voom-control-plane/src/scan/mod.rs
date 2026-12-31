@@ -7,6 +7,8 @@
 
 pub(crate) mod publish;
 mod recovery;
+mod requests;
+pub use voom_store::repo::scan::sessions::ScanRequest;
 pub mod run;
 pub mod sessions;
 
