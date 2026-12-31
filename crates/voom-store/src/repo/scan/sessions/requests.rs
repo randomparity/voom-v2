@@ -479,13 +479,14 @@ impl AdmittedScanAttempt {
 async fn attempt_row(tx: &mut StoreTx<'_>, session: &ScanSession) -> Result<SqliteRow, VoomError> {
     sqlx::query(
         "SELECT s.request_id, s.scoped_lease_id, l.ticket_id AS lease_ticket, a.request_id AS parent,
-            a.attempt, a.ticket_id, a.failed_by_routing,
+            a.attempt, a.ticket_id, a.failed_by_routing, p.ticket_id AS pin_ticket,
             r.*, i.provider_relative_locator AS target_locator, i.storage_root_id AS entry_root,
             root.id AS linked_root, owner.owner_node_id AS root_owner, owner.root_epoch AS current_epoch,
             (SELECT count(*) FROM scan_sessions WHERE request_id=r.id) AS linked_sessions,
             (SELECT count(*) FROM scan_request_attempts WHERE request_id=r.id) AS attempts
          FROM scan_sessions s LEFT JOIN scan_request_attempts a ON a.session_id=s.id
          LEFT JOIN leases l ON l.id=s.scoped_lease_id
+         LEFT JOIN verification_membership p ON p.session_id=s.id
          LEFT JOIN scan_requests r ON r.id=a.request_id
          LEFT JOIN inventory_entries i ON i.id=r.entry_id
          LEFT JOIN library_roots root ON root.id=r.storage_root_id
@@ -513,7 +514,7 @@ pub(super) async fn check_evidence_binding(
         return Err(invalid());
     }
     let lease = optional_u64_column(&row, "scoped_lease_id")?.map(LeaseId);
-    let (ticket_id, request) = if let Some(id) = id {
+    let (attempt, revision) = if let Some(id) = id {
         let request = decode_request(&row)?;
         let attempts = checked_u32(&row, "attempts")?;
         let number = checked_u32(&row, "attempt")?;
@@ -528,15 +529,24 @@ pub(super) async fn check_evidence_binding(
             return Err(invalid());
         }
         let ticket_id = TicketId(checked_u64(&row, "ticket_id")?);
-        (ticket_id, Some(request))
+        (Some(ticket_id), request.expected_inventory_id)
     } else {
-        // An inventory admitted on an idle root has no request. Its scoped
-        // lease still names a scan ticket. Legacy walks can have neither.
-        if lease.is_none() {
-            return Ok(());
-        }
-        (TicketId(checked_u64(&row, "lease_ticket")?), None)
+        (None, None)
     };
+
+    // Direct inventories have leases without attempts. Verification pins
+    // also predate requests (0066). Look for all three even on a walk:
+    // the pin's foreign key alone cannot enforce its session scope.
+    let scoped = lease
+        .map(|_| checked_u64(&row, "lease_ticket").map(TicketId))
+        .transpose()?;
+    let pinned = optional_u64_column(&row, "pin_ticket")?.map(TicketId);
+    let Some(ticket_id) = attempt.or(scoped).or(pinned) else {
+        return Ok(());
+    };
+    if scoped.is_some_and(|id| id != ticket_id) || pinned.is_some_and(|id| id != ticket_id) {
+        return Err(invalid());
+    }
     let ticket = crate::repo::execution::tickets::get_in_tx_inner(tx, ticket_id)
         .await?
         .ok_or_else(invalid)?;
@@ -544,12 +554,12 @@ pub(super) async fn check_evidence_binding(
     if lease.is_some() != (session.scope == ScanScope::Inventory && session.started_at.is_some()) {
         return Err(invalid());
     }
-    let bound = if matches!(session.scope, ScanScope::Verify(_)) {
+    let bound = if pinned.is_some() || matches!(session.scope, ScanScope::Verify(_)) {
         let pin = SqliteScanSessionRepo::verification_pin_in_tx(tx, session)
             .await?
             .ok_or_else(invalid)?;
         if pin.ticket_id != ticket_id
-            || Some(pin.inventory_session_id) != request.ok_or_else(invalid)?.expected_inventory_id
+            || (attempt.is_some() && Some(pin.inventory_session_id) != revision)
         {
             return Err(invalid());
         }

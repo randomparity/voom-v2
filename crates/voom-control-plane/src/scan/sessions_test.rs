@@ -4966,6 +4966,90 @@ mod batch_publication {
         ));
     }
 
+    async fn upgraded_pin(f: &Fixture) -> (ScanSessionId, ScanSessionId) {
+        let cp = &f.cp;
+        let original = publish_inventory(f, &["a", "b"], vec![keyed_group()]).await;
+        let selected = verify_keyed_group(f).await;
+        // 0066 assigned a ticket and lease before 0067 introduced requests.
+        // Keep the original publication, digest and released lease intact.
+        let id = i64::try_from(selected.0).unwrap();
+        let request: i64 = sqlx::query_scalar("SELECT request_id FROM scan_sessions WHERE id=?")
+            .bind(id)
+            .fetch_one(cp.pool_for_test())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE scan_sessions SET request_id=NULL WHERE id=?")
+            .bind(id)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM scan_request_attempts WHERE session_id=?")
+            .bind(id)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM scan_requests WHERE id=?")
+            .bind(request)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert_eq!(page[0].membership_session_id, Some(original));
+        assert!(page[0].verified_at.is_some());
+        (original, selected)
+    }
+
+    async fn redirect_upgraded_pin(refresh: bool) {
+        let f = fixture().await;
+        let (original, selected) = upgraded_pin(&f).await;
+        if refresh {
+            publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        }
+        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(page[0].verified_at.is_some());
+        select_entry(&f, page[1].id).await;
+        // The lease still belongs to this ticket, but both name an inventory.
+        sqlx::query(
+            "UPDATE verification_membership SET (ticket_id,lease_id)=(
+            SELECT l.ticket_id,l.id FROM leases l JOIN scan_sessions s ON s.scoped_lease_id=l.id
+            WHERE s.id=?) WHERE session_id=?",
+        )
+        .bind(i64::try_from(original.0).unwrap())
+        .bind(i64::try_from(selected.0).unwrap())
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_upgraded_pin_requires_the_publishing_ticket() {
+        redirect_upgraded_pin(false).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_upgraded_pin_requires_the_original_ticket_after_reinventory() {
+        redirect_upgraded_pin(true).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_upgraded_pin_cannot_move_to_an_intermediate_inventory() {
+        let f = fixture().await;
+        let (_, selected) = upgraded_pin(&f).await;
+        let middle = publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(page[0].verified_at.is_some());
+        select_entry(&f, page[1].id).await;
+        sqlx::query("UPDATE verification_membership SET session_id=? WHERE session_id=?")
+            .bind(i64::try_from(middle.0).unwrap())
+            .bind(i64::try_from(selected.0).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
     #[tokio::test]
     async fn inventory_authority_checks_the_direct_attempt_ticket() {
         let f = fixture().await;
