@@ -9,10 +9,10 @@ use crate::cli::InventoryCommand;
 use crate::commands::common::emit_voom_error;
 use crate::envelope::emit_ok_page;
 use serde::Serialize;
-use voom_control_plane::scan::{RootScanBlocked, ScanRunOutcome};
+use voom_control_plane::scan::{RootScanBlocked, ScanRequest, ScanRunOutcome};
 use voom_core::{
     ErrorCode, InventoryEntryId, ScanRequestId, ScanRequestStatus as Status, ScanScope,
-    StorageRootId,
+    StorageRootId, VoomError,
 };
 
 use crate::commands::common::open_control_plane;
@@ -111,24 +111,7 @@ pub async fn inventory(
         InventoryCommand::Status { request_id } | InventoryCommand::Cancel { request_id } => {
             let id = ScanRequestId(request_id);
             let cancel = matches!(command, InventoryCommand::Cancel { .. });
-            let result = if cancel {
-                cp.cancel_scan_request(id).await
-            } else {
-                cp.scan_request(id).await
-            };
-            match result {
-                Ok(request) => {
-                    let warnings = match (request.status, request.scan_session_id) {
-                        (Status::Failed | Status::Cancelled, Some(_)) => match request.scope {
-                            ScanScope::Inventory => vec![RETAINED_INVENTORY_WARNING.to_owned()],
-                            _ => vec![RETAINED_SCAN_WARNING.to_owned()],
-                        },
-                        _ => Vec::new(),
-                    };
-                    emit_ok(label, request, Some(local), warnings).map(|()| 0)
-                }
-                Err(e) => emit_voom_error(label, &e, local),
-            }
+            inventory_request(&cp, id, cancel, label, local).await
         }
         InventoryCommand::Verify { id } => {
             match cp
@@ -166,6 +149,54 @@ pub async fn inventory(
                 Err(e) => emit_voom_error(label, &e, local),
             }
         }
+    }
+}
+
+async fn inventory_request(
+    cp: &voom_control_plane::ControlPlane,
+    id: ScanRequestId,
+    cancel: bool,
+    label: &'static str,
+    local: Local,
+) -> io::Result<i32> {
+    let result = if cancel {
+        cp.cancel_scan_request(id).await
+    } else {
+        cp.scan_request(id).await
+    };
+    match result {
+        Ok(request) => {
+            emit_ok(label, &request, Some(local), request_warnings(&request)).map(|()| 0)
+        }
+        // Cancellation may have committed a stale outcome before
+        // reporting conflict. Show the same evidence as status.
+        Err(e @ VoomError::Conflict(_)) if cancel => {
+            let request = match cp.scan_request(id).await {
+                Ok(request) => request,
+                Err(read_error) => return emit_voom_error(label, &read_error, local),
+            };
+            emit_err_with_data_and_warnings(
+                label,
+                &request,
+                e.code(),
+                e.to_string(),
+                None,
+                Some(local),
+                request_warnings(&request),
+            )?;
+            Ok(2)
+        }
+        Err(e) => emit_voom_error(label, &e, local),
+    }
+}
+
+fn request_warnings(request: &ScanRequest) -> Vec<String> {
+    match (request.status, request.scan_session_id) {
+        (Status::Failed | Status::Cancelled, Some(_)) => match request.scope {
+            ScanScope::Inventory => vec![RETAINED_INVENTORY_WARNING.to_owned()],
+            _ => vec![RETAINED_SCAN_WARNING.to_owned()],
+        },
+        _ => Vec::new(),
     }
 }
 

@@ -826,23 +826,7 @@ async fn inventory_request_cancellation_explains_retained_publication() {
             "Accepted sightings remain visible."
         } else {
             let session = wait_for_requested_session(&pool).await;
-            cp.start_scan_session(RemoteScanStartInput {
-                node_id: registered.node.id,
-                scan_session_id: session,
-                incarnation_id: DRIVER_INCARNATION.parse().unwrap(),
-                token: registered.token.clone(),
-                idempotency_key: "cancel-after-batch-start".to_owned(),
-                request_hash: DRIVER_REQUEST_HASH.to_owned(),
-            })
-            .await
-            .unwrap();
-            cp.accept_scan_observation_batch(super::scan_session_envelope::batch_input(
-                registered.node.id,
-                session,
-                &registered.token,
-            ))
-            .await
-            .unwrap();
+            publish_request_batch(&cp, &registered, session).await;
             "Previously published observations remain in the catalog."
         };
         let output = inventory_request_command(&seeded, "cancel", id);
@@ -858,6 +842,113 @@ async fn inventory_request_cancellation_explains_retained_publication() {
                 .is_some_and(|text| text.contains(warning)),
             "{cancelled}"
         );
+    }
+}
+
+async fn publish_request_batch(
+    cp: &ControlPlane,
+    registered: &voom_control_plane::workers::RegisteredNode,
+    session: voom_core::ScanSessionId,
+) {
+    cp.start_scan_session(RemoteScanStartInput {
+        node_id: registered.node.id,
+        scan_session_id: session,
+        incarnation_id: DRIVER_INCARNATION.parse().unwrap(),
+        token: registered.token.clone(),
+        idempotency_key: "cancel-after-batch-start".to_owned(),
+        request_hash: DRIVER_REQUEST_HASH.to_owned(),
+    })
+    .await
+    .unwrap();
+    cp.accept_scan_observation_batch(super::scan_session_envelope::batch_input(
+        registered.node.id,
+        session,
+        &registered.token,
+    ))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn inventory_request_cancellation_conflict_reports_committed_history() {
+    for expected in ["failed", "succeeded", "blocked"] {
+        let seeded = seed().await;
+        let cp = ControlPlane::open(&seeded.url).await.unwrap();
+        let (registered, pool) = register_scan_driver(&seeded, &cp).await;
+        hold_verification_slot(&pool).await;
+        let output = scan_command(&seeded).arg("--no-wait").output().unwrap();
+        assert_status(&output, Some(0));
+        let id = envelope(output.stdout)["data"]["request_id"]
+            .as_i64()
+            .unwrap();
+        if expected == "blocked" {
+            let prior = wait_for_requested_session(&pool).await;
+            cp.cancel_scan_session(
+                prior,
+                voom_core::ScanTerminalReason::new("release slot").unwrap(),
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE library_roots SET enabled=0")
+                .execute(&pool)
+                .await
+                .unwrap();
+            cp.remote_recover(cp.clock().now()).await.unwrap();
+        } else {
+            admit_queued_walk(&cp, &pool).await;
+            let session = wait_for_requested_session(&pool).await;
+            publish_request_batch(&cp, &registered, session).await;
+            if expected == "succeeded" {
+                cp.complete_scan_session(RemoteScanCompleteInput {
+                    node_id: registered.node.id,
+                    scan_session_id: session,
+                    incarnation_id: DRIVER_INCARNATION.parse().unwrap(),
+                    token: registered.token,
+                    idempotency_key: "complete-before-cancel".to_owned(),
+                    request_hash: DRIVER_REQUEST_HASH.to_owned(),
+                    last_sequence: Some(0),
+                    observation_count: 1,
+                    unread: Vec::new(),
+                })
+                .await
+                .unwrap();
+            } else {
+                sqlx::query(
+                    "UPDATE scan_sessions SET progress_deadline_at=requested_at WHERE id=?",
+                )
+                .bind(i64::try_from(session.0).unwrap())
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        }
+        // First cancellation can commit staleness. A second sees the already
+        // failed request. Both must explain which evidence survived.
+        for _ in 0..2 {
+            let output = inventory_request_command(&seeded, "cancel", id);
+            assert_status(&output, Some(2));
+            let response = envelope(output.stdout);
+            assert_eq!(response["error"]["code"], "CONFLICT");
+            assert_eq!(response["data"]["request_id"], id, "{response}");
+            assert_eq!(response["data"]["status"], expected);
+            assert_eq!(
+                response["data"]["observation_count"],
+                u64::from(expected != "blocked")
+            );
+            let status = envelope(inventory_request_command(&seeded, "status", id).stdout);
+            assert_eq!(response["data"], status["data"]);
+            assert_eq!(response["warnings"], status["warnings"]);
+            if expected == "failed" {
+                assert!(
+                    response["warnings"][0]
+                        .as_str()
+                        .unwrap()
+                        .contains("Previously published observations remain")
+                );
+            } else {
+                assert_eq!(response["warnings"], serde_json::json!([]));
+            }
+        }
     }
 }
 
