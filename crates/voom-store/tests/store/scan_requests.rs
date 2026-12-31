@@ -73,6 +73,20 @@ impl Fixture {
         );
     }
 
+    async fn repaired_success(&self, session: u64, observations: u64) {
+        for history in [
+            self.read().await.unwrap(),
+            self.linked(session).await.unwrap().unwrap(),
+        ] {
+            assert_eq!(
+                (history.request_id, history.status),
+                (ScanRequestId(1), Status::Succeeded)
+            );
+            assert_eq!(history.scan_session_id, Some(ScanSessionId(session)));
+            assert_eq!(history.observation_count, observations);
+        }
+    }
+
     // The inventory has a single accepted sighting with an empty sidecar set.
     async fn inventory() -> Self {
         let f = Self::new().await;
@@ -100,7 +114,7 @@ impl Fixture {
              SELECT 1,0,hex(zeroblob(32)),1,requested_at,1,1 FROM scan_sessions;
              INSERT INTO scan_observations(scan_session_id,batch_sequence,ordinal,provider_relative_locator,
                provider_object_identity,size_bytes,modified_at,stability_started_at,stability_confirmed_at)
-             SELECT 1,0,0,'film.mkv','object',4,requested_at,requested_at,requested_at FROM scan_sessions;
+             SELECT 1,0,0,'film.mkv','dev=7;ino=11',4,requested_at,requested_at,requested_at FROM scan_sessions;
              INSERT INTO inventory_groups VALUES(1,'film.mkv','[]');
              INSERT INTO inventory_entries(storage_root_id,provider_relative_locator,last_session_id,membership_session_id)
              SELECT storage_root_id,'film.mkv',1,1 FROM scan_sessions;",
@@ -316,11 +330,13 @@ async fn empty_verified_success_is_corrupt_but_an_empty_traversal_can_succeed() 
     f.corrupt(1).await;
     f.seed("UPDATE scan_sessions SET next_sequence=0,batch_count=0,observation_count=0")
         .await;
-    assert_eq!(f.read().await.unwrap().observation_count, 0);
-    assert_eq!(
-        f.linked(1).await.unwrap().unwrap().status,
-        Status::Succeeded
-    );
+    f.repaired_success(1, 0).await;
+    f.seed("UPDATE scan_sessions SET retired_location_count=1")
+        .await;
+    f.corrupt(1).await;
+    f.seed("UPDATE scan_sessions SET retired_location_count=0")
+        .await;
+    f.repaired_success(1, 0).await;
 }
 
 #[tokio::test]
@@ -487,8 +503,7 @@ async fn later_inventory_omission_preserves_history_but_dangling_links_are_error
     f.corrupt(2).await;
 }
 
-#[tokio::test]
-async fn an_accepted_primary_cannot_be_retried_or_hidden() {
+async fn accepted_primary() -> Fixture {
     let f = Fixture::admitted().await;
     f.start().await;
     f.seed("UPDATE scan_sessions SET next_sequence=1,batch_count=1,observation_count=1,
@@ -502,7 +517,11 @@ async fn an_accepted_primary_cannot_be_retried_or_hidden() {
         content_hash: format!("blake3:{}", "a".repeat(64)),
         size_bytes: 4,
         modified_at: "1970-01-01T00:00:00Z".into(),
-        file_key: None,
+        file_key: Some(voom_core::FileKeyFacts {
+            dev: 7,
+            ino: 11,
+            nlink: 1,
+        }),
         sidecars: vec![],
         probe_snapshot: serde_json::json!({}),
         hash_source: None,
@@ -517,6 +536,59 @@ async fn an_accepted_primary_cannot_be_retried_or_hidden() {
         (success.status, success.observation_count),
         (Status::Succeeded, 1)
     );
+    f
+}
+
+#[tokio::test]
+async fn success_releases_the_selection_key_without_erasing_the_pinned_history() {
+    let f = accepted_primary().await;
+    f.selection().await;
+    let mut tx = begin_test_tx(&f.pool).await.unwrap();
+    let next = f
+        .repo
+        .request_in_tx(&mut tx, ScanRequestId(2))
+        .await
+        .unwrap();
+    let prior = f
+        .repo
+        .request_for_session_in_tx(&mut tx, ScanSessionId(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (prior.request_id, prior.status),
+        (ScanRequestId(1), Status::Succeeded)
+    );
+    assert_eq!(
+        (next.request_id, next.status),
+        (ScanRequestId(2), Status::Waiting)
+    );
+    assert_eq!(next.entry_id, prior.entry_id);
+    assert_eq!(next.expected_inventory_id, prior.expected_inventory_id);
+}
+
+#[tokio::test]
+async fn published_evidence_must_match_the_original_primary_after_admission() {
+    let f = accepted_primary().await;
+    for damage in [
+        "json_set(evidence_json,'$.size_bytes',5)",
+        "json_remove(evidence_json,'$.file_key')",
+        "json_set(evidence_json,'$.file_key.ino',12)",
+    ] {
+        f.seed(&format!(
+            "UPDATE scan_observations SET evidence_json={damage} WHERE scan_session_id=2"
+        ))
+        .await;
+        f.corrupt(2).await;
+        f.seed("UPDATE scan_observations SET evidence_json=json_set(evidence_json,
+            '$.size_bytes',4,'$.file_key',json_object('dev',7,'ino',11,'nlink',1)) WHERE scan_session_id=2").await;
+        f.repaired_success(2, 1).await;
+    }
+}
+
+#[tokio::test]
+async fn an_accepted_primary_cannot_be_retried_or_hidden() {
+    let f = accepted_primary().await;
     f.seed("UPDATE scan_sessions SET status='stale',terminal_reason='expired' WHERE id=2;
             UPDATE scan_requests SET status='retry',reason='expired';
             UPDATE tickets SET state='failed' WHERE id=2;

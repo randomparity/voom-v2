@@ -4739,7 +4739,7 @@ mod inventory {
             Err(VoomError::Database { .. })
         ));
         assert!(matches!(
-            super::super::validate_completion_observations_in_tx(&mut tx, &session).await,
+            super::super::validate_completion_observations_in_tx(&mut tx, &session, None).await,
             Err(VoomError::Database { .. })
         ));
     }
@@ -4792,7 +4792,7 @@ mod inventory {
             .unwrap();
             let session = w.repo.get_in_tx(&mut w.tx, id).await.unwrap().unwrap();
             let calls = w.count_steps().await;
-            super::super::validate_completion_ledger_in_tx(&mut w.tx, &session)
+            super::super::validate_completion_ledger_in_tx(&mut w.tx, &session, None)
                 .await
                 .unwrap();
             calls.load(std::sync::atomic::Ordering::Relaxed)

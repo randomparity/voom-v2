@@ -2,15 +2,16 @@
 //! proposed leases and dispatch decisions belong to the control plane.
 use sqlx::{Row, sqlite::SqliteRow};
 use voom_core::{
-    InventoryEntryId, OperationKind, ScanRequestId, ScanRequestStatus as Status, ScanScope,
-    ScanSessionId, ScanSessionStatus as SessionStatus, ScanTerminalReason, StorageRootId, TicketId,
-    VoomError,
+    InventoryEntryId, InventoryGroup, OperationKind, ScanRequestId, ScanRequestStatus as Status,
+    ScanScope, ScanSessionId, ScanSessionStatus as SessionStatus, ScanTerminalReason,
+    StorageRootId, TicketId, VoomError,
 };
 
 use super::{
     ScanSession, SqliteScanSessionRepo, StorePool, StoreTx, checked_u32, checked_u64,
     inventory::decode_scope, optional_scan_session_id, optional_u64_column, string_column,
-    validate_completion_ledger_in_tx,
+    validate_completion_high_watermark_in_tx, validate_completion_ledger_in_tx,
+    validate_scan_session_integrity,
 };
 use crate::repo::execution::{
     leases::SqliteLeaseRepo,
@@ -35,6 +36,12 @@ pub struct ScanRequest {
     pub membership_session_id: Option<ScanSessionId>,
     pub observation_count: u64,
     pub idle_timeout_seconds: u32,
+}
+
+struct HistoricalRevision {
+    source: ScanSession,
+    group: InventoryGroup,
+    digest: [u8; 32],
 }
 
 fn database(e: sqlx::Error) -> VoomError {
@@ -109,7 +116,9 @@ impl SqliteScanSessionRepo {
         let mut request = decode_request(&row)?;
         let linked = checked_u32(&row, "linked_sessions")?;
         let attempts = sqlx::query(
-            "SELECT a.*,s.request_id AS session_request
+            "SELECT a.*,s.request_id AS session_request,
+                (SELECT COUNT(*) FROM file_locations
+                 WHERE retired_by_scan_session_id=a.session_id) AS attributed_location_count
              FROM scan_request_attempts a LEFT JOIN scan_sessions s ON s.id=a.session_id
              WHERE a.request_id=? ORDER BY a.attempt",
         )
@@ -139,7 +148,7 @@ impl SqliteScanSessionRepo {
         tx: &mut StoreTx<'_>,
         request: &ScanRequest,
         count: u32,
-    ) -> Result<Option<(ScanSession, [u8; 32])>, VoomError> {
+    ) -> Result<Option<HistoricalRevision>, VoomError> {
         let Some(id) = request.expected_inventory_id else {
             return Ok(None);
         };
@@ -165,7 +174,11 @@ impl SqliteScanSessionRepo {
         };
         let group = super::membership::historical_group_in_tx(tx, &source, path).await?;
         let digest = super::group_digest(source.id, &group)?;
-        Ok(Some((source, digest)))
+        Ok(Some(HistoricalRevision {
+            source,
+            group,
+            digest,
+        }))
     }
 
     async fn check_dependency_in_tx(
@@ -201,7 +214,7 @@ impl SqliteScanSessionRepo {
         tx: &mut StoreTx<'_>,
         request: &mut ScanRequest,
         row: &SqliteRow,
-        revision: Option<&(ScanSession, [u8; 32])>,
+        revision: Option<&HistoricalRevision>,
         total: u32,
     ) -> Result<(), VoomError> {
         let session_id = ScanSessionId(checked_u64(row, "session_id")?);
@@ -225,6 +238,8 @@ impl SqliteScanSessionRepo {
         {
             return Err(invalid());
         }
+        validate_scan_session_integrity(&session, checked_u64(row, "attributed_location_count")?)?;
+        validate_completion_high_watermark_in_tx(tx, &session).await?;
         let ticket = SqliteTicketRepo::new(StorePool::wrap(&self.pool))
             .get_in_tx(tx, ticket_id)
             .await?
@@ -232,12 +247,13 @@ impl SqliteScanSessionRepo {
         check_ticket(&ticket, &session)?;
         // Check accepted counts even for interrupted walks. Full scans can
         // have unpublished evidence and keep their own completion semantics.
-        let unpublished = validate_completion_ledger_in_tx(tx, &session).await?;
+        let unpublished =
+            validate_completion_ledger_in_tx(tx, &session, revision.map(|r| &r.group)).await?;
         let pin = Self::verification_pin_in_tx(tx, &session).await?;
         let inventory_lease = self.inventory_lease_in_tx(tx, &session).await?;
         match &session.scope {
             ScanScope::Verify(_) => {
-                let (source, digest) = revision.ok_or_else(invalid)?;
+                let HistoricalRevision { source, digest, .. } = revision.ok_or_else(invalid)?;
                 let pin = pin.ok_or_else(invalid)?;
                 if pin.ticket_id != ticket_id
                     || pin.inventory_session_id != source.id

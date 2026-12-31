@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use crate::StorePool;
 use crate::StoreTx;
 pub use inventory::InventoryEntry;
-pub use membership::{VerificationPin, group_digest};
+pub use membership::{VerificationPin, group_digest, matches_inventory};
 pub use requests::ScanRequest;
 use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
@@ -582,7 +582,7 @@ impl SqliteScanSessionRepo {
         let session = completion_session_in_tx(tx, &input).await?;
         validate_completion_high_watermark_in_tx(tx, &session).await?;
         validate_completion_authority_binding(&session, &input)?;
-        let unpublished = validate_completion_ledger_in_tx(tx, &session).await?;
+        let unpublished = validate_completion_ledger_in_tx(tx, &session, None).await?;
         let revision = if session.scope == ScanScope::Inventory {
             Some(inventory::validate_completion(tx, &session).await?)
         } else {
@@ -1288,6 +1288,7 @@ struct CompletionLedgerSummary {
 async fn validate_completion_ledger_in_tx(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
+    group: Option<&voom_core::InventoryGroup>,
 ) -> Result<Vec<ScanObservation>, VoomError> {
     if session.batch_count != session.next_sequence {
         return Err(invalid_completion_ledger(
@@ -1305,7 +1306,7 @@ async fn validate_completion_ledger_in_tx(
         ));
     }
     validate_completion_observation_distribution_in_tx(tx, session).await?;
-    let (actual, unpublished) = validate_completion_observations_in_tx(tx, session).await?;
+    let (actual, unpublished) = validate_completion_observations_in_tx(tx, session, group).await?;
     if actual != summary.observation_count {
         return Err(invalid_completion_ledger(
             session,
@@ -1455,6 +1456,7 @@ fn observation_matches_scope(
 async fn validate_completion_observations_in_tx(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
+    group: Option<&voom_core::InventoryGroup>,
 ) -> Result<(u64, Vec<ScanObservation>), VoomError> {
     let session_id = i64_from_u64(session.id.0, "scan completion session ID")?;
     let mut after = None;
@@ -1485,7 +1487,9 @@ async fn validate_completion_observations_in_tx(
         for row in &rows {
             let observation = decode_observation_row(row)?;
             let marked = published_at_acceptance(row)?;
-            if !observation_matches_scope(&session.scope, &observation, marked) {
+            if !observation_matches_scope(&session.scope, &observation, marked)
+                || group.is_some_and(|pinned| !matches_inventory(&observation, pinned))
+            {
                 return Err(invalid_completion_ledger(
                     session,
                     "observation violates session scope",
