@@ -532,7 +532,11 @@ budget, usage, pause and queue priority across restarts and selections.
 - On a configured root, even an idle `inventory verify` can return
   `waiting`. Explicit requests take priority and promote matching work.
   After three foreground admissions, the oldest eligible background
-  request has priority. Traversals still go first. Pause stops paging
+  request has priority. Traversals still go first. A traversal checks
+  the history of every waiting request on that root before replacing
+  walk dependencies. Large queues can lengthen that transaction. If
+  recovery repeatedly times out, check the API logs, storage latency
+  and queue depth before retrying. Pause stops paging
   and all new file admissions, including retries and explicit requests.
   Admitted work may finish. Resume without a budget to keep the cap.
 - `limits.used_bytes` reserves three primary lengths (hash plus two
