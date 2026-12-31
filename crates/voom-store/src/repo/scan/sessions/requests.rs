@@ -14,7 +14,7 @@ use super::{
     validate_scan_session_integrity,
 };
 use crate::repo::execution::{
-    leases::SqliteLeaseRepo,
+    leases::{LeaseState, SqliteLeaseRepo},
     tickets::{SqliteTicketRepo, Ticket, TicketState},
 };
 
@@ -252,6 +252,8 @@ impl SqliteScanSessionRepo {
             validate_completion_ledger_in_tx(tx, &session, revision.map(|r| &r.group)).await?;
         let pin = Self::verification_pin_in_tx(tx, &session).await?;
         let inventory_lease = self.inventory_lease_in_tx(tx, &session).await?;
+        let bound = pin.as_ref().and_then(|p| p.lease_id).or(inventory_lease);
+        Self::held_scan_lease_in_tx(tx, &ticket, bound).await?;
         match &session.scope {
             ScanScope::Verify(_) => {
                 let HistoricalRevision { source, digest, .. } = revision.ok_or_else(invalid)?;
@@ -461,6 +463,7 @@ pub struct AdmittedScanAttempt {
     pub request_id: ScanRequestId,
     pub number: u32,
     pub ticket: Ticket,
+    pub held_lease: Option<LeaseId>,
 }
 
 impl SqliteScanSessionRepo {
@@ -498,10 +501,10 @@ impl SqliteScanSessionRepo {
         let request = decode_request(&row)?;
         let number = checked_u32(&row, "attempt")?;
         validate_count(&request, number)?;
+        let inventory_lease = optional_u64_column(&row, "scoped_lease_id")?.map(LeaseId);
         // A broken inventory binding must not consume a start or batch replay key.
-        if session.scope == ScanScope::Inventory
-            && optional_u64_column(&row, "scoped_lease_id")?.is_some()
-                != session.started_at.is_some()
+        if inventory_lease.is_some()
+            != (session.scope == ScanScope::Inventory && session.started_at.is_some())
         {
             return Err(invalid());
         }
@@ -521,10 +524,20 @@ impl SqliteScanSessionRepo {
             .await?
             .ok_or_else(invalid)?;
         check_ticket(&ticket, session)?;
+        let bound = if matches!(session.scope, ScanScope::Verify(_)) {
+            Self::verification_pin_in_tx(tx, session)
+                .await?
+                .ok_or_else(invalid)?
+                .lease_id
+        } else {
+            inventory_lease
+        };
+        let held_lease = Self::held_scan_lease_in_tx(tx, &ticket, bound).await?;
         Ok(Some(AdmittedScanAttempt {
             request_id,
             number,
             ticket,
+            held_lease,
         }))
     }
 
@@ -743,15 +756,33 @@ impl SqliteScanSessionRepo {
         Ok(())
     }
 
-    pub async fn held_scan_lease_in_tx(
+    // A one-attempt ticket can have only one lease, even after settlement.
+    // Read at most two rows to distinguish a unique link from ambiguity.
+    async fn held_scan_lease_in_tx(
         tx: &mut StoreTx<'_>,
-        ticket: TicketId,
-    ) -> Result<LeaseId, VoomError> {
-        let row = sqlx::query("SELECT id FROM leases WHERE ticket_id=? AND state='held'")
-            .bind(i64_from_u64(ticket.0, "request ticket")?)
-            .fetch_one(tx.raw_conn())
+        ticket: &Ticket,
+        bound: Option<LeaseId>,
+    ) -> Result<Option<LeaseId>, VoomError> {
+        let rows = sqlx::query("SELECT id,state FROM leases WHERE ticket_id=? ORDER BY id LIMIT 2")
+            .bind(i64_from_u64(ticket.id.0, "request ticket")?)
+            .fetch_all(tx.raw_conn())
             .await
             .map_err(database)?;
-        Ok(LeaseId(checked_u64(&row, "id")?))
+        let held = match rows.as_slice() {
+            [] if bound.is_none() => None,
+            [row] if ticket.state != TicketState::Ready => {
+                let id = LeaseId(checked_u64(row, "id")?);
+                if id.0 == 0 || bound.is_some_and(|lease| lease != id) {
+                    return Err(invalid());
+                }
+                (LeaseState::parse(&string_column(row, "state")?)? == LeaseState::Held)
+                    .then_some(id)
+            }
+            _ => return Err(invalid()),
+        };
+        if held.is_some() != (ticket.state == TicketState::Leased) {
+            return Err(invalid());
+        }
+        Ok(held)
     }
 }

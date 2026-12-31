@@ -5694,6 +5694,67 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn verification_queue_cannot_cancel_ambiguous_routing() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a"], vec![]).await;
+        let (session, lease) = select_group(&f).await;
+        let ticket = i64::try_from(lease.ticket_id.0).unwrap();
+        let before = event_count(cp, EventKind::ScanRequestChanged).await;
+        let cancel = || cp.cancel_scan_session(session, ScanTerminalReason::new("stop").unwrap());
+
+        // A locally stopped attempt must never strand a still-dispatchable lease.
+        for state in ["failed", "ready"] {
+            sqlx::query("UPDATE tickets SET state=? WHERE id=?")
+                .bind(state)
+                .bind(ticket)
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            let result = cancel().await;
+            assert!(
+                matches!(result, Err(voom_core::VoomError::Database { .. })),
+                "{result:?}"
+            );
+        }
+        sqlx::query("UPDATE tickets SET state='leased' WHERE id=?")
+            .bind(ticket)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO leases(ticket_id, worker_id, state, acquired_at, expires_at, last_heartbeat_at, ttl_seconds)
+             SELECT ticket_id, worker_id, state, acquired_at, expires_at, last_heartbeat_at, ttl_seconds FROM leases WHERE ticket_id=?")
+            .bind(ticket)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let result = cancel().await;
+        assert!(
+            matches!(result, Err(voom_core::VoomError::Database { .. })),
+            "{result:?}"
+        );
+        let held: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM leases WHERE state='held' AND ticket_id=?")
+                .bind(ticket)
+                .fetch_one(cp.pool_for_test())
+                .await
+                .unwrap();
+        assert_eq!(held, 2);
+        assert_eq!(before, event_count(cp, EventKind::ScanRequestChanged).await);
+        assert_eq!(
+            cp.scan_session(session).await.unwrap().status,
+            ScanSessionStatus::Running
+        );
+        sqlx::query("DELETE FROM leases WHERE ticket_id=? AND id!=?")
+            .bind(ticket)
+            .bind(i64::try_from(lease.id.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        cancel().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn verification_queue_cancel_after_batch_fences_the_lease_and_retains_proof() {
         let f = fixture().await;
         let cp = &f.cp;

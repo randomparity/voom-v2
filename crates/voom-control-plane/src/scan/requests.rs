@@ -165,7 +165,9 @@ impl ControlPlane {
                         .await?;
                 }
                 TicketState::Leased => {
-                    let lease = Repo::held_scan_lease_in_tx(tx, ticket.id).await?;
+                    let lease = attempt
+                        .held_lease
+                        .ok_or_else(|| VoomError::database("missing held scan lease"))?;
                     self.fail_lease_in_tx(tx, lease, detail.to_owned(), class, now)
                         .await?;
                 }
