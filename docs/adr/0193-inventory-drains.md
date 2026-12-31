@@ -16,7 +16,10 @@ location that was never published.
 Bind retained verification times to their publishing session. Use the
 same checked entry for current selection, listing and coverage. Check
 batch positions, the path through later sightings and the group link
-before classification. Keep request progress separate from publication.
+before classification. Pinned evidence and linked attempts share a
+checked read of the original lease, group and digest. Historical reads
+and reports require named sidecar facts with valid locators and sizes.
+Keep request progress separate from publication.
 
 This is the reporting phase of #1338. Explicit drains, budgets, oversize
 diagnostics and scheduling belong to #1463. No report starts a read.

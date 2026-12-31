@@ -24,14 +24,17 @@ latest direct source at or before the indexed sighting only where a
 timestamp already exists. Upgrade cannot manufacture a timestamp.
 
 Read one snapshot for each listing page, coverage or selection. Require
-a consistent timestamp and publisher pair, no contradictory hold, and
-an accepted full or selected publication on that root and locator at
-that instant. Validate batch positions and publication bounds, including
-intervening inherited observations. Recheck selected evidence against its
-original pin when present. Preserve accepted proof after later interruption.
-A processed full batch can contain an unpublished protected replacement.
-Use established publication evidence when available. Full publication
-may differ from discovery metadata. Require agreement for inheritance.
+a consistent timestamp and publisher pair, no contradictory hold, and an
+accepted full or selected publication on that root and locator at that
+instant. Validate batch positions and publication bounds, including
+intervening inherited observations. A later same-root sighting
+contradicts an older pointer. A live entry cannot predate a definite
+inventory omission or attributed retirement. Recheck selected evidence
+against its original pin when present. Preserve accepted proof after
+later interruption. A processed full batch can contain an unpublished
+protected replacement. Use established publication evidence when
+available. Full publication may differ from discovery metadata. Require
+agreement for inheritance.
 
 Follow the locator through intervening inventory and full walks. Reject
 inherited proof across a definite omission, retirement, changed epoch,
@@ -40,14 +43,31 @@ batch accepted before indexing can have no indexed verification even
 when publication and a later listing match. Use the root and batch
 boundary for that ambiguity. A full walk can leave a path unread.
 
+Require the original inventory lease to exist for a pinned publication,
+including after re-inventory and a newer request. Share the bound group
+and digest read with linked request attempts. Validate root, chronology,
+owner, epoch and pin in their existing contexts. Neither a provisional
+waiting request nor a legacy unpinned publication supplies this binding.
+
+For retained publication and direct evidence used by inventory history,
+check that SQLite can see named proof and sidecar fields. Decode through
+the existing observation reader. Check provider-relative sidecar
+locators and representable sizes even for a full publication without a
+current group. Keep the exception for unverified pre-index full
+sightings. Structural checks cannot reestablish the bytes behind
+metadata.
+
 Independently derive expected membership from the latest succeeded
-inventory and the group at this locator. Reject a lost or redirected
-reference. Separately apply the latest attempt, sighting source, epoch
-and absence filters. A newer incomplete attempt or full sighting can
-prevent selection without invalidating the saved reference. Structural
-contradictions yield database errors before business classification.
-Reuse existing completion and publication rules. Only full scans can
-retire verified locations.
+inventory. A bound revision must have a group for each observed primary,
+including singletons. Compare the primary, group and raw link. Reject a
+lost or redirected reference. Separately apply the latest attempt,
+sighting source, epoch and absence filters. A newer incomplete attempt
+or full sighting can prevent selection without invalidating the saved
+reference. Structural contradictions yield database errors before
+business classification. Reuse existing completion and publication
+rules. Only successful full scans can retire verified locations for
+absence. Keep existing replacement behavior for changed bytes at the
+same address.
 
 ## Operator contract
 
@@ -76,7 +96,9 @@ unobserved. Never infer SMB traffic.
 
 Prove upgrade, legacy compatibility, batch and membership contradictions,
 valid direct and inherited publication, interruption and exclusions,
-filtered pagination, ages, wide costs and retry reporting. Exercise
+filtered pagination, ages, wide costs and retry reporting. Cover lost
+historical bindings, malformed sidecar shape, path and size through
+listing, coverage and explicit selection before any request write. Exercise
 operator envelopes and generated membership acceptance. No report
 queues work. Document the controls available in this phase.
 
