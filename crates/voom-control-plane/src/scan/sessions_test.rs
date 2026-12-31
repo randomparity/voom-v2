@@ -4980,6 +4980,59 @@ mod batch_publication {
         reject_bad_proof(&f).await;
     }
 
+    async fn redirect_lease(f: &Fixture, target: ScanSessionId, other: ScanSessionId) {
+        let changed = sqlx::query(
+            "UPDATE scan_sessions SET scoped_lease_id=(
+                SELECT scoped_lease_id FROM scan_sessions WHERE id=?) WHERE id=?",
+        )
+        .bind(i64::try_from(other.0).unwrap())
+        .bind(i64::try_from(target.0).unwrap())
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+    }
+
+    #[tokio::test]
+    async fn inventory_direct_lease_checks_the_current_walk_before_queueing() {
+        let f = fixture().await;
+        let first = publish_inventory(&f, &["a", "b"], vec![]).await;
+        let current = publish_inventory(&f, &["a", "b"], vec![]).await;
+        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert_eq!(page[0].membership_session_id, Some(current));
+        select_entry(&f, page[1].id).await;
+        redirect_lease(&f, current, first).await;
+        reject_bad_proof(&f).await;
+    }
+
+    async fn retained_direct_walks(f: &Fixture) -> [ScanSessionId; 3] {
+        // Every inventory starts on an idle root, without a request row.
+        let original = publish_inventory(f, &["a"], vec![keyed_group()]).await;
+        verify_keyed_group(f).await;
+        let middle = publish_inventory(f, &["a"], vec![keyed_group()]).await;
+        let current = publish_inventory(f, &["a", "b"], vec![keyed_group()]).await;
+        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(page[0].verified_at.is_some());
+        select_entry(f, page[1].id).await;
+        [original, middle, current]
+    }
+
+    #[tokio::test]
+    async fn inventory_direct_lease_checks_the_original_pin() {
+        let f = fixture().await;
+        let [original, _, current] = retained_direct_walks(&f).await;
+        redirect_lease(&f, original, current).await;
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_direct_lease_checks_the_middle_walk() {
+        let f = fixture().await;
+        let [_, middle, current] = retained_direct_walks(&f).await;
+        redirect_lease(&f, middle, current).await;
+        reject_bad_proof(&f).await;
+    }
+
     #[tokio::test]
     async fn inventory_authority_checks_the_ticket_of_a_middle_lease() {
         let f = fixture().await;
@@ -5008,9 +5061,7 @@ mod batch_publication {
                 .is_some()
         );
         assert!(cp.scan_request(walk.request_id).await.is_ok());
-        sqlx::query("UPDATE scan_sessions SET scoped_lease_id=(SELECT scoped_lease_id FROM scan_sessions WHERE id=?) WHERE id=?")
-            .bind(i64::try_from(last.0).unwrap()).bind(i64::try_from(middle.0).unwrap())
-            .execute(cp.pool_for_test()).await.unwrap();
+        redirect_lease(&f, middle, last).await;
         assert!(matches!(
             cp.scan_request(walk.request_id).await,
             Err(voom_core::VoomError::Database { .. })
