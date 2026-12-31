@@ -4,6 +4,16 @@
 
 Proposed. Extends [ADR 0188](0188-inventory-membership.md).
 
+> **Activation (#1459, 2026-12-31).** The storage-only phase described
+> below ends with this change. The control plane queues explicit file
+> selections and gives waiting traversals priority. It links a session
+> and ticket at admission, checks the group before publication and
+> records outcomes in the same transaction as the session transition.
+> API recovery can retry the first interrupted file attempt once before
+> publication. It records routing failure only when the failed ticket
+> ends a live attempt. The [operator runbook](../runbooks/operator-real-media-execution.md)
+> describes status, cancellation and retained evidence.
+
 ## Context
 
 A verification can be selected while the storage root is busy. The
