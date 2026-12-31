@@ -117,7 +117,7 @@ impl SqliteScanSessionRepo {
             .map_err(database)?;
             return Err(if referenced { invalid() } else { absent() });
         };
-        let mut request = decode_request(&row)?;
+        let (mut request, deferred) = decode_request(&row)?;
         let linked = checked_u32(&row, "linked_sessions")?;
         let attempts = sqlx::query(
             "SELECT a.*,s.request_id AS session_request,
@@ -136,7 +136,7 @@ impl SqliteScanSessionRepo {
             return Err(invalid());
         }
         validate_count(&request, linked)?;
-        let revision = self.revision_in_tx(tx, &request, linked).await?;
+        let revision = self.revision_in_tx(tx, &request, linked, deferred).await?;
         for attempt in &attempts {
             self.read_attempt_in_tx(tx, &mut request, attempt, revision.as_ref(), linked)
                 .await?;
@@ -152,6 +152,7 @@ impl SqliteScanSessionRepo {
         tx: &mut StoreTx<'_>,
         request: &ScanRequest,
         count: u32,
+        deferred: Option<i64>,
     ) -> Result<Option<HistoricalRevision>, VoomError> {
         let Some(id) = request.expected_inventory_id else {
             return Ok(None);
@@ -170,13 +171,21 @@ impl SqliteScanSessionRepo {
         {
             return Err(invalid());
         }
-        if count == 0 {
+        if count == 0 && deferred.is_none() {
             return Ok(None);
         }
         let ScanScope::Verify(path) = &request.scope else {
             return Err(invalid());
         };
         let group = super::membership::historical_group_in_tx(tx, &source, path).await?;
+        if let Some(saved) = deferred
+            && saved != super::drains::deferred_price(super::drains::logical_bytes(&group)?)?
+        {
+            return Err(invalid());
+        }
+        if count == 0 {
+            return Ok(None);
+        }
         let digest = super::group_digest(source.id, &group)?;
         Ok(Some(HistoricalRevision {
             source,
@@ -350,7 +359,7 @@ fn check_ticket(ticket: &Ticket, session: &ScanSession) -> Result<(), VoomError>
     Ok(())
 }
 
-fn decode_request(row: &SqliteRow) -> Result<ScanRequest, VoomError> {
+fn decode_request(row: &SqliteRow) -> Result<(ScanRequest, Option<i64>), VoomError> {
     let scope = decode_scope(row)?;
     let root = StorageRootId(checked_u64(row, "storage_root_id")?);
     let entry = optional_u64_column(row, "entry_id")?.map(InventoryEntryId);
@@ -361,10 +370,11 @@ fn decode_request(row: &SqliteRow) -> Result<ScanRequest, VoomError> {
     let id = ScanRequestId(checked_u64(row, "id")?);
     let background = super::drains::flag(row, "background")?;
     let included = super::drains::flag(row, "included")?;
-    let deferred = optional_u64_column(row, "deferred_bytes")?;
+    let deferred: Option<i64> = row.try_get("deferred_bytes").map_err(database)?;
     if id.0 == 0
         || (background && !included)
         || (included && revision.is_none())
+        || deferred.is_some_and(|n| n < 0)
         || (deferred.is_some()
             && (revision.is_none() || !matches!(status, Status::Waiting | Status::Retry)))
         || root.0 == 0
@@ -378,24 +388,27 @@ fn decode_request(row: &SqliteRow) -> Result<ScanRequest, VoomError> {
     {
         return Err(invalid());
     }
-    Ok(ScanRequest {
-        request_id: id,
-        storage_root_id: root,
-        scope,
-        entry_id: entry,
-        expected_inventory_id: revision,
-        waiting_for_session_id: walk,
-        status,
-        reason: row.try_get("reason").map_err(database)?,
-        attempts: 0,
-        background,
-        retry_reason: None,
-        scan_session_id: None,
-        ticket_id: None,
-        membership_session_id: None,
-        observation_count: 0,
-        idle_timeout_seconds: idle,
-    })
+    Ok((
+        ScanRequest {
+            request_id: id,
+            storage_root_id: root,
+            scope,
+            entry_id: entry,
+            expected_inventory_id: revision,
+            waiting_for_session_id: walk,
+            status,
+            reason: row.try_get("reason").map_err(database)?,
+            attempts: 0,
+            background,
+            retry_reason: None,
+            scan_session_id: None,
+            ticket_id: None,
+            membership_session_id: None,
+            observation_count: 0,
+            idle_timeout_seconds: idle,
+        },
+        deferred,
+    ))
 }
 
 fn validate_count(request: &ScanRequest, n: u32) -> Result<(), VoomError> {
@@ -540,7 +553,7 @@ impl SqliteScanSessionRepo {
         let Some(request_id) = id else {
             return Ok(None);
         };
-        let request = decode_request(&row)?;
+        let (request, _) = decode_request(&row)?;
         let number = checked_u32(&row, "attempt")?;
         validate_count(&request, number)?;
         let inventory_lease = optional_u64_column(&row, "scoped_lease_id")?.map(LeaseId);

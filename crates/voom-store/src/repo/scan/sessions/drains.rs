@@ -397,9 +397,8 @@ impl Repo {
         id: ScanRequestId,
         price: u128,
     ) -> Result<(), VoomError> {
-        // Zero never needs deferral and denotes an unrepresentably large cap.
         single(sqlx::query("UPDATE scan_requests SET deferred_bytes=? WHERE id=? AND status IN ('waiting','retry')")
-            .bind(i64::try_from(price).unwrap_or(0)).bind(i64_from_u64(id.0,"request")?)
+            .bind(deferred_price(price)?).bind(i64_from_u64(id.0,"request")?)
             .execute(tx.raw_conn()).await.map_err(db)?.rows_affected())
     }
 
@@ -420,7 +419,16 @@ impl Repo {
     }
 }
 
-fn logical_bytes(group: &InventoryGroup) -> Result<u128, VoomError> {
+// A zero-cost group never needs deferral. Reserve zero for prices that
+// exceed every representable cap, on both write and inspection.
+pub(super) fn deferred_price(price: u128) -> Result<i64, VoomError> {
+    if price == 0 {
+        return Err(invalid());
+    }
+    Ok(i64::try_from(price).unwrap_or(0))
+}
+
+pub(super) fn logical_bytes(group: &InventoryGroup) -> Result<u128, VoomError> {
     group
         .sidecars
         .iter()

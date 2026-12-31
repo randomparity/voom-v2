@@ -5129,6 +5129,48 @@ mod batch_publication {
         assert_eq!(session_count(cp).await, 1);
     }
     #[tokio::test]
+    async fn inventory_drain_admission_rejects_a_false_deferred_price() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let rev = publish_inventory(&f, &["a", "b"], vec![]).await;
+        cp.drain_inventory(f.root_id, rev, 3, 10).await.unwrap();
+        cp.remote_recover(T0).await.unwrap();
+        let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        let first = voom_core::ScanRequestId(
+            u64::try_from(request_state(&f, entries[0].id).await.0).unwrap(),
+        );
+        cp.cancel_scan_request(first).await.unwrap();
+        cp.remote_recover(T0).await.unwrap();
+        let deferred = voom_core::ScanRequestId(
+            u64::try_from(request_state(&f, entries[1].id).await.0).unwrap(),
+        );
+        f.clock.advance(Duration::seconds(10));
+        for price in [4, 0] {
+            let changed = sqlx::query(
+                "UPDATE scan_requests SET deferred_bytes=? WHERE deferred_bytes IS NOT NULL",
+            )
+            .bind(price)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            assert!(matches!(
+                cp.scan_request(deferred).await,
+                Err(voom_core::VoomError::Database { .. })
+            ));
+            assert!(matches!(
+                cp.remote_recover(cp.clock().now()).await,
+                Err(voom_core::VoomError::Database { .. })
+            ));
+        }
+        assert_eq!(
+            session_count(cp).await,
+            2,
+            "the saved price cannot hide a fitting request or authorize a read"
+        );
+    }
+
+    #[tokio::test]
     async fn inventory_drain_capture_rejects_corrupt_cursor_before_eligibility() {
         let f = fixture().await;
         let cp = &f.cp;
