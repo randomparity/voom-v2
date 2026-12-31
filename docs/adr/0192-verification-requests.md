@@ -1,4 +1,4 @@
-# 0192 — Queue single-file verification before scan admission
+# 0192 — Store verification intent separately from scan attempts
 
 ## Status
 
@@ -6,41 +6,44 @@ Proposed. Extends [ADR 0188](0188-inventory-membership.md).
 
 ## Context
 
-An operator can select a movie while inventory is still running.
-Its sidecar group becomes authoritative only when inventory succeeds.
-A scan session already occupies the single active slot on that root.
+A verification can be selected while the storage root is busy. The
+operator's intent must survive a wait and, after admission, the loss of
+a lease. A rejected group requires a new selection. The two failures
+can leave the same ticket state.
 
 ## Decision
 
-Record the request independently of admission. Use the entry and
-inventory session on that root as the key for outstanding verification.
-A running inventory is a dependency. A failed walk blocks the request,
-and a newer inventory supersedes the old selection. Keep both outcomes
-available for inspection. A new selection after completion reads again.
+Give a request a durable ID independent of its scan session. Index
+outstanding file selections by root, primary and inventory revision.
+Only a blocking full walk can supply a temporary key when there is no
+revision. It cannot supply membership. Keep attempt numbers, ticket and
+session links, and verification pins for inspection. A traversal can
+have one attempt. A verification can have a second attempt only after
+interruption before publication.
 
-Queue a traversal that encounters an active verification. Admit it ahead
-of waiting files. Keep duplicate traversal conflicts. Admission links
-the request to a fresh session and routing ticket in one transaction.
-Only tickets route owner work. Events record the transitions.
-
-Recovery can readmit an interrupted verification once before publication.
-The accepted primary batch publishes the selected evidence atomically.
-An interruption after that point preserves its evidence and terminal
-outcome without a second attempt. Preserve attempt links and group pins.
+Check both directions of the stored links. Validate routing identity,
+scope and accepted evidence together. Record when failed routing caused
+an attempt to end. Require the failed ticket and its matching session
+failure as well. A stale session records its own interruption. An owner
+rejection remains terminal even after its ticket fails.
 
 ## Consequences
 
-Upgrade binaries before applying migration 0067 with `voom init`.
-Earlier sessions retain their original identity. The API recovery loop
-drives waiting work after restart. Waiting requests need no worker lease.
-A failed dependency calls for a new inventory and explicit selection.
+Upgrade binaries before applying migration 0067 with `voom init`. Old
+sessions remain unlinked. Issue #1337 provides the schema, checked reads
+and audit vocabulary. It leaves current submission behavior in place.
+
+Issue #1458 orders owner rejection before settlement. Issue #1459 will
+write the request, link a ticket and session atomically on admission,
+and implement recovery, operator commands and publication checks. Tickets
+continue to route work. Events record transitions.
 
 ## Considered & rejected
 
-- **Create the verification session immediately.** verified: the active
-  session index in `migrations/0001_schema.sql` precludes sharing the slot.
-- **Retry an existing ticket.** verified: migration 0066 binds verification
-  to a single session and lease. Reusing that pin for another owner attempt
-  would change the meaning of the history.
-- **Make the CLI retry until admission.** judgment: closing the terminal
-  should leave the operator with a durable record.
+- **Keep only the existing session.** verified: the one-active-root index
+  in migration 0001 prevents a second active session during a walk.
+- **Reuse a ticket and session.** verified: migration 0066 binds a
+  verification session to a unique ticket and a single lease.
+- **Infer interruption from a failed ticket.** judgment: settlement can
+  follow an explicit owner rejection. Retaining the origin of the failure
+  distinguishes it from loss of routing even if the messages match.

@@ -1,107 +1,93 @@
-# Durable single-file verification (#1337)
+# Durable request storage (#1337)
 
 ## Scope
 
-An explicit verification must survive a busy root, a lost lease or a
-control-plane restart. Follow [ADR 0192](../../adr/0192-verification-requests.md).
-Keep ADR 0188 direct member reads, unchanged identity checks and full-scan
-absence rules. Bulk work and budgets belong to #1338.
+Implement the storage phase of [ADR 0192](../../adr/0192-verification-requests.md).
+Issue #1458 owns owner rejection ordering. Issue #1459 owns all runtime
+activation including admission, recovery, cancellation, traversal order,
+publication checks, CLI, operator guidance, replay and acceptance.
+Grouping belongs to #1328, drains and budgets to #1338 and measurement
+experiments to #1330.
 
 ## Global Constraints
 
-Rust 1.95.0. Keep SQLite in voom-store and transaction policy in
-voom-control-plane. Use existing dependencies and worker protocol 24.
-Only owner workers read bytes. Emit one CLI JSON envelope. Use generated
-isolated media for acceptance. No fresh SMB counters are available.
+Rust 1.95.0. Use existing dependencies and protocol 24. Keep SQLite in
+voom-store and execution policy in voom-control-plane. Keep domain IDs
+typed and use the caller's transaction. Test with generated fixtures only.
 
-## Admission and observation
+## Stored facts
 
-1. Under BEGIN IMMEDIATE load and validate the entry and effective root.
-   Retain missing and stale ID guidance. During inventory allow a current
-   sighting or a still-live prior entry to target that inventory, even
-   before its group exists. Keep the expected walk separate from a
-   confirmed membership. During a full walk wait for its result, then
-   require the saved group to remain current. Never use the full walk
-   itself as a group source. Keep the validated historical revision
-   as a waiting key even if this full walk has already touched the
-   entry. A live entry with no saved inventory during a full walk
-   waits on the walk alone and cannot acquire a group from it.
-2. Persist the ID, root, scope, timeout and selection before allocating
-   work. Serialize competing submissions. Reuse only an outstanding
-   verification for that root, primary and expected revision. Preserve
-   the earlier timeout. After a terminal outcome allocate a new ID.
-   A failed, cancelled or stale dependency ends as blocked. Missing,
-   replaced or obsolete membership ends as superseded. A new inventory
-   cannot revive either outcome.
-3. Keep the active-session index. Full and inventory scans start directly
-   on idle roots. Queue a traversal behind an active verification and
-   reject a duplicate active or queued walk. Give that queue precedence
-   over verification, then use request order. When a traversal intervenes,
-   check its result before admitting the file. Re-read root availability,
-   entry, completed group and revision in the admission transaction.
-   Fail closed on unavailable roots. Roll back the session, ticket, pin,
-   attempt and events together on unexpected error.
-4. Route through the existing scan ticket and owner. Validate the request
-   attempt and ADR 0188 lease, access, epoch, owner, digest, primary and
-   members before accepting the sole verification batch. The existing
-   savepoint publishes one batch or none. Preserve replay and completion
-   validation. A superseded or cancelled attempt cannot publish.
-5. Record terminal outcomes with the session transition. Cancellation
-   before admission needs no session. During admission serialize it with
-   publication, cancel the linked session and retire outstanding routing.
-   Keep published evidence on cancellation or failure after acceptance.
-   Retry only interrupted verification before an accepted batch, once,
-   using a fresh session, pin and ticket. Validate counters against
-   the batch and observation ledger and publication flag first. A
-   contradiction is a database error. Preserve earlier attempts.
-   Never retry a cancelled request or an unsuccessful traversal.
-6. The existing API recovery pass processes expired sessions, lease loss
-   and failed routing before admitting waiting work. Serialize readmission
-   per root. No startup writes in connect or status reads. Use existing
-   session progress and terminal reasons alongside attempt counts and IDs.
-   Keep events as audit facts and the durable queue as admission intent.
+- Migration 0067 at physical version 27 installs requests and attempts
+  without any backfill. Preserve the single active session per root.
+  Partial unique indexes distinguish outstanding selections from
+  terminal history. A traversal has no entry, revision or dependency.
+  A file request identifies its primary on the same root. Its key uses
+  the inventory revision or, only without one, a blocking full walk.
+- A revision names an inventory on the same root. It must have succeeded
+  unless it is itself the dependency of a request without an attempt.
+  A full walk can never supply a pin. A later walk may gate a retry.
+  Its result cannot invalidate the earlier interrupted attempt.
+- A strict event payload uses typed request, root, optional session and
+  ticket IDs and a request status. The event records a fact. This phase
+  emits no lifecycle events and starts no work.
+
+## Checked history
+
+Read a consistent history by request or linked session. An unknown user
+selector returns NOT_FOUND. A direct or pre-upgrade session with neither
+link returns no request. A broken stored link is a database error,
+including a missing parent. Reject discrepancies before returning a
+projection. Never mutate a request or reserve replay keys during reads.
+
+1. Match each numbered attempt to the session's reverse link. Check the
+   root, scope, timeout and unique routing ticket. Validate the scan kind,
+   workflow, operation, rendered session and scope, plan, branch, owner
+   and root against the session. These are historical identity fields.
+   Current filters, rights and proposed leases remain control-plane
+   checks. An unrelated offered lease retains its conflict semantics.
+2. A file attempt needs a completed revision, matching pin, ticket and
+   bound lease if started. Reuse the checked observation ledger. Allow
+   at most one accepted primary. Success requires one published primary.
+   Empty successful traversals remain valid.
+3. Waiting has no attempts. Admitted has a requested or running session.
+   Report running from the session. Succeeded and failed describe terminal
+   attempts. Cancellation can precede admission or accompany a cancelled
+   session. Blocked and superseded can precede admission. Only a file
+   can be superseded. Preserve terminal reasons.
+4. Retry requires one prior verification interrupted before publication.
+   The same proof is required for the first of two attempts, and for a
+   blocked, superseded or cancelled pending retry. Staleness is explicit.
+   For routing loss require a per-attempt origin flag, a failed ticket
+   and a session failed with the matching routing reason. Owner rejection
+   remains terminal before and after lease settlement. The activation
+   writer will set the flag only when failed routing ends a live session.
 
 ## Success
 
-- `inventory verify --id` returns request ID and status, with membership,
-  session and ticket IDs on immediate admission. `inventory status --request-id`
-  and `inventory cancel --request-id` inspect or cancel a request. Report
-  waiting, blocked, admitted, running, retry, cancelled, superseded,
-  failed and succeeded outcomes, including accepted count and reason.
-- A queued `scan --no-wait` reports its request. A waited scan follows
-  the request into the existing terminal polling path. If the request
-  ends before admission, stop polling and emit one error envelope
-  carrying the request ID, state and reason. Preserve immediate
-  scan envelopes, duplicate walk errors and retained-sighting warnings.
-- Verify cancellation, expiry, replay, restart, traversal priority,
-  publication fencing and atomic rollback against SQLite. On the generated
-  5,463-primary tree, keep direct reads and full evidence parity. A fresh
-  request must detect a same-length interior change with mtime restored.
+Verify upgrade with existing sessions, outstanding uniqueness and fresh
+keys after completion. Exercise real SQLite histories from both directions,
+including missing links, invalid dependencies, ticket field mismatches,
+owner rejection, interrupted predecessors, stale attempts and impossible
+success. Repair the generated rows and verify the stored history is readable
+without losing identity. Keep the existing direct scan contract.
 
 ## Failure model
 
 - Actors and deployments
-  - Local CLI operators sharing SQLite with the API and authenticated owner agents.
+  - Local operators and services sharing SQLite with storage owners.
 - Invariants and assets at stake
-  - One active session per root, conserved requests, bounded attempts,
-    no duplicate publication and no inferred verified absence from selection.
+  - Stable request identity, valid attempt history, no unintended retries,
+    no false success and no activation before the next phases.
 - Accepted failure classes
-  - An offline API delays queued work until recovery resumes. Intent persists.
-  - Interrupted post-publication work can end unsuccessfully with accepted
-    evidence, as in the existing batch contract.
+  - Reads cannot recover history erased together with its links or detect
+    coordinated rewrites that constitute another valid history.
 - Covered elsewhere
-  - Group construction belongs to #1328 and bulk fairness to #1338.
-  - Owner-side identity checks follow ADR 0188. SMB experiments belong to #1330.
+  - Caller transactions, owner authentication and publication fences
+    remain with the control plane. Runtime integration belongs to #1459.
 
 ## Threat model
 
-- Added boundaries are local request selectors and persisted queue rows.
-  Widened boundaries are scan admission and owner submission under a new attempt.
-- Operators have existing local database access. Treat IDs, stored data,
-  worker input and mutable files as untrusted.
-- Parse IDs, bind SQL, check numeric ranges and row relationships before
-  classification, and reject corrupt storage as a database error. Retain
-  node authentication, incarnation, lease and group checks. Report IDs
-  and outcome details without credentials.
-- Database access control remains with deployment permissions. There is
-  no new remote operator endpoint or permission grant.
+Treat persisted values as untrusted. Check numeric ranges, state and
+stored relationships before returning data. Bind query parameters. Keep
+access checks in the control plane. No new operator entry point, byte
+reader or permission grant is introduced.
