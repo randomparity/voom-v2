@@ -24,6 +24,12 @@ background request the next slot after three foreground admissions.
 Keep foreground preference otherwise. Commit the charge and fairness
 state with the attempt, session, ticket and audit events.
 
+Advance a bounded search by request ID across equal-capacity passes.
+Compute prices from checked groups. A stored price must never veto an
+otherwise eligible successor. Tie a verification timestamp to the full
+or selected session that published it and check this pair in both
+selection and reporting.
+
 Reserve three primary lengths plus one length per sidecar on each attempt,
 including a retry. This covers the hash and both probe rechecks in the
 [fallback](../media-evidence-baseline/probe-reads.md). Report actual
@@ -38,6 +44,9 @@ network traffic can exceed the estimate. Traversals keep their own contract.
 
 Back up before applying migration 0068 with upgraded binaries and
 `voom init`. Restore the backup with the old binaries for rollback.
+
+A long oversize prefix can take multiple recovery passes to inspect.
+An increase in available capacity reopens it to earlier eligible work.
 
 ## Considered & rejected
 

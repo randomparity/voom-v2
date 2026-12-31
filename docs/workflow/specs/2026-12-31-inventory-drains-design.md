@@ -38,6 +38,27 @@ Its cancellation or failure cannot cause automatic resubmission.
 A traversal that intervenes before paging must also fence unpaged work.
 Preserve a failed walk dependency, just as for waiting files.
 
+## Verification evidence
+
+Both reporting and selection use the same checked inventory entry.
+A verification timestamp must be paired with its publishing session.
+Record this reference only when full or selected evidence is published.
+Retain it alongside inherited timestamps through unchanged re-inventory.
+Clear it alongside a timestamp on missing entries, changed observations
+or changed membership. Never infer publication from a hash alone. Validate
+the root, epoch, scope, path, timestamp against the accepted batch and
+observation identity, size, modification time and evidence before using
+the projection. A direct selected observation on a present entry needs
+its publication. Full observations can lack published evidence. Missing
+or contradictory references are database errors before classification,
+even for stale entries. Do not discard valid proof because an accepted
+batch's session later failed. Keep existing owner and publication checks.
+
+For existing installations backfill only entries that already have a
+verification timestamp, from the latest direct full or selected sighting
+of the same primary through the entry's observation. Validate that
+reference on use, never create a new timestamp on upgrade.
+
 ## Admission
 
 Unconfigured roots retain synchronous admission when idle. On configured
@@ -54,10 +75,18 @@ consider later fitting requests, preserving the reservation when no
 background job fits. Reset the streak on background admission. Validate
 dependencies and current membership before charging. Ineligible terminal
 outcomes and skipped requests consume neither bytes nor turns.
-Examine at most 32 candidates in priority order per pass. Persist costs
-that did not fit so later ticks skip them until they fit. Invalidate these
-hints across walks and recheck the group before charging. Candidate
-exhaustion leaves priority unchanged for the next pass.
+Examine at most 32 candidates in priority order per pass. Calculate each price from the checked historical
+group. Store no per-request price. Persist an unfinished search by last
+inspected request ID per priority and the remaining capacity at inspection.
+Never store a cursor for an admitted item. Continue through an oversize
+prefix even if several windows elapsed at equal capacity. Clear the search
+on increased capacity, a traversal, an upgrade from background, admission
+(including a retry), or a complete search with no fit. End a search with
+exactly 32 inspections using the following tick to check for more. While
+a search is unfinished, defer appending the next bulk page so it cannot
+perpetually fill the inspection batch ahead of the other priority.
+A page already exhausted with no continuation cannot delay the next page.
+Candidate exhaustion leaves priority unchanged for the next pass.
 
 The first window starts at opt-in. On expiration, use a fresh window on
 next admission. An earlier clock cannot replenish capacity. Use checked
