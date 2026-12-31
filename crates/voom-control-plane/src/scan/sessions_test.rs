@@ -5207,6 +5207,7 @@ mod batch_publication {
             assert_eq!(session.requested_at, T0 + Duration::seconds(2));
             assert_eq!(session.progress_deadline_at, T0 + Duration::seconds(3));
             f.clock.advance(Duration::seconds(cutoff));
+            acquire_scan_lease(&f, request.ticket_id.unwrap(), Duration::seconds(5)).await;
             cp.start_scan_session(start_input(&f, session.id, "start-after-admission"))
                 .await
                 .unwrap();
@@ -5487,9 +5488,9 @@ mod batch_publication {
             let admitted = queued_walk(&f, inventory).await;
             let session = admitted.scan_session_id.unwrap();
             let start = start_input(&f, session, "start-walk");
+            let lease =
+                acquire_scan_lease(&f, admitted.ticket_id.unwrap(), Duration::seconds(5)).await;
             if inventory {
-                let lease =
-                    acquire_scan_lease(&f, admitted.ticket_id.unwrap(), Duration::seconds(5)).await;
                 cp.start_scoped_scan_session(start, Some(lease.id))
                     .await
                     .unwrap();
@@ -5603,12 +5604,9 @@ mod batch_publication {
         };
         f.clock.advance(Duration::seconds(6));
         cp.remote_recover(cp.clock().now()).await.unwrap();
-        let scan = cp
-            .scan_request(walk.request_id)
-            .await
-            .unwrap()
-            .scan_session_id
-            .unwrap();
+        let admitted = cp.scan_request(walk.request_id).await.unwrap();
+        let scan = admitted.scan_session_id.unwrap();
+        acquire_scan_lease(&f, admitted.ticket_id.unwrap(), Duration::seconds(5)).await;
         cp.start_scan_session(start_input(&f, scan, "retry-walk"))
             .await
             .unwrap();
@@ -5823,12 +5821,115 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn verification_history_queued_full_start_requires_dispatch_and_current_lease() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let walk = queued_walk(&f, false).await;
+        let session = walk.scan_session_id.unwrap();
+        let before = start_input(&f, session, "before-dispatch");
+        let rejected = cp.start_scan_session(before.clone()).await.unwrap_err();
+        assert_eq!(rejected.error_code(), ErrorCode::Conflict);
+        acquire_scan_lease(&f, walk.ticket_id.unwrap(), Duration::seconds(5)).await;
+        // Dispatch cannot retroactively authorize an earlier rejected start.
+        assert_eq!(
+            cp.start_scan_session(before).await.unwrap_err().to_string(),
+            rejected.to_string()
+        );
+        f.clock.advance(Duration::seconds(5));
+        let expired = start_input(&f, session, "after-expiry");
+        assert_eq!(
+            cp.start_scan_session(expired)
+                .await
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            cp.scan_session(session).await.unwrap().status,
+            ScanSessionStatus::Requested
+        );
+    }
+
+    #[tokio::test]
+    async fn verification_history_queued_full_cannot_publish_after_losing_the_owner_lease() {
+        for loss in ["expired", "failed", "incarnation", "owner"] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            let walk = queued_walk(&f, false).await;
+            let session = walk.scan_session_id.unwrap();
+            let live = seed_rooted_location(cp, f.root_id, "movie.mkv").await;
+            let lease = acquire_scan_lease(&f, walk.ticket_id.unwrap(), Duration::seconds(5)).await;
+            let start = start_input(&f, session, "leased-full");
+            let original = cp.start_scan_session(start.clone()).await.unwrap();
+            match loss {
+                "expired" => f.clock.advance(Duration::seconds(5)),
+                "failed" => {
+                    cp.fail_lease(
+                        lease.id,
+                        "lost route".into(),
+                        voom_core::FailureClass::WorkerTimeout,
+                        cp.clock().now(),
+                    )
+                    .await
+                    .unwrap();
+                }
+                "incarnation" => {
+                    sqlx::query("UPDATE workers SET node_incarnation_id=NULL WHERE id=?")
+                        .bind(i64::try_from(lease.worker_id.0).unwrap())
+                        .execute(cp.pool_for_test())
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    let other = seed_other_scan_incarnation(cp).await;
+                    sqlx::query("UPDATE workers SET node_incarnation_id=?, node_id=(SELECT node_id FROM node_incarnations WHERE incarnation_id=?) WHERE id=?")
+                        .bind(&other).bind(&other).bind(i64::try_from(lease.worker_id.0).unwrap())
+                        .execute(cp.pool_for_test()).await.unwrap();
+                }
+            }
+            // Before the next recovery pass the session is still running.
+            // Exact replay is historical, but no fresh report can publish.
+            assert_eq!(cp.start_scan_session(start).await.unwrap(), original);
+            let complete = complete_input(&f, session, "late-empty", None, 0);
+            let result = cp.complete_scan_session(complete).await;
+            assert!(
+                matches!(result, Err(voom_core::VoomError::Conflict(_))),
+                "{loss}: {result:?}"
+            );
+            let batch = batch_of(
+                &f,
+                session,
+                0,
+                "late-batch",
+                vec![seen("other.mkv", 'b', Some("film"))],
+            );
+            let result = cp.accept_scan_observation_batch(batch).await;
+            assert!(
+                matches!(result, Err(voom_core::VoomError::Conflict(_))),
+                "{loss}: {result:?}"
+            );
+            let result = cp
+                .fail_scan_session(fail_input(&f, session, "late-failure"))
+                .await;
+            assert!(
+                matches!(result, Err(voom_core::VoomError::Conflict(_))),
+                "{loss}: {result:?}"
+            );
+            let after = cp.scan_request(walk.request_id).await.unwrap();
+            assert_eq!(after.status, voom_core::ScanRequestStatus::Running);
+            assert_eq!(after.observation_count, 0);
+            assert!(location_retirement(cp, live).await.0.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn verification_history_queued_full_requires_canonical_filters_before_retirement() {
         let f = fixture().await;
         let cp = &f.cp;
         let walk = queued_walk(&f, false).await;
         let session = walk.scan_session_id.unwrap();
         let live = seed_rooted_location(cp, f.root_id, "movie.mkv").await;
+        acquire_scan_lease(&f, walk.ticket_id.unwrap(), Duration::seconds(5)).await;
         let ticket = i64::try_from(walk.ticket_id.unwrap().0).unwrap();
         let filters = |json: &'static str| async move {
             sqlx::query("UPDATE tickets SET payload=json_set(payload,'$.rendered_payload.extension_allowlist',json(?)) WHERE id=?")

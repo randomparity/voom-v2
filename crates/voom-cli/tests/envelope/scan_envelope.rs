@@ -16,13 +16,18 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tempfile::TempDir;
 use voom_control_plane::ControlPlane;
-use voom_control_plane::execution::{RemoteActivateInput, RemoteWorkerDeclaration};
+use voom_control_plane::execution::{
+    RemoteActivateInput, RemoteWorkerDeclaration, RemoteWorkerReadinessInput,
+};
 use voom_control_plane::scan::{
     RemoteScanCompleteInput, RemoteScanFailInput, RemoteScanStartInput,
 };
 use voom_control_plane::workers::RegisterNodeInput;
-use voom_core::{ArtifactAccessMode, NodeIncarnationId, NodeKind, OperationKind};
+use voom_core::{
+    ArtifactAccessMode, NodeIncarnationId, NodeKind, OperationKind, ScanRequestId, WorkerId,
+};
 use voom_policy::load_policy_fixture;
+use voom_store::repo::execution::leases::{Lease, NewLease};
 use voom_store::test_support::sqlite_url_for;
 use voom_test_support::TempDatabase;
 use voom_test_support::scan_seed::{SeedFile, seed_scanned_files};
@@ -191,6 +196,7 @@ async fn register_scan_driver(
 ) -> (
     voom_control_plane::workers::RegisteredNode,
     sqlx::SqlitePool,
+    WorkerId,
 ) {
     // Claim the root to a driver node this test holds credentials for, so the
     // CLI-requested session can be pumped to completion from here.
@@ -204,24 +210,25 @@ async fn register_scan_driver(
         .await
         .unwrap();
     let incarnation: NodeIncarnationId = DRIVER_INCARNATION.parse().unwrap();
-    cp.remote_activate(RemoteActivateInput {
-        storage_roots: Vec::new(),
-        max_parallel_jobs: 1,
-        node_id: registered.node.id,
-        token: registered.token.clone(),
-        idempotency_key: "scan-envelope-driver-activate".to_owned(),
-        request_hash: DRIVER_REQUEST_HASH.to_owned(),
-        incarnation_id: incarnation,
-        workers: vec![RemoteWorkerDeclaration {
-            logical_name: "scan-envelope-driver".to_owned(),
-            operations: vec![OperationKind::ScanLibrary],
-            artifact_access: vec![ArtifactAccessMode::SharedMount],
-            accelerator: None,
-            max_parallel: 1,
-        }],
-    })
-    .await
-    .unwrap();
+    let activation = cp
+        .remote_activate(RemoteActivateInput {
+            storage_roots: Vec::new(),
+            max_parallel_jobs: 1,
+            node_id: registered.node.id,
+            token: registered.token.clone(),
+            idempotency_key: "scan-envelope-driver-activate".to_owned(),
+            request_hash: DRIVER_REQUEST_HASH.to_owned(),
+            incarnation_id: incarnation,
+            workers: vec![RemoteWorkerDeclaration {
+                logical_name: "scan-envelope-driver".to_owned(),
+                operations: vec![OperationKind::ScanLibrary],
+                artifact_access: vec![ArtifactAccessMode::SharedMount],
+                accelerator: None,
+                max_parallel: 1,
+            }],
+        })
+        .await
+        .unwrap();
     let pool = voom_store::connect(&seeded.url).await.unwrap();
     sqlx::query("UPDATE library_roots SET owner_node_id = ? WHERE id = ?")
         .bind(i64::try_from(registered.node.id.0).unwrap())
@@ -230,7 +237,34 @@ async fn register_scan_driver(
         .await
         .unwrap();
 
-    (registered, pool)
+    let worker_id = activation.workers[0].worker_id;
+    cp.remote_worker_readiness(RemoteWorkerReadinessInput {
+        node_id: registered.node.id,
+        token: registered.token.clone(),
+        incarnation_id: incarnation,
+        worker_id,
+        readiness: voom_core::WorkerReadiness::Ready,
+        quality_metrics: Vec::new(),
+        scorers: Vec::new(),
+    })
+    .await
+    .unwrap();
+    (registered, pool, worker_id)
+}
+
+async fn lease_queued_walk(cp: &ControlPlane, id: i64, worker_id: WorkerId) -> Lease {
+    let request = cp
+        .scan_request(ScanRequestId(id.try_into().unwrap()))
+        .await
+        .unwrap();
+    cp.acquire_lease(NewLease {
+        ticket_id: request.ticket_id.unwrap(),
+        worker_id,
+        ttl: time::Duration::seconds(60),
+        now: cp.clock().now(),
+    })
+    .await
+    .unwrap()
 }
 
 /// Run `voom scan` and end its session as the owner agent: fail it with
@@ -238,7 +272,7 @@ async fn register_scan_driver(
 async fn waited_scan(failure: Option<&str>, queued: bool) -> (serde_json::Value, Option<i32>) {
     let seeded = seed().await;
     let cp = ControlPlane::open(&seeded.url).await.unwrap();
-    let (registered, pool) = register_scan_driver(&seeded, &cp).await;
+    let (registered, pool, worker_id) = register_scan_driver(&seeded, &cp).await;
     let incarnation = DRIVER_INCARNATION.parse().unwrap();
 
     if queued {
@@ -251,10 +285,13 @@ async fn waited_scan(failure: Option<&str>, queued: bool) -> (serde_json::Value,
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    if queued {
-        wait_for_queued_walk(&pool).await;
+    let lease = if queued {
+        let id = wait_for_queued_walk(&pool).await;
         admit_queued_walk(&cp, &pool).await;
-    }
+        Some(lease_queued_walk(&cp, id, worker_id).await)
+    } else {
+        None
+    };
     let scan_session_id = wait_for_requested_session(&pool).await;
     let token = registered.token;
     cp.start_scan_session(RemoteScanStartInput {
@@ -293,6 +330,11 @@ async fn waited_scan(failure: Option<&str>, queued: bool) -> (serde_json::Value,
         })
         .await
         .unwrap();
+        if let Some(lease) = lease {
+            cp.release_lease(lease.id, serde_json::json!({}), cp.clock().now())
+                .await
+                .unwrap();
+        }
     }
 
     let output = child.wait_with_output().unwrap();
@@ -809,7 +851,7 @@ async fn inventory_request_queued_walk_can_end_before_admission() {
 async fn inventory_request_cancellation_explains_retained_publication() {
     let seeded = seed().await;
     let cp = ControlPlane::open(&seeded.url).await.unwrap();
-    let (registered, pool) = register_scan_driver(&seeded, &cp).await;
+    let (registered, pool, worker_id) = register_scan_driver(&seeded, &cp).await;
     for inventory in [false, true] {
         hold_verification_slot(&pool).await;
         let mut command = scan_command(&seeded);
@@ -825,6 +867,7 @@ async fn inventory_request_cancellation_explains_retained_publication() {
         let warning = if inventory {
             "Accepted sightings remain visible."
         } else {
+            lease_queued_walk(&cp, id, worker_id).await;
             let session = wait_for_requested_session(&pool).await;
             publish_request_batch(&cp, &registered, session).await;
             "Previously published observations remain in the catalog."
@@ -874,7 +917,7 @@ async fn inventory_request_cancellation_conflict_reports_committed_history() {
     for expected in ["failed", "succeeded", "blocked"] {
         let seeded = seed().await;
         let cp = ControlPlane::open(&seeded.url).await.unwrap();
-        let (registered, pool) = register_scan_driver(&seeded, &cp).await;
+        let (registered, pool, worker_id) = register_scan_driver(&seeded, &cp).await;
         hold_verification_slot(&pool).await;
         let output = scan_command(&seeded).arg("--no-wait").output().unwrap();
         assert_status(&output, Some(0));
@@ -896,6 +939,7 @@ async fn inventory_request_cancellation_conflict_reports_committed_history() {
             cp.remote_recover(cp.clock().now()).await.unwrap();
         } else {
             admit_queued_walk(&cp, &pool).await;
+            let lease = lease_queued_walk(&cp, id, worker_id).await;
             let session = wait_for_requested_session(&pool).await;
             publish_request_batch(&cp, &registered, session).await;
             if expected == "succeeded" {
@@ -912,6 +956,9 @@ async fn inventory_request_cancellation_conflict_reports_committed_history() {
                 })
                 .await
                 .unwrap();
+                cp.release_lease(lease.id, serde_json::json!({}), cp.clock().now())
+                    .await
+                    .unwrap();
             } else {
                 sqlx::query(
                     "UPDATE scan_sessions SET progress_deadline_at=requested_at WHERE id=?",

@@ -18,7 +18,9 @@ use voom_core::{
     LibraryId, OperationKind, ScanSessionId, StorageRootId, TicketId, TicketOperation, VoomError,
     WORKFLOW_OPERATION_NAMESPACE,
 };
-use voom_store::repo::execution::tickets::{NewTicket, Ticket};
+use voom_store::repo::execution::leases::{Lease, LeaseState};
+use voom_store::repo::execution::tickets::{NewTicket, Ticket, TicketState};
+use voom_store::repo::execution::workers::Worker;
 use voom_store::repo::library::library_roots::LibraryRoot;
 use voom_store::repo::scan::sessions::NewScanSession;
 
@@ -122,18 +124,21 @@ impl ControlPlane {
         now: time::OffsetDateTime,
     ) -> Result<Option<voom_core::InventoryGroup>, VoomError> {
         let repo = self.scan_session_repo();
-        let linked_ticket = self.linked_scan_ticket_in_tx(tx, session).await?;
-        let pin = SqliteScanSessionRepo::verification_pin_in_tx(tx, session).await?;
         if session.scope == ScanScope::Full {
-            return if starting.is_some() {
-                Err(VoomError::Conflict(
-                    "unexpected scoped scan lease".to_owned(),
-                ))
-            } else {
-                Ok(None)
-            };
+            self.require_full_scan_authority_in_tx(tx, session, incarnation, starting, now)
+                .await?;
+            return Ok(None);
         }
-        let conflict = || VoomError::Conflict("scan requires its active owner lease".to_owned());
+        let linked_ticket = if matches!(session.scope, ScanScope::Verify(_)) {
+            repo.request_for_session_in_tx(tx, session.id)
+                .await?
+                .and_then(|r| r.ticket_id)
+        } else {
+            repo.admitted_attempt_in_tx(tx, session)
+                .await?
+                .map(|a| a.ticket.id)
+        };
+        let pin = SqliteScanSessionRepo::verification_pin_in_tx(tx, session).await?;
         if matches!(session.scope, ScanScope::Verify(_)) && pin.is_none() {
             return Err(VoomError::Conflict(
                 "verification requires a completed inventory binding".to_owned(),
@@ -146,18 +151,12 @@ impl ControlPlane {
         let ((ScanSessionStatus::Requested, Some(lease_id), None)
         | (ScanSessionStatus::Running, None, Some(lease_id))) = (session.status, starting, bound)
         else {
-            return Err(conflict());
+            return Err(owner_conflict());
         };
-        let lease = self
-            .leases()
-            .get_in_tx(tx, lease_id)
+        let (lease, worker) = self
+            .scan_lease_worker_in_tx(tx, lease_id)
             .await?
-            .ok_or_else(conflict)?;
-        let worker = self
-            .workers()
-            .get_in_tx(tx, lease.worker_id)
-            .await?
-            .ok_or_else(|| VoomError::database("scan lease references missing worker"))?;
+            .ok_or_else(owner_conflict)?;
         let ticket_id = lease.ticket_id;
         let ticket = self
             .tickets()
@@ -168,7 +167,7 @@ impl ControlPlane {
             .await?;
         if linked_ticket.is_some_and(|id| id != ticket_id) {
             return Err(if starting.is_some() {
-                conflict()
+                owner_conflict()
             } else {
                 VoomError::database("bound lease differs from request ticket")
             });
@@ -189,13 +188,10 @@ impl ControlPlane {
         } else {
             None
         };
-        if lease.state != voom_store::repo::execution::leases::LeaseState::Held
-            || lease.expires_at <= now
-            || worker.node_id != Some(session.owner_node_id)
-            || worker.node_incarnation_id != Some(incarnation)
-            || ticket.state != voom_store::repo::execution::tickets::TicketState::Leased
+        if ticket.state != TicketState::Leased
+            || !active_owner(&lease, &worker, session, incarnation, now)
         {
-            return Err(conflict());
+            return Err(owner_conflict());
         }
         if starting.is_some() {
             if pin.is_some() {
@@ -209,28 +205,65 @@ impl ControlPlane {
         Ok(group)
     }
 
-    async fn linked_scan_ticket_in_tx(
+    async fn require_full_scan_authority_in_tx(
         &self,
         tx: &mut voom_store::StoreTx<'_>,
         session: &super::ScanSession,
-    ) -> Result<Option<TicketId>, VoomError> {
-        let repo = self.scan_session_repo();
-        if matches!(session.scope, ScanScope::Verify(_)) {
-            return Ok(repo
-                .request_for_session_in_tx(tx, session.id)
-                .await?
-                .and_then(|r| r.ticket_id));
-        }
-        let Some(attempt) = repo.admitted_attempt_in_tx(tx, session).await? else {
-            return Ok(None);
-        };
-        // Full walks carry no scoped lease. A queued walk still has a
-        // ticket whose filters determine which absences it can publish.
-        if session.scope == ScanScope::Full {
+        incarnation: voom_core::NodeIncarnationId,
+        starting: Option<voom_core::LeaseId>,
+        now: time::OffsetDateTime,
+    ) -> Result<(), VoomError> {
+        let linked = self
+            .scan_session_repo()
+            .admitted_attempt_in_tx(tx, session)
+            .await?;
+        if let Some(attempt) = &linked {
             self.validate_scan_ticket_in_tx(tx, session, &attempt.ticket, false)
                 .await?;
         }
-        Ok(Some(attempt.ticket.id))
+        // Detect a contradictory stored pin before classifying a missing lease.
+        SqliteScanSessionRepo::verification_pin_in_tx(tx, session).await?;
+        if starting.is_some() {
+            return Err(VoomError::Conflict(
+                "unexpected scoped scan lease".to_owned(),
+            ));
+        }
+        let Some(attempt) = linked else {
+            // Manual and legacy full sessions have no request link.
+            return Ok(());
+        };
+        // The full walk wire format carries no scoped lease. The linked
+        // single-attempt ticket identifies its only possible owner lease.
+        let id = attempt.held_lease.ok_or_else(owner_conflict)?;
+        let (lease, worker) = self
+            .scan_lease_worker_in_tx(tx, id)
+            .await?
+            .ok_or_else(|| VoomError::database("missing linked full scan lease"))?;
+        if lease.ticket_id != attempt.ticket.id {
+            return Err(VoomError::database(
+                "full scan lease differs from request ticket",
+            ));
+        }
+        if !active_owner(&lease, &worker, session, incarnation, now) {
+            return Err(owner_conflict());
+        }
+        Ok(())
+    }
+
+    async fn scan_lease_worker_in_tx(
+        &self,
+        tx: &mut voom_store::StoreTx<'_>,
+        id: voom_core::LeaseId,
+    ) -> Result<Option<(Lease, Worker)>, VoomError> {
+        let Some(lease) = self.leases().get_in_tx(tx, id).await? else {
+            return Ok(None);
+        };
+        let worker = self
+            .workers()
+            .get_in_tx(tx, lease.worker_id)
+            .await?
+            .ok_or_else(|| VoomError::database("scan lease references missing worker"))?;
+        Ok(Some((lease, worker)))
     }
 
     async fn validate_scan_ticket_in_tx(
@@ -546,6 +579,23 @@ impl RootBlockReason {
             RootAvailabilityReason::OwnerRetired => Some(Self::OwnerRetired),
         }
     }
+}
+
+fn owner_conflict() -> VoomError {
+    VoomError::Conflict("scan requires its active owner lease".to_owned())
+}
+
+fn active_owner(
+    lease: &Lease,
+    worker: &Worker,
+    session: &super::ScanSession,
+    incarnation: voom_core::NodeIncarnationId,
+    now: time::OffsetDateTime,
+) -> bool {
+    lease.state == LeaseState::Held
+        && lease.expires_at > now
+        && worker.node_id == Some(session.owner_node_id)
+        && worker.node_incarnation_id == Some(incarnation)
 }
 
 fn validate_scan_ticket(
