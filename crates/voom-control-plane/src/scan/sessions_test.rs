@@ -5755,6 +5755,45 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn verification_queue_rejects_consumed_ready_attempts_before_cancel_or_expiry() {
+        for (cancel, attempts) in [(true, 1), (false, u32::MAX)] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            publish_inventory(&f, &["a"], vec![]).await;
+            let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+            let ScanRunOutcome::Requested(run) =
+                cp.request_inventory_verification(entry, 10).await.unwrap()
+            else {
+                panic!("expected immediate admission")
+            };
+            let before = event_count(cp, EventKind::ScanRequestChanged).await;
+            sqlx::query("UPDATE tickets SET attempt=? WHERE id=?")
+                .bind(attempts)
+                .bind(i64::try_from(run.ticket_id.0).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            let error = if cancel {
+                cp.cancel_scan_request(run.request_id.unwrap())
+                    .await
+                    .unwrap_err()
+            } else {
+                f.clock.advance(Duration::seconds(10));
+                cp.remote_recover(cp.clock().now()).await.unwrap_err()
+            };
+            assert!(
+                matches!(error, voom_core::VoomError::Database { .. }),
+                "{error}"
+            );
+            assert_eq!(before, event_count(cp, EventKind::ScanRequestChanged).await);
+            assert_eq!(
+                cp.scan_session(run.scan_session_id).await.unwrap().status,
+                ScanSessionStatus::Requested
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn verification_queue_cancel_after_batch_fences_the_lease_and_retains_proof() {
         let f = fixture().await;
         let cp = &f.cp;
