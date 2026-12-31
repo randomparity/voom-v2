@@ -392,7 +392,7 @@ pub(super) async fn check_previous(
     check_references(tx, current, latest, expected).await
 }
 
-async fn check_groups(
+pub(super) async fn check_groups(
     tx: &mut StoreTx<'_>,
     prior: &ScanSession,
     count: u64,

@@ -430,7 +430,8 @@ VideoToolbox keeps claim/crash/retirement checks in a separate database.
 
 For a large first import, start with metadata. Back up an existing database
 before applying migrations with `voom init`. Direct verification uses migration
-0066 (physical 26) and durable requests use 0067 (physical 27). Follow the [release procedure](../release-process.md) to
+0066 (physical 26), durable requests use 0067 (physical 27) and root
+limits use 0068 (physical 28). Follow the [release procedure](../release-process.md) to
 stop ticket creation, drain unfinished media work and finish or cancel scans
 before switching versions in either direction. Deploy protocol 24 on the
 CLI, API, agents, workers and custom quality scorers together. Restore the
@@ -447,7 +448,7 @@ voom scan-session show --id <scan-session-id>
 Inventory reads directory and file metadata. It lists primary files as batches
 commit. Use `--no-wait` to return immediately and browse during the walk.
 Pass the list envelope's `next_cursor` to `--after-id` for another page.
-An inventory ID identifies a path under a root. A null `verified_at` means
+An inventory entry ID identifies a path under a root. A null `verified_at` means
 the inventory has no current verification for that entry. A timestamp records
 the last proof. Matching metadata alone cannot establish unchanged content.
 
@@ -498,6 +499,65 @@ a stale entry or changed group, check access and root settings, run a complete
 inventory and select the listed entry again. A later inventory attempt, even
 an interrupted one, or a later full sighting of that path requires a fresh
 inventory. No background sweep starts on its own.
+
+#### Drain a captured inventory
+
+Inventory alone schedules no file verification. To opt in, use the
+`scan_session_id` of the latest successful `--inventory-only` run.
+An incomplete newer inventory prevents selection, even if it saw no files.
+For example, reserve up to 30 GiB of logical reads per hour on root 7
+from inventory session 42.
+
+```
+voom inventory drain --root 7 --inventory-id 42 --budget-bytes 32212254720 --window-seconds 3600
+voom inventory coverage --root 7
+voom inventory list --root 7 --state pending --path 'Films/' --limit 20
+voom inventory pause --root 7
+voom inventory list --root 7 --state oversize
+voom inventory resume --root 7 --budget-bytes 64424509440
+```
+
+The API recovery pass pages up to 32 captured primaries per idle root.
+Keep it running. The same selection with the original limits returns
+its saved cursor, even after a pause, budget increase or later selection.
+A newer inventory needs its own explicit drain after paging finishes.
+Reuse the current cap and original window length. The root keeps its
+budget, usage, pause and queue priority across restarts and selections.
+
+- `drain.visited` out of `drain.total` tracks selection, including skipped
+  verified groups. Top-level `superseded` counts lost membership during
+  paging and superseded requests linked to that capture once per key.
+  New arrivals need another inventory and selection. Paging can finish
+  with requests still waiting.
+- On a configured root, even an idle `inventory verify` can return
+  `waiting`. Explicit requests take priority and promote matching work.
+  After three foreground admissions, the oldest eligible background
+  request has priority. Traversals still go first. Pause stops paging
+  and all new file admissions, including retries and explicit requests.
+  Admitted work may finish. Resume without a budget to keep the cap.
+- `limits.used_bytes` reserves three primary lengths (hash plus two
+  probe rechecks) and one length per sidecar on each admission, including
+  retries. Cancellation and failure do not refund a charge. Windows start
+  at opt-in and renew on admission after expiry. Coverage previews the
+  available window. A fitting request can pass a larger one. An oversize
+  group exceeds the entire cap and needs a raise. Raising the cap never
+  resets use. Budgets accept 1 through 9223372036854775807 bytes.
+- `pending_bytes` counts unverified current groups and queued refreshes
+  once per entry, excluding admitted work. Totals above the unsigned
+  64-bit range are decimal strings. Actual hash, tool and network byte
+  fields are null when unmeasured. Growth and tool reads can exceed
+  reservations. This budget cannot cap SMB traffic.
+
+Coverage and list show the current root. `verified` includes full-scan
+evidence. Check `oldest_verification_age_seconds` and per-entry
+`verification_age_seconds`. Filter by literal case-sensitive path
+substring and one `--state`. Repeat both filters with `--after-id`.
+`pending` selects current groups lacking verification, including active
+work. `missing`, `stale` (changed root epoch) and `ungrouped` (other
+entries without current membership) explain exclusions. Filters can
+overlap. A latest `request` status such as `failed`, `retry` or `cancelled`
+can coexist with older verified evidence. Check `background`, `attempts`,
+`reason` and, after interruption, `retry_reason` on that request.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug
 binaries, run `python3 scripts/inventory-membership.py`. It generates 5,463

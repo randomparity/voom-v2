@@ -5,6 +5,7 @@
 //! the durable session state machine and its remote routes' inputs; `publish`
 //! turns evidence into identity inside the completion transaction.
 
+mod drains;
 pub(crate) mod publish;
 mod recovery;
 mod requests;

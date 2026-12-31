@@ -4866,6 +4866,517 @@ mod batch_publication {
         group
     }
 
+    async fn reopen_drain(f: &Fixture) -> crate::ControlPlane {
+        crate::ControlPlane::open_with_pool_and_rng(
+            voom_store::connect(&format!("sqlite://{}", f.database.path().display()))
+                .await
+                .unwrap()
+                .into(),
+            f.clock.clone(),
+            Arc::new(Mutex::new(FrozenRng::new(88))),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn drain_selection(
+        f: &Fixture,
+        entry: voom_core::InventoryEntryId,
+    ) -> voom_core::ScanRequestId {
+        let ScanRunOutcome::Queued(request) =
+            f.cp.request_inventory_verification(entry, 30)
+                .await
+                .unwrap()
+        else {
+            panic!("configured roots must not bypass shared admission")
+        };
+        request.request_id
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_capture_rejects_incomplete_and_accepts_empty_latest_only() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let old = publish_inventory(&f, &["old"], vec![]).await;
+        cp.remote_recover(T0).await.unwrap();
+        assert_eq!(
+            session_count(cp).await,
+            1,
+            "inventory alone cannot dispatch reads"
+        );
+        let (walk, lease) = start_reinventory(&f).await;
+        assert!(cp.drain_inventory(f.root_id, walk, 3, 10).await.is_err());
+        cp.fail_scan_session(fail_input(&f, walk, "lost"))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+        for id in [old, walk] {
+            assert!(cp.drain_inventory(f.root_id, id, 3, 10).await.is_err());
+        }
+        assert!(
+            cp.inventory_coverage(f.root_id)
+                .await
+                .unwrap()
+                .limits
+                .is_none()
+        );
+        let (empty, lease) = start_reinventory(&f).await;
+        cp.complete_scoped_scan_session(complete_input(&f, empty, "empty", None, 0), Some(0))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+        assert_eq!(
+            cp.drain_inventory(f.root_id, empty, 3, 10)
+                .await
+                .unwrap()
+                .total,
+            0
+        );
+        let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!(report.missing, 1);
+        assert_eq!(report.pending_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_capture_page_is_atomic_and_replay_keeps_the_selection() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let names: Vec<_> = (0..35).map(|i| format!("movie-{i:02}")).collect();
+        let refs: Vec<_> = names.iter().map(String::as_str).collect();
+        let revision = publish_inventory(&f, &refs, vec![]).await;
+        cp.drain_inventory(f.root_id, revision, 1, 10)
+            .await
+            .unwrap();
+        let events = total_event_count(cp).await;
+        sqlx::query(
+            "CREATE TRIGGER reject_cursor BEFORE UPDATE OF visited ON inventory_drains
+         BEGIN SELECT RAISE(ABORT,'cursor rollback'); END",
+        )
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+        assert!(cp.remote_recover(T0).await.is_err());
+        assert_eq!(total_event_count(cp).await, events);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM scan_requests")
+                .fetch_one(cp.pool_for_test())
+                .await
+                .unwrap(),
+            0
+        );
+        drop_trigger(cp, "reject_cursor").await;
+        cp.remote_recover(T0).await.unwrap();
+        let before = cp
+            .drain_inventory(f.root_id, revision, 1, 10)
+            .await
+            .unwrap();
+        assert_eq!((before.visited, before.total), (32, 35));
+        cp.pause_inventory(f.root_id, true, None).await.unwrap();
+        let entry = cp.inventory_page(f.root_id, None, 40).await.unwrap()[34].id;
+        let original = drain_selection(&f, entry).await;
+        cp.cancel_scan_request(original).await.unwrap();
+        let refreshed = drain_selection(&f, entry).await;
+        assert_ne!(refreshed, original);
+        let restarted = reopen_drain(&f).await;
+        restarted.remote_recover(T0).await.unwrap();
+        assert_eq!(
+            restarted
+                .drain_inventory(f.root_id, revision, 1, 10)
+                .await
+                .unwrap()
+                .visited,
+            32
+        );
+        let next = publish_inventory(&f, &["arrival"], vec![]).await;
+        restarted
+            .pause_inventory(f.root_id, false, Some(4))
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            restarted.remote_recover(T0).await.unwrap();
+        }
+        let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!(
+            report.superseded, 34,
+            "each captured key counts once except the cancelled selection"
+        );
+        assert_eq!(report.drain.unwrap().visited, 35);
+        assert_eq!(report.limits.unwrap().used_bytes, 0);
+        assert_eq!(
+            session_count(cp).await,
+            2,
+            "the new arrival is outside the selection"
+        );
+        cp.drain_inventory(f.root_id, next, 4, 10).await.unwrap();
+        assert!(
+            cp.drain_inventory(f.root_id, revision, 4, 10)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            cp.drain_inventory(f.root_id, revision, 1, 10)
+                .await
+                .unwrap()
+                .visited,
+            35
+        );
+        assert_eq!(
+            cp.inventory_coverage(f.root_id)
+                .await
+                .unwrap()
+                .drain
+                .unwrap()
+                .inventory_id,
+            next
+        );
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_capture_rejects_corrupt_cursor_before_eligibility() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let revision = publish_inventory(&f, &["a", "b"], vec![]).await;
+        cp.drain_inventory(f.root_id, revision, 3, 10)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE inventory_drains SET visited=1,cursor='../../elsewhere'")
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert!(matches!(
+            cp.remote_recover(T0).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert_eq!(session_count(cp).await, 1);
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_admission_failed_full_walk_fences_unpaged_work() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let rev = publish_inventory(&f, &["a"], vec![]).await;
+        cp.drain_inventory(f.root_id, rev, 3, 10).await.unwrap();
+        let walk = running_session(&f, 30).await;
+        cp.fail_scan_session(fail_input(&f, walk.id, "interrupted-full"))
+            .await
+            .unwrap();
+        cp.remote_recover(T0).await.unwrap();
+        let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!((report.blocked, report.pending_bytes), (1, 3));
+        assert_eq!(report.limits.unwrap().used_bytes, 0);
+        assert_eq!(session_count(cp).await, 2);
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_admission_rechecks_pause_and_budget_during_explicit_contention() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let rev = publish_inventory(&f, &["a", "b"], vec![]).await;
+        cp.drain_inventory(f.root_id, rev, 3, 10).await.unwrap();
+        let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        let other = reopen_drain(&f).await;
+        cp.pause_inventory(f.root_id, true, None).await.unwrap();
+        let (a, b, tick) = tokio::join!(
+            drain_selection(&f, entries[0].id),
+            drain_selection(&f, entries[1].id),
+            other.remote_recover(T0)
+        );
+        tick.unwrap();
+        assert_eq!(session_count(cp).await, 1);
+        cp.pause_inventory(f.root_id, false, None).await.unwrap();
+        let (tick1, tick2) = tokio::join!(cp.remote_recover(T0), other.remote_recover(T0));
+        tick1.unwrap();
+        tick2.unwrap();
+        let first = cp.scan_request(a.min(b)).await.unwrap();
+        let second = a.max(b);
+        assert_eq!(first.attempts, 1);
+        cp.pause_inventory(f.root_id, true, None).await.unwrap();
+        let lease = acquire_scan_lease(&f, first.ticket_id.unwrap(), Duration::seconds(30)).await;
+        let session = first.scan_session_id.unwrap();
+        cp.start_scoped_scan_session(
+            start_input(&f, session, "admitted-before-pause"),
+            Some(lease.id),
+        )
+        .await
+        .unwrap();
+        cp.fail_scan_session(fail_input(&f, session, "owner-failure"))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+        cp.pause_inventory(f.root_id, false, None).await.unwrap();
+        let future = T0 + Duration::seconds(10);
+        let (one, two) = tokio::join!(
+            cp.admit_waiting_scan(f.root_id, future),
+            other.admit_waiting_scan(f.root_id, future)
+        );
+        one.unwrap();
+        two.unwrap();
+        assert_eq!(
+            cp.scan_request(second).await.unwrap().attempts,
+            0,
+            "a later recovery cutoff must not renew the window"
+        );
+        let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!(
+            (
+                report.failed,
+                report.waiting,
+                report.limits.unwrap().used_bytes
+            ),
+            (1, 1, 3)
+        );
+        f.clock.advance(Duration::seconds(10));
+        other.remote_recover(future).await.unwrap();
+        assert_eq!(cp.scan_request(second).await.unwrap().attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_admission_pause_promotion_and_retry_share_one_window() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let revision = publish_inventory(&f, &["a", "b"], vec![inventory_group("a")]).await;
+        let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        cp.drain_inventory(f.root_id, revision, 3, 10)
+            .await
+            .unwrap();
+        let second = reopen_drain(&f).await;
+        let (first, other) = tokio::join!(cp.remote_recover(T0), second.remote_recover(T0));
+        first.unwrap();
+        other.unwrap();
+        assert_eq!(session_count(cp).await, 2);
+        assert_eq!(
+            request_state(&f, entries[1].id).await.1,
+            "admitted",
+            "a four-byte group cannot starve a fitting singleton"
+        );
+        let prior = request_state(&f, entries[0].id).await;
+        cp.pause_inventory(f.root_id, true, None).await.unwrap();
+        let id = drain_selection(&f, entries[0].id).await;
+        assert_eq!(id.0, u64::try_from(prior.0).unwrap());
+        assert_eq!(drain_selection(&f, entries[0].id).await, id);
+        assert!(!cp.scan_request(id).await.unwrap().background);
+        let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!((report.oversize, report.limits.unwrap().used_bytes), (1, 3));
+        let b = voom_core::ScanRequestId(
+            u64::try_from(request_state(&f, entries[1].id).await.0).unwrap(),
+        );
+        cp.cancel_scan_request(b).await.unwrap();
+        second.remote_recover(T0).await.unwrap();
+        assert_eq!(session_count(cp).await, 2);
+        second
+            .pause_inventory(f.root_id, false, Some(4))
+            .await
+            .unwrap();
+        cp.remote_recover(T0).await.unwrap();
+        assert_eq!(
+            session_count(cp).await,
+            2,
+            "raising a cap cannot clear a charge"
+        );
+        f.clock.advance(Duration::seconds(10));
+        install_abort_trigger(cp, "scan_request_attempts", "reject_admission").await;
+        assert!(cp.remote_recover(cp.clock().now()).await.is_err());
+        drop_trigger(cp, "reject_admission").await;
+        assert_eq!(session_count(cp).await, 2);
+        second.remote_recover(cp.clock().now()).await.unwrap();
+        let admitted = cp.scan_request(id).await.unwrap();
+        assert_eq!(admitted.attempts, 1);
+        let lease = acquire_scan_lease(&f, admitted.ticket_id.unwrap(), Duration::seconds(5)).await;
+        cp.start_scoped_scan_session(
+            start_input(&f, admitted.scan_session_id.unwrap(), "drain-start"),
+            Some(lease.id),
+        )
+        .await
+        .unwrap();
+        f.clock.advance(Duration::seconds(6));
+        cp.remote_recover(cp.clock().now()).await.unwrap();
+        let retry = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!((retry.retry, retry.limits.unwrap().used_bytes), (1, 4));
+        cp.pause_inventory(f.root_id, true, None).await.unwrap();
+        f.clock.advance(Duration::seconds(4));
+        second.remote_recover(cp.clock().now()).await.unwrap();
+        assert_eq!(cp.scan_request(id).await.unwrap().attempts, 1);
+        cp.pause_inventory(f.root_id, false, None).await.unwrap();
+        second.remote_recover(cp.clock().now()).await.unwrap();
+        second.remote_recover(T0).await.unwrap();
+        assert_eq!(cp.scan_request(id).await.unwrap().attempts, 2);
+        let current = cp
+            .inventory_listing(f.root_id, None, 1, Some("a.mkv"), None)
+            .await
+            .unwrap();
+        assert!(current[0].request.as_ref().unwrap().retry_reason.is_some());
+        assert_eq!(
+            cp.inventory_coverage(f.root_id)
+                .await
+                .unwrap()
+                .limits
+                .unwrap()
+                .used_bytes,
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_admission_reserves_the_fourth_slot_and_yields_to_a_walk() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let rev = publish_inventory(&f, &["a", "b", "c", "d", "e", "f"], vec![]).await;
+        cp.drain_inventory(f.root_id, rev, 30, 30).await.unwrap();
+        let entries = cp.inventory_page(f.root_id, None, 6).await.unwrap();
+        for entry in &entries[2..] {
+            drain_selection(&f, entry.id).await;
+        }
+        for expected in [2, 3, 4, 0, 5] {
+            cp.remote_recover(T0).await.unwrap();
+            let (id, status, attempts) = request_state(&f, entries[expected].id).await;
+            assert_eq!((status.as_str(), attempts), ("admitted", 1));
+            let id = voom_core::ScanRequestId(u64::try_from(id).unwrap());
+            if expected == 5 {
+                let ScanRunOutcome::Queued(walk) =
+                    cp.request_inventory(f.root_id, 30).await.unwrap()
+                else {
+                    panic!("expected waiting traversal")
+                };
+                cp.pause_inventory(f.root_id, true, None).await.unwrap();
+                cp.cancel_scan_request(id).await.unwrap();
+                assert!(cp.request_scan_session(f.root_id, 30).await.is_err());
+                cp.remote_recover(T0).await.unwrap();
+                assert_eq!(cp.scan_request(walk.request_id).await.unwrap().attempts, 1);
+            } else {
+                cp.cancel_scan_request(id).await.unwrap();
+            }
+        }
+        assert_eq!(
+            cp.inventory_coverage(f.root_id)
+                .await
+                .unwrap()
+                .limits
+                .unwrap()
+                .used_bytes,
+            15
+        );
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_admission_remembers_an_oversize_prefix_across_passes() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let names: Vec<_> = (0..33).map(|i| format!("movie-{i:02}")).collect();
+        let refs: Vec<_> = names.iter().map(String::as_str).collect();
+        let groups = refs[..32].iter().map(|n| inventory_group(n)).collect();
+        let rev = publish_inventory(&f, &refs, groups).await;
+        cp.drain_inventory(f.root_id, rev, 3, 10).await.unwrap();
+        cp.remote_recover(T0).await.unwrap();
+        assert_eq!(session_count(cp).await, 1);
+        let other = create_root(cp, f.node_id, "extra").await;
+        let pending = cp.request_scan_session(other, 30).await.unwrap();
+        cp.cancel_scan_session(pending.id, ScanTerminalReason::new("done").unwrap())
+            .await
+            .unwrap();
+        reopen_drain(&f).await.remote_recover(T0).await.unwrap();
+        let entries = cp.inventory_page(f.root_id, None, 40).await.unwrap();
+        assert_eq!(request_state(&f, entries[32].id).await.1, "admitted");
+        let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!(report.oversize, 32);
+        assert_eq!(report.pending_bytes, 128);
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_report_counts_wide_costs_and_filters_before_pagination() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let (id, lease) = start_reinventory(&f).await;
+        let mut large = seen("x%.mkv", 'a', None);
+        large.size_bytes = u64::try_from(i64::MAX).unwrap();
+        cp.accept_scan_observation_batch(batch_of(
+            &f,
+            id,
+            0,
+            "sizes",
+            vec![large, seen("y.mkv", 'b', None)],
+        ))
+        .await
+        .unwrap();
+        cp.complete_scoped_scan_session(complete_input(&f, id, "sizes-done", Some(0), 2), Some(0))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+        cp.drain_inventory(f.root_id, id, 3, 10).await.unwrap();
+        let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!(report.pending_bytes, 27_670_116_110_564_327_424);
+        let data = serde_json::to_value(report).unwrap();
+        assert_eq!(data["pending_bytes"], "27670116110564327424");
+        assert_eq!(data["measured_network_bytes"], json!(null));
+        let first = cp
+            .inventory_listing(f.root_id, None, 1, Some("%"), Some("oversize"))
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        let second = cp
+            .inventory_listing(f.root_id, Some(first[0].entry.id), 1, None, Some("pending"))
+            .await
+            .unwrap();
+        assert_eq!(second[0].entry.provider_relative_locator.as_str(), "y.mkv");
+        assert!(
+            cp.inventory_listing(f.root_id, None, 1, None, Some("typo"))
+                .await
+                .is_err()
+        );
+        cp.remote_recover(T0).await.unwrap();
+        assert_eq!(session_count(cp).await, 2);
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_report_preserves_age_across_cancelled_refresh() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let rev = publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        let (id, lease) = select_group(&f).await;
+        cp.accept_scan_observation_batch(batch_of(
+            &f,
+            id,
+            0,
+            "one",
+            vec![with_sidecar(
+                keyed("a.mkv", 'a', Some("film")),
+                "a.srt",
+                '5',
+            )],
+        ))
+        .await
+        .unwrap();
+        cp.complete_scan_session(complete_input(&f, id, "done", Some(0), 1))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+        f.clock.advance(Duration::seconds(5));
+        cp.drain_inventory(f.root_id, rev, 4, 10).await.unwrap();
+        cp.remote_recover(cp.clock().now()).await.unwrap();
+        assert_eq!(
+            session_count(cp).await,
+            2,
+            "already verified group was not selected"
+        );
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let request = drain_selection(&f, entry).await;
+        cp.cancel_scan_request(request).await.unwrap();
+        let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!(
+            (report.verified, report.oldest_verification_age_seconds),
+            (1, Some(5))
+        );
+        assert_eq!(report.pending_bytes, 0);
+        for state in ["verified", "cancelled"] {
+            assert_eq!(
+                cp.inventory_listing(f.root_id, None, 1, None, Some(state))
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
     async fn request_state(f: &Fixture, entry: voom_core::InventoryEntryId) -> (i64, String, i64) {
         sqlx::query_as(
             "SELECT r.id,r.status,count(a.session_id) FROM scan_requests r

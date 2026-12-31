@@ -1031,3 +1031,55 @@ async fn wait_for_queued_walk(pool: &sqlx::SqlitePool) -> i64 {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+
+#[tokio::test]
+async fn inventory_drain_commands() {
+    let seeded = seed().await;
+    let root = voom_store::test_support::TEST_STORAGE_ROOT_ID.to_string();
+    let run = |action: &str, args: &[&str], exit| {
+        let output = Command::new(env!("CARGO_BIN_EXE_voom"))
+            .args([
+                "--database-url",
+                &seeded.url,
+                "inventory",
+                action,
+                "--root",
+                &root,
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_status(&output, Some(exit));
+        envelope(output.stdout)
+    };
+    let coverage = run("coverage", &[], 0);
+    assert_eq!(coverage["command"], "inventory coverage");
+    assert_eq!(coverage["data"]["total"], 0);
+    assert_eq!(coverage["data"]["limits"], Value::Null);
+    assert_eq!(
+        run("list", &["--path", "%", "--state", "pending"], 0)["data"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        run("list", &["--state", "unknown"], 1)["error"]["code"],
+        "BAD_ARGS"
+    );
+    for action in ["pause", "resume"] {
+        assert_eq!(run(action, &[], 2)["error"]["code"], "NOT_FOUND");
+    }
+    for (value, exit) in [("0", 1), ("30", 2)] {
+        let result = run(
+            "drain",
+            &[
+                "--inventory-id",
+                "1",
+                "--budget-bytes",
+                value,
+                "--window-seconds",
+                "10",
+            ],
+            exit,
+        );
+        assert!(result["error"]["code"].is_string());
+    }
+}

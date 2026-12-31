@@ -109,7 +109,7 @@ pub(super) async fn finish_in_tx(
     Ok(())
 }
 
-const SELECT_ENTRY: &str =
+pub(super) const SELECT_ENTRY: &str =
     "SELECT i.id, i.storage_root_id, i.last_session_id, i.verified_at, i.missing, i.membership_session_id,
     (SELECT max(id) FROM scan_sessions WHERE storage_root_id=i.storage_root_id AND scope='inventory') AS latest_inventory,
     g.session_id AS grouped_revision, v.inventory_session_id AS verified_revision,
@@ -146,7 +146,7 @@ fn entry_state(row: &sqlx::sqlite::SqliteRow) -> Result<(bool, Option<OffsetDate
     Ok((missing, verified_at))
 }
 
-fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<InventoryEntry, VoomError> {
+pub(super) fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<InventoryEntry, VoomError> {
     let root = StorageRootId(checked_u64(row, "storage_root_id")?);
     if root.0 != checked_u64(row, "observed_root")? {
         return Err(VoomError::database(

@@ -1,3 +1,8 @@
+mod drains;
+pub use drains::{
+    InventoryCoverage, InventoryDrain, InventoryFilter, InventoryItem, LogicalBytes,
+    VerificationLimits,
+};
 mod inventory;
 mod membership;
 mod requests;

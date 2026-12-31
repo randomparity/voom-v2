@@ -68,6 +68,22 @@ pub enum ScanRunOutcome {
     Blocked(RootScanBlocked),
 }
 
+impl ScanRunRequested {
+    fn from_admitted(request: &ScanRequest) -> Result<Self, VoomError> {
+        Ok(Self {
+            request_id: Some(request.request_id),
+            status: request.status,
+            scan_session_id: request
+                .scan_session_id
+                .ok_or_else(|| VoomError::database("missing request session"))?,
+            ticket_id: request
+                .ticket_id
+                .ok_or_else(|| VoomError::database("missing request ticket"))?,
+            membership_session_id: request.membership_session_id,
+        })
+    }
+}
+
 impl ControlPlane {
     /// Request a scan run for a storage root: fail-closed on availability,
     /// then session + ready ticket in one transaction.
@@ -388,24 +404,22 @@ impl ControlPlane {
                 Err(error) => return Err(error),
             }
         } else {
-            let (request, new) = repo.enqueue_in_tx(&mut tx, &input).await?;
+            let (mut request, new) = repo.enqueue_in_tx(&mut tx, &input).await?;
+            let configured = !walk
+                && SqliteScanSessionRepo::limits_in_tx(&mut tx, storage_root_id)
+                    .await?
+                    .is_some();
+            if configured {
+                SqliteScanSessionRepo::set_priority_in_tx(&mut tx, &request, false).await?;
+                request.background = false;
+            }
             if new {
                 self.append_request_event_in_tx(&mut tx, &request, now)
                     .await?;
             }
             if matches!(request.status, Status::Admitted | Status::Running) {
-                ScanRunOutcome::Requested(ScanRunRequested {
-                    request_id: Some(request.request_id),
-                    status: request.status,
-                    scan_session_id: request
-                        .scan_session_id
-                        .ok_or_else(|| VoomError::database("missing request session"))?,
-                    ticket_id: request
-                        .ticket_id
-                        .ok_or_else(|| VoomError::database("missing request ticket"))?,
-                    membership_session_id: request.membership_session_id,
-                })
-            } else if active.is_some() || prior.is_some() || !new {
+                ScanRunOutcome::Requested(ScanRunRequested::from_admitted(&request)?)
+            } else if configured || active.is_some() || prior.is_some() || !new {
                 ScanRunOutcome::Queued(request)
             } else {
                 ScanRunOutcome::Requested(
