@@ -5051,6 +5051,74 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_pin_chronology_rejects_a_superseded_0066_assignment() {
+        let f = fixture().await;
+        let mut older = keyed_group();
+        // The published sidecar carries size and role but no object identity.
+        older.sidecars[0].provider_object_identity = "previous-object".into();
+        let old = publish_inventory(&f, &["a", "b"], vec![older]).await;
+        let (id, lease) = select_group(&f).await;
+        f.cp.fail_scan_session(fail_input(&f, id, "before-batch"))
+            .await
+            .unwrap();
+        f.cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+
+        let (_, selected) = upgraded_pin(&f).await;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(page[0].verified_at.is_some());
+        select_entry(&f, page[1].id).await;
+        sqlx::query("UPDATE verification_membership SET inventory_session_id=? WHERE session_id=?")
+            .bind(i64::try_from(old.0).unwrap())
+            .bind(i64::try_from(selected.0).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_pin_chronology_counts_failed_inventory_attempts() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        let gap = running_session(&f, 30).await.id;
+        f.cp.fail_scan_session(fail_input(&f, gap, "interrupted"))
+            .await
+            .unwrap();
+        verify_keyed_group(&f).await;
+        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(page[0].verified_at.is_some());
+        select_entry(&f, page[1].id).await;
+        // An interrupted full walk left this primary untouched. An interrupted
+        // inventory in the same position would already have blocked selection.
+        sqlx::query("UPDATE scan_sessions SET scope='inventory' WHERE id=?")
+            .bind(i64::try_from(gap.0).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_pin_chronology_distinguishes_an_unrelated_full_sighting() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        let gap = find(&f, vec![seen("other.mkv", 'a', None)]).await;
+        f.cp.fail_scan_session(fail_input(&f, gap, "partial"))
+            .await
+            .unwrap();
+        verify_keyed_group(&f).await;
+        publish_inventory(&f, &["a", "b", "other"], vec![keyed_group()]).await;
+        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(page[0].verified_at.is_some());
+        select_entry(&f, page[1].id).await;
+        // A full sighting of a would have displaced its selectable group.
+        sqlx::query("UPDATE scan_observations SET provider_relative_locator='a.mkv' WHERE scan_session_id=?")
+            .bind(i64::try_from(gap.0).unwrap()).execute(f.cp.pool_for_test()).await.unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
     async fn inventory_authority_checks_the_direct_attempt_ticket() {
         let f = fixture().await;
         let original = publish_inventory(&f, &["a"], vec![keyed_group()]).await;
