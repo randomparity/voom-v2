@@ -260,25 +260,7 @@ async fn scoped_pump_fixture(inventory: bool) -> PumpFixture {
         axum::serve(listener, app).await.unwrap();
     });
 
-    let config = LoadedAgentConfig {
-        config: AgentConfig {
-            control_plane_url: format!("http://{address}"),
-            ca_cert: None,
-            node_id,
-            poll_interval_ms: 50,
-            lease_ttl_seconds: 30,
-            progress_idle_timeout_seconds: 5,
-            shutdown_grace_seconds: 1,
-            node_token: TokenSource::Env {
-                name: "VOOM_TEST_TOKEN".to_owned(),
-            },
-            probe_hash_reuse: false,
-            max_parallel_jobs: 1,
-            workers: Vec::new(),
-            storage_roots: Vec::new(),
-        },
-        node_token,
-    };
+    let config = pump_config(node_id, node_token, address);
 
     let assertion_pool = voom_store::connect(&url).await.unwrap();
     let root_epoch: i64 = sqlx::query_scalar("SELECT root_epoch FROM library_roots WHERE id = ?")
@@ -324,6 +306,32 @@ async fn scoped_pump_fixture(inventory: bool) -> PumpFixture {
         acquire_scan(&mut fixture).await;
     }
     fixture
+}
+
+fn pump_config(
+    node_id: NodeId,
+    node_token: SecretString,
+    address: std::net::SocketAddr,
+) -> LoadedAgentConfig {
+    LoadedAgentConfig {
+        config: AgentConfig {
+            control_plane_url: format!("http://{address}"),
+            ca_cert: None,
+            node_id,
+            poll_interval_ms: 50,
+            lease_ttl_seconds: 30,
+            progress_idle_timeout_seconds: 5,
+            shutdown_grace_seconds: 1,
+            node_token: TokenSource::Env {
+                name: "VOOM_TEST_TOKEN".to_owned(),
+            },
+            probe_hash_reuse: false,
+            max_parallel_jobs: 1,
+            workers: Vec::new(),
+            storage_roots: Vec::new(),
+        },
+        node_token,
+    }
 }
 
 async fn acquire_scan(
@@ -502,7 +510,7 @@ enum ScanFrame {
     ReplaceRoot(std::path::PathBuf, Option<&'static str>),
     /// The storage root cannot be read any more; the next frame follows.
     LockRoot(std::path::PathBuf, u32),
-    Crash,
+    Error(FailureClass, &'static str),
     /// The stream ends without a terminal frame.
     GoAway,
 }
@@ -635,16 +643,16 @@ impl ClientHandle for ScriptedScanWorker {
                         return;
                     }
                     ScanFrame::GoAway => return,
-                    ScanFrame::Crash => {
+                    ScanFrame::Error(class, message) => {
                         write_frame(
                             &mut writer,
                             &ProgressFrame::Error {
                                 lease_id: request.lease_id,
                                 seq,
                                 emitted_at: time::OffsetDateTime::UNIX_EPOCH,
-                                class: FailureClass::WorkerCrash,
+                                class,
                                 code: ErrorCode::Internal,
-                                message: "scripted crash".to_owned(),
+                                message: message.to_owned(),
                                 payload: None,
                             },
                         )
@@ -1798,7 +1806,11 @@ impl ClientHandle for DenseProbeWorker {
 
 #[tokio::test]
 async fn fatal_scan_worker_crash_fails_session_and_lease() {
-    assert_scan_crash(ScanFrame::Crash, "scan worker failed").await;
+    assert_scan_crash(
+        ScanFrame::Error(FailureClass::WorkerCrash, "scripted crash"),
+        "scan worker failed",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -2201,6 +2213,78 @@ async fn leased_inventory_target() -> (PumpFixture, voom_core::ScanSessionId) {
     acquire_scan(&mut fixture).await;
     assert_eq!(fixture.dispatch.ticket_id, run.ticket_id);
     (fixture, run.scan_session_id)
+}
+
+// This peer accepts connections into its backlog but never replies. No SQLite here.
+#[tokio::test(start_paused = true)]
+async fn verification_failure_wait_is_bounded_even_with_unlimited_retries() {
+    use crate::client::REQUEST_TIMEOUT;
+    let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = pump_config(
+        NodeId(1),
+        SecretString::from("test".to_owned()),
+        peer.local_addr().unwrap(),
+    );
+    let client = ControlPlaneClient::from_config_with_unbounded_retries(&config).unwrap();
+    let context = pump_context(NodeId(1), NodeIncarnationId::generate().unwrap());
+    let session = Some(voom_core::ScanSessionId(1));
+    let started = tokio::time::Instant::now();
+    let report =
+        |scope| super::fail_session_best_effort(&client, &context, session, "changed", Some(scope));
+    let primary = voom_core::ProviderRelativeLocator::new("a.mkv".to_owned()).unwrap();
+    tokio::time::timeout(
+        REQUEST_TIMEOUT + Duration::from_secs(1),
+        report(voom_core::ScanScope::Verify(primary)),
+    )
+    .await
+    .unwrap();
+    assert!(started.elapsed() >= REQUEST_TIMEOUT);
+    for traversal in [voom_core::ScanScope::Full, voom_core::ScanScope::Inventory] {
+        tokio::time::timeout(Duration::from_secs(1), report(traversal))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn verification_failure_is_durable_before_lease_settlement() {
+    use crate::client::{FailRequest, RetryRequest};
+    let (fixture, session) = leased_inventory_target().await;
+    let (outcome, _) = fixture
+        .scan(
+            &fixture.context(),
+            vec![ScanFrame::Error(
+                FailureClass::ArtifactUnavailable,
+                "changed sidecar, run inventory again",
+            )],
+        )
+        .await;
+    let LeaseOutcome::Failure(class, reason, evidence) = outcome else {
+        unreachable!("changed membership must fail the lease");
+    };
+    assert_eq!(class, FailureClass::ArtifactUnavailable);
+    assert!(reason.contains("run inventory again"));
+    // The caller can settle as soon as the pump returns. Do not poll.
+    let reported = fixture.cp.scan_session(session).await.unwrap();
+    assert_eq!(reported.status, voom_core::ScanSessionStatus::Failed);
+    assert_eq!(reported.terminal_reason.unwrap().as_str(), reason);
+    let failure = RetryRequest::new(
+        "changed-member".to_owned(),
+        &FailRequest {
+            node_id: fixture.node_id,
+            worker_id: fixture.dispatch.worker_id,
+            incarnation_id: fixture.incarnation_id,
+            reason,
+            class,
+            evidence,
+        },
+    )
+    .unwrap();
+    fixture
+        .client
+        .fail(fixture.dispatch.lease_id, &failure)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
