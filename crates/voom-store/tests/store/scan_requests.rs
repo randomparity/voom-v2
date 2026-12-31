@@ -376,6 +376,30 @@ async fn revisionless_keys_require_a_full_walk_and_only_outstanding_keys_are_uni
 }
 
 #[tokio::test]
+async fn a_pin_requires_a_valid_historical_sighting_and_group() {
+    let f = Fixture::admitted().await;
+    for (damage, repair) in [
+        (
+            "UPDATE scan_sessions SET next_sequence=0,batch_count=0,observation_count=0 WHERE id=1",
+            "UPDATE scan_sessions SET next_sequence=1,batch_count=1,observation_count=1 WHERE id=1",
+        ),
+        (
+            "UPDATE inventory_groups SET sidecars_json='[{}]'",
+            "UPDATE inventory_groups SET sidecars_json='[]'",
+        ),
+    ] {
+        f.seed(damage).await;
+        f.corrupt(2).await;
+        f.seed(repair).await;
+        assert_eq!(
+            f.read().await.unwrap().membership_session_id,
+            Some(ScanSessionId(1))
+        );
+        assert_eq!(f.linked(2).await.unwrap().unwrap().status, Status::Admitted);
+    }
+}
+
+#[tokio::test]
 async fn later_inventory_omission_preserves_history_but_dangling_links_are_errors() {
     let f = Fixture::admitted().await;
     f.seed("UPDATE scan_sessions SET status='cancelled',terminal_at=requested_at,terminal_reason='stop' WHERE id=2;

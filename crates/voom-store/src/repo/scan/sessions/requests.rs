@@ -155,6 +155,12 @@ impl SqliteScanSessionRepo {
         {
             return Err(invalid());
         }
+        if count != 0 {
+            let ScanScope::Verify(path) = &request.scope else {
+                return Err(invalid());
+            };
+            super::membership::historical_group_in_tx(tx, &source, path).await?;
+        }
         Ok(Some(source))
     }
 

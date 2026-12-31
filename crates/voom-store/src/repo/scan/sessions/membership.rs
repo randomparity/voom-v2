@@ -652,6 +652,23 @@ fn superseded() -> VoomError {
     VoomError::Conflict("verification requires a current completed inventory. Run scan --root <id> --inventory-only and inventory list --root <id>".to_owned())
 }
 
+// Historical reads check the selected sighting on its original revision.
+// A newer inventory can change current eligibility without changing this group.
+pub(super) async fn historical_group_in_tx(
+    tx: &mut StoreTx<'_>,
+    source: &ScanSession,
+    path: &ProviderRelativeLocator,
+) -> Result<InventoryGroup, VoomError> {
+    let (observed, saved) = group_sighting(tx, source, path.as_str())
+        .await?
+        .ok_or_else(|| VoomError::database("missing completed inventory observation"))?;
+    decode_group(
+        &saved.ok_or_else(|| VoomError::database("missing completed inventory group"))?,
+        &observed,
+        false,
+    )
+}
+
 impl SqliteScanSessionRepo {
     /// Return the selected group and the indexed sighting that supports it.
     pub async fn pinned_group_in_tx(
@@ -670,14 +687,7 @@ impl SqliteScanSessionRepo {
             .await?
             .ok_or_else(|| VoomError::database("missing inventory revision"))?;
         let bound = self.inventory_lease_in_tx(tx, &source).await?;
-        let (observed, saved) = group_sighting(tx, &source, path.as_str())
-            .await?
-            .ok_or_else(|| VoomError::database("missing completed inventory observation"))?;
-        let group = decode_group(
-            &saved.ok_or_else(|| VoomError::database("missing completed inventory group"))?,
-            &observed,
-            false,
-        )?;
+        let group = historical_group_in_tx(tx, &source, path).await?;
         if source.scope != ScanScope::Inventory
             || source.status != ScanSessionStatus::Succeeded
             || source.storage_root_id != session.storage_root_id
