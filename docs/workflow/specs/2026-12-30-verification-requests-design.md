@@ -11,7 +11,7 @@ experiments to #1330.
 
 ## Global Constraints
 
-Rust 1.95.0. Use existing dependencies and protocol 24. Keep SQLite in
+Rust 1.95.0. Use existing workspace dependencies and protocol 24. Keep SQLite in
 voom-store and execution policy in voom-control-plane. Keep domain IDs
 typed and use the caller's transaction. Test with generated fixtures only.
 
@@ -46,14 +46,24 @@ projection. Never mutate a request or reserve replay keys during reads.
    Current filters, rights and proposed leases remain control-plane
    checks. An unrelated offered lease retains its conflict semantics.
    A linked inventory session has a bound lease exactly when started.
-   Check the lease points to its attempt ticket.
+   Check the lease points to its attempt ticket. For each linked
+   attempt use a single validator. Check the recorded owner incarnation,
+   any high-water location's root, the indexed retirement count against
+   attributed locations and the accepted observation ledger. Keep
+   unpublished full-scan observations valid. Check interrupted and
+   active attempts as well as completed ones.
 2. A file attempt needs a completed revision with matching owner and
    root epoch, a matching pin and ticket, and a bound lease if started.
    Read the saved entry's root and locator independently of current
-   eligibility so a later inventory cannot erase its history.
-   Reuse the checked observation ledger. Allow
-   at most one accepted primary. Success requires one published primary.
-   Empty successful traversals remain valid.
+   eligibility so a later inventory cannot erase its history. Check
+   the indexed historical sighting and group against the saved digest
+   without reading the entire source inventory. Each accepted verification
+   observation must match that group under the live comparison, including
+   file key, object identity, primary size and time, and ordered sidecar
+   locators, roles and sizes. Share the comparison without changing live
+   authorization or failure order. Allow at most one accepted primary.
+   Success requires one published primary. Empty successful traversals
+   remain valid.
 3. Waiting has no attempts. Admitted has a requested or running session.
    Report running from the session. Succeeded and failed describe terminal
    attempts. Cancellation can precede admission or accompany a cancelled
@@ -73,8 +83,10 @@ Verify upgrade with existing sessions, outstanding uniqueness and fresh
 keys after completion. Exercise real SQLite histories from both directions,
 including missing links, invalid dependencies, ticket field mismatches,
 owner rejection, interrupted predecessors, stale attempts and impossible
-success. Repair the generated rows and verify the stored history is readable
-without losing identity. Keep the existing direct scan contract.
+success. Exercise a wrong evidence size, absent or mismatched file key
+and a retirement count without an attributed location. Repair the generated
+rows and verify both selectors return the original identity and outcome.
+Keep the existing direct scan contract.
 
 ## Failure model
 
