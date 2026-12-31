@@ -1,4 +1,4 @@
-# Checked inventory reporting (#1338)
+# Checked inventory proof and selection (#1338)
 
 ## Global Constraints
 
@@ -9,11 +9,11 @@ isolated generated fixtures. Support Linux and macOS.
 
 ## Phase boundary
 
-[ADR 0193](../../adr/0193-inventory-drains.md) covers the evidence
-and reporting phase. Keep existing explicit verification and traversal
-behavior. #1463 owns opt-in capture, paging, pause, budgets, priority,
-upgrades, drain and oversize reporting and acceptance. No new scheduling
-or admission today. Apply only migration 0068 through init.
+[ADR 0193](../../adr/0193-inventory-drains.md) binds proof to the
+publishing session in migration 0068. Keep existing explicit verification
+and traversal behavior. #1464 owns reporting, coverage, path and state
+filters and retry diagnostics. #1463 owns capture, paging, pause, budgets,
+priority, upgrades, drain and oversize diagnostics and scheduling.
 
 ## Checked entries
 
@@ -23,7 +23,7 @@ both together on omission, loss of proof or changed group. Backfill the
 latest direct source at or before the indexed sighting only where a
 timestamp already exists. Upgrade cannot manufacture a timestamp.
 
-Read one snapshot for each listing page, coverage or selection. Require
+Read one snapshot for each existing inventory page or selection. Require
 a consistent timestamp and publisher pair, no contradictory hold, and an
 accepted full or selected publication on that root and locator at that
 instant. Validate batch positions and publication bounds, including
@@ -69,62 +69,59 @@ rules. Only successful full scans can retire verified locations for
 absence. Keep existing replacement behavior for changed bytes at the
 same address.
 
-## Operator contract
+## Checked groups
 
-`inventory coverage --root R` aggregates the live listing in one snapshot.
-Count entries, verified entries, current groups lacking proof, missing,
-stale and other ungrouped entries. Show oldest verification age and
-waiting, active, retry, blocked and failed counts from latest requests.
-States can overlap. Age is whole seconds from the control-plane clock,
-clamped to zero for future timestamps. Unknown age is null.
+Check usable current membership at the shared entry reader, before
+returning a listed entry or an eligible key for a new request. Read
+the current revision's saved primary, batch position and sidecars with
+the same indexed checks used for the pinned group. Verify any prior
+assignment against that group's digest, including an attempt that
+failed before publishing a batch. An unattempted group has no saved
+digest. Only admission creates the assignment. An active sibling
+can delay admission. It cannot delay detecting malformed current
+members until after a request and its event have committed.
 
-`inventory list` keeps ascending ID pagination and existing item fields.
-Apply a literal case-sensitive path substring and one state before limit.
-Use pending, verified, missing, stale, ungrouped or an existing request
-status. Return verification age, logical bytes and latest request with
-attempts and retry diagnostics. Request status is independent of proof.
-Hold state and path constant when continuing by ID. Pages are live.
-
-Pending bytes count each current group once if unverified or waiting for
-refresh or retry. Exclude active reads. Estimate one attempt as three
-primary lengths for the hash and two fallback probe checks plus sidecar
-lengths. Use checked wide totals, serialized as decimal strings above
-u64. Actual measured hash, tool and network bytes remain null where
-unobserved. Never infer SMB traffic.
+When following inherited evidence, check referenced inventory bindings
+against actual leases before comparing groups or treating them as
+absent. An unbound legacy inventory can have no groups. A bound
+successful inventory with a sighting requires even a singleton group.
+An interrupted walk can have staged groups. It cannot replace completed
+membership. Preserve provisional waiting keys and existing zero-attempt
+request semantics. No catalog read grants authority over media bytes.
 
 ## Success
 
-Prove upgrade, legacy compatibility, batch and membership contradictions,
-valid direct and inherited publication, interruption and exclusions,
-filtered pagination, ages, wide costs and retry reporting. Cover lost
-historical bindings, malformed sidecar shape, path and size through
-listing, coverage and explicit selection before any request write. Exercise
-operator envelopes and generated membership acceptance. No report
-queues work. Document the controls available in this phase.
+Prove upgrade and legacy compatibility, historical and current group
+checks, accepted positions, direct and inherited publication, interruption
+and exclusions. Reject a malformed group during contention without
+adding a request or event. Reject a lost intermediate binding with
+three revisions. Exercise the existing CLI envelope and generated
+membership acceptance. Keep reporting controls out of this phase.
 
 ## Failure model
 
 - Actors and deployments
   - Local operators, storage owners and concurrent control-plane clients.
 - Invariants and assets at stake
-  - Publisher and group integrity, truthful reporting, explicit reads
-    and full-scan retirement authority.
+  - Publisher and group integrity, explicit reads, atomic selection and
+    full-scan authority over retirement for absence.
 - Accepted failure classes
   - A later page can observe newer state. Unknown historical facts
-    cannot supply verification. Logical bytes can differ from traffic.
+    cannot supply verification. A full walk can leave a path unread.
 - Covered elsewhere
-  - #1328 owns membership, #1337, #1458 and #1459 own request recovery,
-    #1330 owns SMB experiments and #1463 owns budgets and scheduling.
+  - #1328 owns membership construction, #1337, #1458 and #1459 own
+    request recovery, #1330 owns SMB experiments, #1464 owns reporting
+    and #1463 owns scheduling.
 
 ## Threat model
 
-- Add local coverage and filters. Widen inventory listing, persisted proof
-  and the existing selection reader. No new network entry point.
-- Treat operator arguments and catalog rows including owner observations
-  as untrusted. Existing local catalog access and clock provide authority.
-- Validate typed IDs, request states, page limits and checked counts.
-  Bind query values, decode structural proof in the store, page large
-  reads and keep raw proof out of diagnostics. Keep admission and owner
-  checks at their existing boundaries. Emit one CLI envelope.
+- Extend the existing store entry reader and publisher reference.
+  No new CLI, network or scheduling surface.
+- Treat catalog rows including owner observations as untrusted.
+  Existing local catalog access and clock provide authority.
+- Validate typed IDs, group facts and accepted positions. Bind query
+  values, decode structural proof in the store, page large reads and
+  keep raw proof out of diagnostics. Retain owner and admission checks,
+  request ordering, database errors and the existing single CLI envelope.
 - Coherent catalog replacement and a compromised host clock are outside
-  this local administration model. No file read is authorized by reports.
+  this local administration model.
