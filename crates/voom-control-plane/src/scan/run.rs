@@ -121,18 +121,8 @@ impl ControlPlane {
         starting: Option<voom_core::LeaseId>,
         now: time::OffsetDateTime,
     ) -> Result<Option<voom_core::InventoryGroup>, VoomError> {
-        // A queued traversal carries the same durable links as a file
-        // selection. Check them even when the scan needs no scoped lease.
         let repo = self.scan_session_repo();
-        let linked_ticket = if matches!(session.scope, ScanScope::Verify(_)) {
-            repo.request_for_session_in_tx(tx, session.id)
-                .await?
-                .and_then(|r| r.ticket_id)
-        } else {
-            repo.admitted_attempt_in_tx(tx, session)
-                .await?
-                .map(|a| a.ticket.id)
-        };
+        let linked_ticket = self.linked_scan_ticket_in_tx(tx, session).await?;
         let pin = SqliteScanSessionRepo::verification_pin_in_tx(tx, session).await?;
         if session.scope == ScanScope::Full {
             return if starting.is_some() {
@@ -174,12 +164,8 @@ impl ControlPlane {
             .get_in_tx(tx, ticket_id)
             .await?
             .ok_or_else(|| VoomError::database("scan lease references missing ticket"))?;
-        let effective = self
-            .libraries()
-            .effective_library_root_in_tx(tx, session.storage_root_id)
-            .await?
-            .ok_or_else(|| VoomError::database("missing storage root for scoped scan"))?;
-        validate_scan_ticket(&ticket, session, &effective.root, starting.is_some())?;
+        self.validate_scan_ticket_in_tx(tx, session, &ticket, starting.is_some())
+            .await?;
         if linked_ticket.is_some_and(|id| id != ticket_id) {
             return Err(if starting.is_some() {
                 conflict()
@@ -221,6 +207,45 @@ impl ControlPlane {
             }
         }
         Ok(group)
+    }
+
+    async fn linked_scan_ticket_in_tx(
+        &self,
+        tx: &mut voom_store::StoreTx<'_>,
+        session: &super::ScanSession,
+    ) -> Result<Option<TicketId>, VoomError> {
+        let repo = self.scan_session_repo();
+        if matches!(session.scope, ScanScope::Verify(_)) {
+            return Ok(repo
+                .request_for_session_in_tx(tx, session.id)
+                .await?
+                .and_then(|r| r.ticket_id));
+        }
+        let Some(attempt) = repo.admitted_attempt_in_tx(tx, session).await? else {
+            return Ok(None);
+        };
+        // Full walks carry no scoped lease. A queued walk still has a
+        // ticket whose filters determine which absences it can publish.
+        if session.scope == ScanScope::Full {
+            self.validate_scan_ticket_in_tx(tx, session, &attempt.ticket, false)
+                .await?;
+        }
+        Ok(Some(attempt.ticket.id))
+    }
+
+    async fn validate_scan_ticket_in_tx(
+        &self,
+        tx: &mut voom_store::StoreTx<'_>,
+        session: &super::ScanSession,
+        ticket: &Ticket,
+        proposed: bool,
+    ) -> Result<(), VoomError> {
+        let effective = self
+            .libraries()
+            .effective_library_root_in_tx(tx, session.storage_root_id)
+            .await?
+            .ok_or_else(|| VoomError::database("missing storage root for scoped scan"))?;
+        validate_scan_ticket(ticket, session, &effective.root, proposed)
     }
 
     async fn create_scan_ticket_in_tx(

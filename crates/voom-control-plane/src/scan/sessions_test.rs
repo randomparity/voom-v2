@@ -5823,6 +5823,81 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn verification_history_queued_full_requires_canonical_filters_before_retirement() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let walk = queued_walk(&f, false).await;
+        let session = walk.scan_session_id.unwrap();
+        let live = seed_rooted_location(cp, f.root_id, "movie.mkv").await;
+        let ticket = i64::try_from(walk.ticket_id.unwrap().0).unwrap();
+        let filters = |json: &'static str| async move {
+            sqlx::query("UPDATE tickets SET payload=json_set(payload,'$.rendered_payload.extension_allowlist',json(?)) WHERE id=?")
+                .bind(json)
+                .bind(ticket)
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+        };
+        let start = || cp.start_scan_session(start_input(&f, session, "full-start"));
+        // Malformed storage must roll back the owner key for repair.
+        filters("null").await;
+        let error = start().await.unwrap_err();
+        assert!(
+            matches!(error, voom_core::VoomError::Database { .. }),
+            "{error}"
+        );
+        assert_eq!(replay_rows_for_key(cp, "full-start").await, 0);
+        filters(r#"["mp4"]"#).await;
+        let error = cp
+            .start_scan_session(start_input(&f, session, "wrong-filter"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::Conflict);
+        filters("[]").await;
+        let started = start().await.unwrap();
+        let successes = event_count(cp, EventKind::ScanSessionSucceeded).await;
+        // A well-formed but stale filter is a replayable conflict. It cannot
+        // turn a live file omitted by the walk into confirmed absence.
+        filters(r#"["mp4"]"#).await;
+        assert_eq!(start().await.unwrap(), started);
+        let batch = batch_of(
+            &f,
+            session,
+            0,
+            "full-batch",
+            vec![seen("other.mp4", 'b', Some("film"))],
+        );
+        assert_eq!(
+            cp.accept_scan_observation_batch(batch)
+                .await
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::Conflict
+        );
+        assert_eq!(observation_count(cp, session).await, 0);
+        let complete =
+            || cp.complete_scan_session(complete_input(&f, session, "full-done", None, 0));
+        assert_eq!(
+            complete().await.unwrap_err().error_code(),
+            ErrorCode::Conflict
+        );
+        filters("[]").await;
+        assert_eq!(
+            complete().await.unwrap_err().error_code(),
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            cp.scan_request(walk.request_id).await.unwrap().status,
+            voom_core::ScanRequestStatus::Running
+        );
+        assert_eq!(
+            event_count(cp, EventKind::ScanSessionSucceeded).await,
+            successes
+        );
+        assert!(location_retirement(cp, live).await.0.is_none());
+    }
+
+    #[tokio::test]
     async fn verification_queue_cancel_after_batch_fences_the_lease_and_retains_proof() {
         let f = fixture().await;
         let cp = &f.cp;
