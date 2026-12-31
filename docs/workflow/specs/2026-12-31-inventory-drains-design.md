@@ -43,6 +43,22 @@ batch accepted before indexing can have no indexed verification even
 when publication and a later listing match. Use the root and batch
 boundary for that ambiguity. A full walk can leave a path unread.
 
+Check epoch order independently of proof continuity. For each live entry
+with an earlier direct sighting, follow the root's inventory and full
+walks from that sighting through the latest indexed observation. Compare
+epochs even when a walk has no sighting, the proof was cleared or
+inheritance already broke. A decrease is a database error. An advance
+breaks inheritance but permits cleared proof. Neither a later activation
+nor an unread gap excuses an earlier reversal.
+
+Use the existing root and session index. Group overlapping ranges with
+the same end in a page. Bound each read and carry order across reads.
+Each direct source, including a selected verification, must precede its
+first following walk in epoch order. Other primaries' selected sessions
+are outside this walk history. Validate the same ranges on explicit
+selection before returning a usable or provisional entry. Keep the
+existing legacy publication rules and scans outside this interval.
+
 Require the original inventory lease to exist for a pinned publication,
 including after re-inventory and a newer request. Share the bound group
 and digest read with linked request attempts. Validate root, chronology,

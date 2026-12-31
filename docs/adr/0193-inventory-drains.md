@@ -26,6 +26,10 @@ queuing, even after a failed attempt with no batch. An intermediate bound
 inventory can support inherited proof only with a surviving lease
 and matching group. Preserve unbound legacy history without groups.
 
+Require nondecreasing root epochs across the intervening walks.
+An epoch advance can clear proof. A reversal is a catalog error even
+when proof has already been cleared.
+
 Check every surviving source of ticket identity. A request attempt,
 scoped inventory lease or verification pin can supply the ticket.
 Require their agreement and check the ticket against its scan.
