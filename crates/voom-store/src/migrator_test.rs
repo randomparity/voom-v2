@@ -1182,7 +1182,15 @@ async fn migration_0067_preserves_request_history() {
     crate::test_support::seed_test_storage_root(&pool)
         .await
         .unwrap();
-    // Existing roots do not opt into any new work on upgrade.
+    sqlx::query(
+        "INSERT INTO scan_sessions(storage_root_id,root_epoch,owner_node_id,status,
+         idle_timeout_seconds,progress_deadline_at,requested_at) VALUES
+         (9000001,1,9000001,'requested',30,'1970-01-01T00:00:30Z','1970-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Existing roots and active sessions do not opt into new work on upgrade.
     assert_eq!(
         crate::init::init_on(&pool)
             .await
@@ -1190,6 +1198,12 @@ async fn migration_0067_preserves_request_history() {
             .migrations_applied,
         1
     );
+    let prior: (String, Option<i64>) =
+        sqlx::query_as("SELECT status, request_id FROM scan_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(prior, ("requested".into(), None));
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM scan_requests")
         .fetch_one(&pool)
         .await

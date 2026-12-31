@@ -33,5 +33,14 @@ CREATE TABLE scan_request_attempts (
     attempt INTEGER NOT NULL CHECK (attempt IN (1, 2)),
     session_id INTEGER NOT NULL UNIQUE REFERENCES scan_sessions(id) ON DELETE RESTRICT,
     ticket_id INTEGER NOT NULL UNIQUE REFERENCES tickets(id) ON DELETE RESTRICT,
+    -- An owner rejection can have the same text and ticket state as lost routing.
+    failed_by_routing INTEGER NOT NULL DEFAULT 0 CHECK (failed_by_routing IN (0,1)),
     PRIMARY KEY (request_id, attempt)
 ) STRICT, WITHOUT ROWID;
+
+-- Keep an independent link on admitted sessions. A missing attempt must
+-- not make an admitted session look like a legacy or direct scan.
+ALTER TABLE scan_sessions ADD COLUMN request_id INTEGER
+    REFERENCES scan_requests(id) ON DELETE RESTRICT;
+CREATE INDEX scan_sessions_by_request ON scan_sessions(request_id)
+    WHERE request_id IS NOT NULL;

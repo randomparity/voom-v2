@@ -6,3 +6,4 @@ mod ingest_identity_invariants;
 mod init;
 mod rename_reconciliation;
 mod repo_roundtrip;
+mod scan_requests;
