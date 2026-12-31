@@ -311,6 +311,41 @@ async fn empty_verified_success_is_corrupt_but_an_empty_traversal_can_succeed() 
             UPDATE tickets SET state='succeeded';
             INSERT INTO scan_request_attempts(request_id,attempt,session_id,ticket_id) VALUES(1,1,1,1);").await;
     assert_eq!(f.read().await.unwrap().status, Status::Succeeded);
+    f.seed("UPDATE scan_sessions SET next_sequence=1,batch_count=1,observation_count=1")
+        .await;
+    f.corrupt(1).await;
+    f.seed("UPDATE scan_sessions SET next_sequence=0,batch_count=0,observation_count=0")
+        .await;
+    assert_eq!(f.read().await.unwrap().observation_count, 0);
+    assert_eq!(
+        f.linked(1).await.unwrap().unwrap().status,
+        Status::Succeeded
+    );
+}
+
+#[tokio::test]
+async fn linked_inventory_keeps_accepted_progress_across_interruption() {
+    let f = Fixture::inventory().await;
+    f.seed("INSERT INTO scan_requests(storage_root_id,scope,idle_timeout_seconds,status)
+            SELECT storage_root_id,'inventory',30,'admitted' FROM scan_sessions;
+            UPDATE scan_sessions SET request_id=1,status='running',terminal_at=NULL;
+            UPDATE tickets SET state='leased';
+            UPDATE leases SET state='held',release_reason=NULL,released_at=NULL;
+            INSERT INTO scan_request_attempts(request_id,attempt,session_id,ticket_id) VALUES(1,1,1,1);").await;
+    for state in [Status::Running, Status::Failed] {
+        if state == Status::Failed {
+            f.seed("UPDATE scan_sessions SET status='failed',terminal_at=started_at,terminal_reason='interrupted';
+                    UPDATE scan_requests SET status='failed',reason='interrupted'").await;
+        }
+        assert_eq!(f.read().await.unwrap().status, state);
+        f.seed("UPDATE scan_sessions SET next_sequence=0,batch_count=0,observation_count=0")
+            .await;
+        f.corrupt(1).await;
+        f.seed("UPDATE scan_sessions SET next_sequence=1,batch_count=1,observation_count=1")
+            .await;
+        assert_eq!(f.read().await.unwrap().observation_count, 1);
+        assert_eq!(f.linked(1).await.unwrap().unwrap().status, state);
+    }
 }
 
 #[tokio::test]

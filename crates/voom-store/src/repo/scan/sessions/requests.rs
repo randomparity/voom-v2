@@ -211,6 +211,7 @@ impl SqliteScanSessionRepo {
             || session.storage_root_id != request.storage_root_id
             || session.scope != request.scope
             || session.idle_timeout_seconds != request.idle_timeout_seconds
+            || (session.started_at.is_none() && session.observation_count != 0)
         {
             return Err(invalid());
         }
@@ -219,6 +220,9 @@ impl SqliteScanSessionRepo {
             .await?
             .ok_or_else(invalid)?;
         check_ticket(&ticket, &session)?;
+        // Check accepted counts even for interrupted walks. Full scans can
+        // have unpublished evidence and keep their own completion semantics.
+        let unpublished = validate_completion_ledger_in_tx(tx, &session).await?;
         let pin = Self::verification_pin_in_tx(tx, &session).await?;
         let inventory_lease = self.inventory_lease_in_tx(tx, &session).await?;
         match &session.scope {
@@ -233,10 +237,7 @@ impl SqliteScanSessionRepo {
                     || session.observation_count > 1
                     || (session.status == SessionStatus::Succeeded
                         && session.observation_count != 1)
-                    || (session.started_at.is_none() && session.observation_count != 0)
-                    || !validate_completion_ledger_in_tx(tx, &session)
-                        .await?
-                        .is_empty()
+                    || !unpublished.is_empty()
                 {
                     return Err(invalid());
                 }
