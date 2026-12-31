@@ -2,16 +2,16 @@
 //! proposed leases and dispatch decisions belong to the control plane.
 use sqlx::{Row, sqlite::SqliteRow};
 use voom_core::{
-    InventoryEntryId, InventoryGroup, LeaseId, OperationKind, ScanRequestId,
-    ScanRequestStatus as Status, ScanScope, ScanSessionId, ScanSessionStatus as SessionStatus,
-    ScanTerminalReason, StorageRootId, TicketId, VoomError,
+    InventoryEntryId, LeaseId, OperationKind, ScanRequestId, ScanRequestStatus as Status,
+    ScanScope, ScanSessionId, ScanSessionStatus as SessionStatus, ScanTerminalReason,
+    StorageRootId, TicketId, VoomError,
 };
 
 use super::{
     ScanSession, SqliteScanSessionRepo, StorePool, StoreTx, checked_u32, checked_u64, i64_from_u64,
-    inventory::decode_scope, optional_scan_session_id, optional_u64_column, string_column,
-    validate_completion_high_watermark_in_tx, validate_completion_ledger_in_tx,
-    validate_scan_session_integrity,
+    inventory::decode_scope, membership::HistoricalRevision, optional_scan_session_id,
+    optional_u64_column, string_column, validate_completion_high_watermark_in_tx,
+    validate_completion_ledger_in_tx, validate_scan_session_integrity,
 };
 use crate::repo::execution::{
     leases::{LeaseState, SqliteLeaseRepo},
@@ -39,12 +39,6 @@ pub struct ScanRequest {
     pub observation_count: u64,
     #[serde(skip)]
     pub idle_timeout_seconds: u32,
-}
-
-struct HistoricalRevision {
-    source: ScanSession,
-    group: InventoryGroup,
-    digest: [u8; 32],
 }
 
 fn database(e: sqlx::Error) -> VoomError {
@@ -165,7 +159,6 @@ impl SqliteScanSessionRepo {
             || source.scope != ScanScope::Inventory
             || request.waiting_for_session_id.is_some_and(|walk| walk < id)
             || (!provisional && source.status != SessionStatus::Succeeded)
-            || (count != 0 && self.inventory_lease_in_tx(tx, &source).await?.is_none())
         {
             return Err(invalid());
         }
@@ -175,13 +168,10 @@ impl SqliteScanSessionRepo {
         let ScanScope::Verify(path) = &request.scope else {
             return Err(invalid());
         };
-        let group = super::membership::historical_group_in_tx(tx, &source, path).await?;
-        let digest = super::group_digest(source.id, &group)?;
-        Ok(Some(HistoricalRevision {
-            source,
-            group,
-            digest,
-        }))
+        let revision = HistoricalRevision::read_in_tx(tx, source, path)
+            .await?
+            .ok_or_else(invalid)?;
+        Ok(Some(revision))
     }
 
     async fn check_dependency_in_tx(

@@ -17,15 +17,7 @@ impl SqliteScanSessionRepo {
         tx: &mut StoreTx<'_>,
         session: &ScanSession,
     ) -> Result<Option<LeaseId>, VoomError> {
-        let binding = sqlx::query(
-            "SELECT s.scoped_lease_id, l.id AS lease_id FROM scan_sessions s
-             LEFT JOIN leases l ON l.id=s.scoped_lease_id WHERE s.id=?",
-        )
-        .bind(i64_from_u64(session.id.0, "inventory session")?)
-        .fetch_one(tx.raw_conn())
-        .await
-        .map_err(|e| VoomError::database_context("inventory binding", e))?;
-        binding_id(&binding, &session.scope)
+        inventory_binding(tx, session).await
     }
 
     /// Bind once, in the transaction that starts the authorized inventory.
@@ -82,6 +74,21 @@ impl SqliteScanSessionRepo {
             .await
             .map_err(|e| VoomError::database_context("commit inventory group page", e))
     }
+}
+
+async fn inventory_binding(
+    tx: &mut StoreTx<'_>,
+    session: &ScanSession,
+) -> Result<Option<LeaseId>, VoomError> {
+    let binding = sqlx::query(
+        "SELECT s.scoped_lease_id, l.id AS lease_id FROM scan_sessions s
+             LEFT JOIN leases l ON l.id=s.scoped_lease_id WHERE s.id=?",
+    )
+    .bind(i64_from_u64(session.id.0, "inventory session")?)
+    .fetch_one(tx.raw_conn())
+    .await
+    .map_err(|e| VoomError::database_context("inventory binding", e))?;
+    binding_id(&binding, &session.scope)
 }
 
 fn binding_id(
@@ -694,6 +701,33 @@ pub fn group_digest(
     let encoded = serde_json::to_vec(&(revision, group))
         .map_err(|e| VoomError::database_context("encode verification membership", e))?;
     Ok(*blake3::hash(&encoded).as_bytes())
+}
+
+/// Original revision shared by linked request attempts and retained proof.
+/// The lease may have finished. Its binding must still exist.
+pub(super) struct HistoricalRevision {
+    pub(super) source: ScanSession,
+    pub(super) group: InventoryGroup,
+    pub(super) digest: [u8; 32],
+}
+
+impl HistoricalRevision {
+    pub(super) async fn read_in_tx(
+        tx: &mut StoreTx<'_>,
+        source: ScanSession,
+        path: &ProviderRelativeLocator,
+    ) -> Result<Option<Self>, VoomError> {
+        if inventory_binding(tx, &source).await?.is_none() {
+            return Ok(None);
+        }
+        let group = historical_group_in_tx(tx, &source, path).await?;
+        let digest = group_digest(source.id, &group)?;
+        Ok(Some(Self {
+            source,
+            group,
+            digest,
+        }))
+    }
 }
 
 // Historical reads check the selected sighting on its original revision.

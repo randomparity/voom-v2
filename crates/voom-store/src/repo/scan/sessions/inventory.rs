@@ -167,6 +167,30 @@ fn invalid_publication() -> VoomError {
     VoomError::database("inventory verification contradicts its publication history")
 }
 
+// Serde also accepts positional structs. SQLite's sidecar and retirement
+// lookups need named fields on the evidence and on every sidecar.
+const PROOF_SHAPE: &str = "json_type(d.evidence_json) IS NOT 'object' OR EXISTS (
+    SELECT 1 FROM json_each(d.evidence_json,'$.sidecars') s WHERE s.type <> 'object'
+) AS invalid_proof_shape";
+
+fn validate_proof_shape(row: &sqlx::sqlite::SqliteRow) -> Result<(), VoomError> {
+    if checked_u64(row, "invalid_proof_shape")? != 0 {
+        return Err(VoomError::database("invalid inventory direct proof shape"));
+    }
+    Ok(())
+}
+
+fn validate_sidecar_metadata(proof: &voom_core::ScanObservationEvidence) -> Result<(), VoomError> {
+    for sidecar in &proof.sidecars {
+        ProviderRelativeLocator::parse_database(
+            "scan_observations.evidence_json sidecar",
+            &sidecar.provider_relative_locator,
+        )?;
+        i64_from_u64(sidecar.size_bytes, "published sidecar size")?;
+    }
+    Ok(())
+}
+
 /// A processed full batch can contain a protected replacement. Conversely,
 /// a valid full publication may differ from its earlier discovery metadata.
 async fn validate_publication(
@@ -189,15 +213,15 @@ async fn validate_publication(
     }
     let latest = ScanSessionId(checked_u64(row, "last_session_id")?);
     let path = string_column(row, "provider_relative_locator")?;
-    let sql = proof_sql(
-        "SELECT o.*,o.scan_session_id AS incoming_ordinal,
+    let sql = proof_sql(&format!(
+        "SELECT d.*,d.scan_session_id AS incoming_ordinal,{PROOF_SHAPE},
          l.id AS live_id,l.epoch AS live_epoch,v.size_bytes AS live_size,v.content_hash AS live_hash
-         FROM scan_observations o
+         FROM scan_observations d
          LEFT JOIN file_locations l ON l.storage_root_id=?3 AND l.address_state='rooted'
            AND l.provider_relative_locator=?1 AND l.retired_at IS NULL
          LEFT JOIN file_versions v ON v.id=l.file_version_id
-         WHERE o.provider_relative_locator=?1 AND o.scan_session_id=?2",
-    );
+         WHERE d.provider_relative_locator=?1 AND d.scan_session_id=?2",
+    ));
     let source = sqlx::query(&sql)
         .bind(&path)
         .bind(i64_from_u64(id.0, "publication")?)
@@ -226,6 +250,10 @@ async fn validate_publication(
         id == latest,
         verified_at,
     )?;
+    if verified_at.is_some() {
+        validate_proof_shape(&source)?;
+        validate_sidecar_metadata(observed.evidence.as_ref().ok_or_else(invalid_publication)?)?;
+    }
     let publication = established_publication(&source, &session, &observed)?;
     let selected = matches!(session.scope, ScanScope::Verify(_));
     if selected {
@@ -298,14 +326,14 @@ async fn validate_selected_proof(
     {
         return Err(invalid_publication());
     }
-    let group = super::membership::historical_group_in_tx(
+    let pinned = super::membership::HistoricalRevision::read_in_tx(
         tx,
-        &revision,
+        revision,
         &observed.provider_relative_locator,
     )
-    .await?;
-    if !super::membership::matches_inventory(observed, &group)
-        || super::membership::group_digest(revision.id, &group)? != pin.digest
+    .await?
+    .ok_or_else(invalid_publication)?;
+    if !super::membership::matches_inventory(observed, &pinned.group) || pinned.digest != pin.digest
     {
         return Err(invalid_publication());
     }
@@ -1086,18 +1114,14 @@ async fn direct_evidence(
     }
     // Load the selected rows as a page. A NULL proof is valid on a full
     // scan, but cannot stand in for a verification of the selected path.
-    let sql = proof_sql(
-        "SELECT d.*, i.id AS incoming_ordinal,
-                json_type(d.evidence_json) IS NOT 'object' OR EXISTS (
-                    SELECT 1 FROM json_each(d.evidence_json,'$.sidecars') s
-                    WHERE s.type <> 'object'
-                ) AS invalid_proof_shape,
+    let sql = proof_sql(&format!(
+        "SELECT d.*, i.id AS incoming_ordinal, {PROOF_SHAPE},
                 EXISTS (SELECT 1 FROM inventory_groups WHERE session_id=d.scan_session_id) AS has_groups
          FROM json_each(?) k
          CROSS JOIN inventory_entries i ON i.id=json_extract(k.value,'$[0]')
          CROSS JOIN scan_observations d ON d.scan_session_id=json_extract(k.value,'$[1]')
             AND d.provider_relative_locator=i.provider_relative_locator",
-    );
+    ));
     let direct = sqlx::query(&sql)
         .bind(super::serialize_json(&keys, "inventory direct sources")?)
         .fetch_all(tx.raw_conn())
@@ -1125,11 +1149,7 @@ async fn direct_evidence(
             return Err(VoomError::database("invalid inventory direct observation"));
         }
         if let Some(proof) = observed.evidence {
-            // Positional structs decode in Serde but hide named fields
-            // from SQLite's sidecar and retirement queries.
-            if checked_u64(&row, "invalid_proof_shape")? != 0 {
-                return Err(VoomError::database("invalid inventory direct proof shape"));
-            }
+            validate_proof_shape(&row)?;
             validate_evidence_metadata(&proof).map_err(|_| {
                 VoomError::database(format!(
                     "invalid direct proof metadata in session {}",
@@ -1506,13 +1526,7 @@ impl History {
                         VoomError::database_context("scan_observations.evidence_json", e)
                     })?;
                     validate_evidence_metadata(&evidence)?;
-                    for sidecar in &evidence.sidecars {
-                        ProviderRelativeLocator::parse_database(
-                            "scan_observations.evidence_json sidecar",
-                            &sidecar.provider_relative_locator,
-                        )?;
-                        i64_from_u64(sidecar.size_bytes, "published sidecar size")?;
-                    }
+                    validate_sidecar_metadata(&evidence)?;
                     let entries: Vec<(InventoryEntryId, String)> =
                         serde_json::from_str(&string_column(row, "entries")?).map_err(|e| {
                             VoomError::database_context("inventory sidecar entries", e)

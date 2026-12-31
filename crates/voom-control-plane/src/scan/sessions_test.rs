@@ -5022,30 +5022,98 @@ mod batch_publication {
         reject_bad_proof(&f).await;
     }
 
+    async fn verify_keyed_group(f: &Fixture) -> ScanSessionId {
+        let cp = &f.cp;
+        let (id, lease) = select_group(f).await;
+        cp.accept_scan_observation_batch(batch_of(
+            f,
+            id,
+            0,
+            "one",
+            vec![with_sidecar(
+                keyed("a.mkv", 'a', Some("film")),
+                "a.srt",
+                '5',
+            )],
+        ))
+        .await
+        .unwrap();
+        cp.complete_scan_session(complete_input(f, id, "done", Some(0), 1))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_retained_pin_requires_its_original_inventory_lease() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let source = publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        verify_keyed_group(&f).await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let first =
+            voom_core::ScanRequestId(u64::try_from(request_state(&f, entry).await.0).unwrap());
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        let other = cp.inventory_page(f.root_id, Some(entry), 1).await.unwrap()[0].id;
+        cp.request_inventory_verification(other, 30).await.unwrap();
+        let ScanRunOutcome::Queued(refresh) =
+            cp.request_inventory_verification(entry, 30).await.unwrap()
+        else {
+            panic!("refresh must wait")
+        };
+        cp.cancel_scan_request(refresh.request_id).await.unwrap();
+
+        // The latest request checks a newer revision. Retained evidence still
+        // depends on the revision pinned by the first request.
+        let cancelled = cp
+            .inventory_listing(f.root_id, None, 1, None, Some("cancelled"))
+            .await
+            .unwrap();
+        assert_eq!(cancelled[0].entry.id, entry);
+        assert!(cancelled[0].entry.verified_at.is_some());
+        assert!(cp.scan_request(first).await.is_ok());
+        sqlx::query("UPDATE scan_sessions SET scoped_lease_id=NULL WHERE id=?")
+            .bind(i64::try_from(source.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert!(matches!(
+            cp.scan_request(first).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_retained_full_proof_requires_named_valid_sidecars() {
+        for damage in [
+            "UPDATE scan_observations SET evidence_json=json_array(
+                json_extract(evidence_json,'$.content_hash'),1,
+                json_extract(evidence_json,'$.modified_at'),NULL,
+                json_extract(evidence_json,'$.sidecars'),json('{}'),NULL)",
+            "UPDATE scan_observations SET evidence_json=json_set(evidence_json,
+                '$.sidecars[0]',json_array('a.srt','external_subtitle',lower(hex(zeroblob(32))),1))",
+            "UPDATE scan_observations SET evidence_json=json_set(evidence_json,
+                '$.sidecars[0].provider_relative_locator','../other.srt')",
+            "UPDATE scan_observations SET evidence_json=json_set(evidence_json,
+                '$.sidecars[0].size_bytes',json('9223372036854775808'))",
+        ] {
+            let f=fixture().await;
+            whole_scan(&f,vec![with_sidecar(seen("a.mkv",'a',Some("movie")),"a.srt",'5')]).await;
+            assert_eq!(f.cp.inventory_coverage(f.root_id).await.unwrap().verified,1);
+            sqlx::query(damage).execute(f.cp.pool_for_test()).await.unwrap();
+            reject_bad_proof(&f).await;
+        }
+    }
+
     #[tokio::test]
     async fn inventory_projection_detects_lost_selected_and_inherited_publications() {
         for inherited in [false, true] {
             let f = fixture().await;
             let cp = &f.cp;
             publish_inventory(&f, &["a"], vec![keyed_group()]).await;
-            let (id, lease) = select_group(&f).await;
-            cp.accept_scan_observation_batch(batch_of(
-                &f,
-                id,
-                0,
-                "one",
-                vec![with_sidecar(
-                    keyed("a.mkv", 'a', Some("film")),
-                    "a.srt",
-                    '5',
-                )],
-            ))
-            .await
-            .unwrap();
-            cp.complete_scan_session(complete_input(&f, id, "done", Some(0), 1))
-                .await
-                .unwrap();
-            cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+            let id = verify_keyed_group(&f).await;
             if inherited {
                 publish_inventory(&f, &["a"], vec![keyed_group()]).await;
             }
@@ -5170,24 +5238,7 @@ mod batch_publication {
         let f = fixture().await;
         let cp = &f.cp;
         publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
-        let (id, lease) = select_group(&f).await;
-        cp.accept_scan_observation_batch(batch_of(
-            &f,
-            id,
-            0,
-            "one",
-            vec![with_sidecar(
-                keyed("a.mkv", 'a', Some("film")),
-                "a.srt",
-                '5',
-            )],
-        ))
-        .await
-        .unwrap();
-        cp.complete_scan_session(complete_input(&f, id, "done", Some(0), 1))
-            .await
-            .unwrap();
-        cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+        verify_keyed_group(&f).await;
         f.clock.advance(Duration::seconds(5));
         cp.remote_recover(cp.clock().now()).await.unwrap();
         assert_eq!(
