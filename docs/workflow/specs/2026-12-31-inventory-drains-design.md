@@ -83,7 +83,7 @@ prefix even if several windows elapsed at equal capacity. Clear the search
 on increased capacity, a traversal, an upgrade from background, admission
 (including a retry), or a complete search with no fit. End a search with
 exactly 32 inspections using the following tick to check for more. While
-a search is unfinished, defer appending the next bulk page so it cannot
+a fourth-slot search is unfinished, defer appending the next bulk page so it cannot
 perpetually fill the inspection batch ahead of the other priority.
 A page already exhausted with no continuation cannot delay the next page.
 Candidate exhaustion leaves priority unchanged for the next pass.
