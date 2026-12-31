@@ -9,8 +9,11 @@ use crate::cli::InventoryCommand;
 use crate::commands::common::emit_voom_error;
 use crate::envelope::emit_ok_page;
 use serde::Serialize;
-use voom_control_plane::scan::{RootScanBlocked, ScanRunOutcome};
-use voom_core::{ErrorCode, InventoryEntryId, StorageRootId};
+use voom_control_plane::scan::{RootScanBlocked, ScanRequest, ScanRunOutcome};
+use voom_core::{
+    ErrorCode, InventoryEntryId, ScanRequestId, ScanRequestStatus as Status, ScanScope,
+    StorageRootId, VoomError,
+};
 
 use crate::commands::common::open_control_plane;
 use crate::commands::scan_session::RETAINED_SCAN_WARNING;
@@ -23,6 +26,8 @@ const DEFAULT_IDLE_TIMEOUT_SECONDS: u32 = 600;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// How long after its deadline a session may still end.
 const PUBLICATION_GRACE: Duration = Duration::from_mins(1);
+const RETAINED_INVENTORY_WARNING: &str =
+    "Accepted sightings remain visible. No absence was inferred.";
 
 /// The request outcome: the durable session and its ready ticket.
 #[derive(Debug, Serialize)]
@@ -70,6 +75,8 @@ pub async fn inventory(
     let label = match command {
         InventoryCommand::List { .. } => "inventory list",
         InventoryCommand::Verify { .. } => "inventory verify",
+        InventoryCommand::Status { .. } => "inventory status",
+        InventoryCommand::Cancel { .. } => "inventory cancel",
     };
     let cp = match open_control_plane(label, database_url, &local).await? {
         Ok(cp) => cp,
@@ -101,14 +108,24 @@ pub async fn inventory(
                 Err(e) => emit_voom_error(label, &e, local),
             }
         }
+        InventoryCommand::Status { request_id } | InventoryCommand::Cancel { request_id } => {
+            let id = ScanRequestId(request_id);
+            let cancel = matches!(command, InventoryCommand::Cancel { .. });
+            inventory_request(&cp, id, cancel, label, local).await
+        }
         InventoryCommand::Verify { id } => {
             match cp
                 .request_inventory_verification(InventoryEntryId(id), DEFAULT_IDLE_TIMEOUT_SECONDS)
                 .await
             {
+                Ok(ScanRunOutcome::Queued(request)) => {
+                    emit_ok(label, request, Some(local), Vec::new()).map(|()| 0)
+                }
                 Ok(ScanRunOutcome::Requested(r)) => emit_ok(
                     label,
                     serde_json::json!({
+                        "request_id":r.request_id,
+                        "status":r.status,
                         "scan_session_id":r.scan_session_id,
                         "ticket_id":r.ticket_id,
                         "membership_session_id":r.membership_session_id,
@@ -135,6 +152,54 @@ pub async fn inventory(
     }
 }
 
+async fn inventory_request(
+    cp: &voom_control_plane::ControlPlane,
+    id: ScanRequestId,
+    cancel: bool,
+    label: &'static str,
+    local: Local,
+) -> io::Result<i32> {
+    let result = if cancel {
+        cp.cancel_scan_request(id).await
+    } else {
+        cp.scan_request(id).await
+    };
+    match result {
+        Ok(request) => {
+            emit_ok(label, &request, Some(local), request_warnings(&request)).map(|()| 0)
+        }
+        // Cancellation may have committed a stale outcome before
+        // reporting conflict. Show the same evidence as status.
+        Err(e @ VoomError::Conflict(_)) if cancel => {
+            let request = match cp.scan_request(id).await {
+                Ok(request) => request,
+                Err(read_error) => return emit_voom_error(label, &read_error, local),
+            };
+            emit_err_with_data_and_warnings(
+                label,
+                &request,
+                e.code(),
+                e.to_string(),
+                None,
+                Some(local),
+                request_warnings(&request),
+            )?;
+            Ok(2)
+        }
+        Err(e) => emit_voom_error(label, &e, local),
+    }
+}
+
+fn request_warnings(request: &ScanRequest) -> Vec<String> {
+    match (request.status, request.scan_session_id) {
+        (Status::Failed | Status::Cancelled, Some(_)) => match request.scope {
+            ScanScope::Inventory => vec![RETAINED_INVENTORY_WARNING.to_owned()],
+            _ => vec![RETAINED_SCAN_WARNING.to_owned()],
+        },
+        _ => Vec::new(),
+    }
+}
+
 pub async fn run(
     database_url: &str,
     local: Local,
@@ -155,6 +220,12 @@ pub async fn run(
             .await
     };
     match outcome {
+        Ok(ScanRunOutcome::Queued(request)) => {
+            if no_wait {
+                return emit_ok("scan", request, Some(local), Vec::new()).map(|()| 0);
+            }
+            wait_for_admission(&cp, local, request.request_id).await
+        }
         Ok(ScanRunOutcome::Requested(requested)) => {
             if no_wait {
                 return emit_ok(
@@ -203,6 +274,39 @@ pub async fn run(
     }
 }
 
+async fn wait_for_admission(
+    cp: &voom_control_plane::ControlPlane,
+    local: Local,
+    id: ScanRequestId,
+) -> io::Result<i32> {
+    loop {
+        let request = match cp.scan_request(id).await {
+            Ok(request) => request,
+            Err(e) => return emit_voom_error("scan", &e, local),
+        };
+        if let Some(session) = request.scan_session_id {
+            return wait_for_terminal(cp, local, session.0).await;
+        }
+        if request.status != Status::Waiting {
+            let message = format!(
+                "scan request {id} ended before admission ({})",
+                request.status.as_str()
+            );
+            emit_err_with_data_and_warnings(
+                "scan",
+                request,
+                ErrorCode::Blocked.as_str(),
+                message,
+                None,
+                Some(local),
+                Vec::new(),
+            )?;
+            return Ok(2);
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
 /// Poll the session until it reaches a terminal state, or until its deadline
 /// has passed by a publication grace window. Work on the scan moves the deadline.
 async fn wait_for_terminal(
@@ -240,10 +344,7 @@ async fn wait_for_terminal(
                             detail.to_owned(),
                             None,
                             Some(local),
-                            vec![
-                                "Accepted sightings remain visible. No absence was inferred."
-                                    .to_owned(),
-                            ],
+                            vec![RETAINED_INVENTORY_WARNING.to_owned()],
                         )
                         .map(|()| 2);
                     }

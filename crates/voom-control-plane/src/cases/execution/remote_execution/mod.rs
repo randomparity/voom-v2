@@ -9,8 +9,6 @@ use voom_core::{
     NodeIncarnationId, NodeIncarnationStatus, OperationKind, ScanSessionId, TicketId, VoomError,
     WorkerId, WorkerReadiness, owner_access_evidence::OwnerAccessEvidence,
 };
-use voom_events::payload::ScanSessionLifecyclePayload;
-use voom_events::{Event, SubjectType};
 use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::RemoteMutationReplay;
 use voom_store::repo::scan::sessions::ScanSession;
@@ -18,7 +16,7 @@ use voom_store::repo::scan::sessions::ScanSession;
 use crate::ControlPlane;
 use voom_worker_protocol::{ScorerDescription, VideoAcceleratorDescriptor};
 
-use super::{append_event, commit_tx};
+use super::commit_tx;
 
 mod acquire;
 mod activation;
@@ -389,19 +387,7 @@ async fn append_scan_stale_events_in_tx(
     now: OffsetDateTime,
 ) -> Result<(), VoomError> {
     for session in sessions {
-        append_event(
-            &control_plane.events(),
-            tx,
-            SubjectType::ScanSession,
-            Some(session.id.0),
-            now,
-            Event::ScanSessionStale(ScanSessionLifecyclePayload {
-                scan_session_id: session.id,
-                storage_root_id: session.storage_root_id,
-                status: session.status,
-            }),
-        )
-        .await?;
+        crate::scan::sessions::append_lifecycle_event(control_plane, tx, session, now).await?;
     }
     Ok(())
 }

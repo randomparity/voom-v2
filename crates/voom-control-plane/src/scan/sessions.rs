@@ -170,6 +170,17 @@ impl ControlPlane {
             commit_tx(tx).await?;
             return Err(error);
         }
+        if self
+            .scan_session_repo()
+            .next_request_in_tx(&mut tx, storage_root_id)
+            .await?
+            .is_some_and(|request| request.entry_id.is_none())
+        {
+            commit_tx(tx).await?;
+            return Err(VoomError::Conflict(format!(
+                "scan already queued for root {storage_root_id}"
+            )));
+        }
         let owner_node_id = effective.root.owner_node_id.ok_or_else(|| {
             VoomError::database(format!(
                 "available storage root {storage_root_id} has no owner"
@@ -441,6 +452,8 @@ impl ControlPlane {
             )
             .await?;
         append_lifecycle_event(self, &mut tx, &failed, now).await?;
+        self.finish_scan_request_in_tx(&mut tx, &failed, now, None)
+            .await?;
         let outcome = terminal_outcome(&failed)?;
         self.complete_scan_ok_in_tx(&mut tx, &replay_identity, &outcome)
             .await?;
@@ -606,9 +619,24 @@ impl ControlPlane {
     ) -> Result<ScanSession, VoomError> {
         let mut tx = begin_read_then_write(&self.pool, "sessions: cancel_scan_session").await?;
         let now = self.clock().now();
+        let (session, conflict) = self
+            .cancel_scan_session_in_tx(&mut tx, id, reason, now)
+            .await?;
+        commit_tx(tx).await?;
+        conflict.map_or(Ok(session), Err)
+    }
+
+    // The stale transition must commit before either selector reports a conflict.
+    pub(super) async fn cancel_scan_session_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        id: ScanSessionId,
+        reason: ScanTerminalReason,
+        now: OffsetDateTime,
+    ) -> Result<(ScanSession, Option<VoomError>), VoomError> {
         let session = self
             .scan_session_repo()
-            .get_in_tx(&mut tx, id)
+            .get_in_tx(tx, id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("scan session {id} not found")))?;
         if !is_active_status(session.status) {
@@ -618,27 +646,39 @@ impl ControlPlane {
             )));
         }
         let fence_error = self
-            .stale_fence_error_in_tx(&mut tx, &session, session.owner_incarnation_id, now)
+            .stale_fence_error_in_tx(tx, &session, session.owner_incarnation_id, now)
             .await?;
         let fence_error = match fence_error {
             Some(error) => Some(error),
-            None => {
-                self.cancel_incarnation_fence_in_tx(&mut tx, &session)
-                    .await?
-            }
+            None => self.cancel_incarnation_fence_in_tx(tx, &session).await?,
         };
         if let Some(error) = fence_error {
-            let stale = self.stale_scan_in_tx(&mut tx, &session, now).await?;
-            commit_tx(tx).await?;
-            return Err(error_with_stale_context(error, stale.id));
+            let repo = self.scan_session_repo();
+            let request = repo.request_for_session_in_tx(tx, id).await?;
+            let stale = self.stale_scan_in_tx(tx, &session, now).await?;
+            // Expiry normally permits another attempt. The operator's stop
+            // must retire that intent before recovery can see it.
+            if let Some(request) = request
+                && repo.request_in_tx(tx, request.request_id).await?.status
+                    == voom_core::ScanRequestStatus::Retry
+            {
+                self.change_request_in_tx(
+                    tx,
+                    request.request_id,
+                    voom_core::ScanRequestStatus::Cancelled,
+                    Some(reason.as_str()),
+                    now,
+                )
+                .await?;
+            }
+            return Ok((stale, Some(error_with_stale_context(error, id))));
         }
         let cancelled = self
             .scan_session_repo()
-            .terminalize_in_tx(&mut tx, id, ScanSessionStatus::Cancelled, reason, now)
+            .terminalize_in_tx(tx, id, ScanSessionStatus::Cancelled, reason, now)
             .await?;
-        append_lifecycle_event(self, &mut tx, &cancelled, now).await?;
-        commit_tx(tx).await?;
-        Ok(cancelled)
+        append_lifecycle_event(self, tx, &cancelled, now).await?;
+        Ok((cancelled, None))
     }
 
     pub async fn scan_session(&self, id: ScanSessionId) -> Result<ScanSession, VoomError> {
@@ -767,6 +807,8 @@ impl ControlPlane {
         };
         let outcome = completion_outcome(&completion)?;
         append_completion_event(self, &mut tx, &outcome, session.storage_root_id, now).await?;
+        self.finish_scan_request_in_tx(&mut tx, &completion.session, now, None)
+            .await?;
         self.complete_scan_ok_in_tx(&mut tx, &replay, &outcome)
             .await?;
         commit_tx(tx).await?;
@@ -1329,12 +1371,20 @@ fn completion_outcome(
     })
 }
 
-pub(super) async fn append_lifecycle_event(
+pub(crate) async fn append_lifecycle_event(
     control_plane: &ControlPlane,
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
     now: OffsetDateTime,
 ) -> Result<(), VoomError> {
+    if session.status == ScanSessionStatus::Requested
+        && !matches!(session.scope, ScanScope::Verify(_))
+    {
+        control_plane
+            .scan_session_repo()
+            .wait_for_walk_in_tx(tx, session)
+            .await?;
+    }
     let payload = ScanSessionLifecyclePayload {
         scan_session_id: session.id,
         storage_root_id: session.storage_root_id,
@@ -1360,7 +1410,16 @@ pub(super) async fn append_lifecycle_event(
         now,
         event,
     )
-    .await
+    .await?;
+    if matches!(
+        session.status,
+        ScanSessionStatus::Cancelled | ScanSessionStatus::Stale
+    ) {
+        control_plane
+            .finish_scan_request_in_tx(tx, session, now, None)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn append_batch_event(

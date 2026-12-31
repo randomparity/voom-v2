@@ -228,6 +228,20 @@ impl ControlPlane {
             .fail_ready_before_lease_in_tx(tx, ticket.id, ticket.attempt, next_attempt, now)
             .await?;
         let issue_id = self
+            .record_pre_lease_failure_in_tx(tx, &failed, reason, class, now)
+            .await?;
+        Ok((failed, issue_id))
+    }
+
+    pub(crate) async fn record_pre_lease_failure_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        failed: &Ticket,
+        reason: &str,
+        class: FailureClass,
+        now: OffsetDateTime,
+    ) -> Result<IssueId, VoomError> {
+        let issue_id = self
             .open_terminal_failure_issue_in_tx(tx, failed.id, None, class, reason, now)
             .await?;
         append_event(
@@ -246,7 +260,7 @@ impl ControlPlane {
             }),
         )
         .await?;
-        Ok((failed, issue_id))
+        Ok(issue_id)
     }
 }
 

@@ -1,26 +1,26 @@
-//! Read committed request histories (ADR 0192). Live root eligibility,
+//! Persist intent and validate committed request histories (ADR 0192). Live root eligibility,
 //! proposed leases and dispatch decisions belong to the control plane.
 use sqlx::{Row, sqlite::SqliteRow};
 use voom_core::{
-    InventoryEntryId, InventoryGroup, OperationKind, ScanRequestId, ScanRequestStatus as Status,
-    ScanScope, ScanSessionId, ScanSessionStatus as SessionStatus, ScanTerminalReason,
-    StorageRootId, TicketId, VoomError,
+    InventoryEntryId, InventoryGroup, LeaseId, OperationKind, ScanRequestId,
+    ScanRequestStatus as Status, ScanScope, ScanSessionId, ScanSessionStatus as SessionStatus,
+    ScanTerminalReason, StorageRootId, TicketId, VoomError,
 };
 
 use super::{
-    ScanSession, SqliteScanSessionRepo, StorePool, StoreTx, checked_u32, checked_u64,
+    ScanSession, SqliteScanSessionRepo, StorePool, StoreTx, checked_u32, checked_u64, i64_from_u64,
     inventory::decode_scope, optional_scan_session_id, optional_u64_column, string_column,
     validate_completion_high_watermark_in_tx, validate_completion_ledger_in_tx,
     validate_scan_session_integrity,
 };
 use crate::repo::execution::{
-    leases::SqliteLeaseRepo,
+    leases::{LeaseState, SqliteLeaseRepo},
     tickets::{SqliteTicketRepo, Ticket, TicketState},
 };
 
 /// Request plus the latest attempt. A retry retains its interrupted attempt
 /// until admission links a new one. Both attempts are checked on every read.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ScanRequest {
     pub request_id: ScanRequestId,
     pub storage_root_id: StorageRootId,
@@ -35,6 +35,7 @@ pub struct ScanRequest {
     pub ticket_id: Option<TicketId>,
     pub membership_session_id: Option<ScanSessionId>,
     pub observation_count: u64,
+    #[serde(skip)]
     pub idle_timeout_seconds: u32,
 }
 
@@ -251,6 +252,8 @@ impl SqliteScanSessionRepo {
             validate_completion_ledger_in_tx(tx, &session, revision.map(|r| &r.group)).await?;
         let pin = Self::verification_pin_in_tx(tx, &session).await?;
         let inventory_lease = self.inventory_lease_in_tx(tx, &session).await?;
+        let bound = pin.as_ref().and_then(|p| p.lease_id).or(inventory_lease);
+        Self::held_scan_lease_in_tx(tx, &ticket, bound).await?;
         match &session.scope {
             ScanScope::Verify(_) => {
                 let HistoricalRevision { source, digest, .. } = revision.ok_or_else(invalid)?;
@@ -303,8 +306,8 @@ impl SqliteScanSessionRepo {
     }
 }
 
-// Compare the immutable identity fields emitted by scan/run.rs. The
-// control plane owns validation of the full workflow and access policy.
+// Check the scan identity and single-dispatch budget before any increment.
+// The control plane owns validation of the full workflow and access policy.
 fn check_ticket(ticket: &Ticket, session: &ScanSession) -> Result<(), VoomError> {
     let payload = &ticket.payload;
     let rendered = &payload["rendered_payload"];
@@ -312,6 +315,9 @@ fn check_ticket(ticket: &Ticket, session: &ScanSession) -> Result<(), VoomError>
     if ticket.kind.as_str() != "synthetic.workflow.operation.scan_library"
         || ticket.job_id.is_some()
         || ticket.max_attempts != 1
+        || ticket.attempt > ticket.max_attempts
+        || (ticket.state == TicketState::Ready && ticket.attempt != 0)
+        || (ticket.state == TicketState::Leased && ticket.attempt != 1)
         || ticket.state == TicketState::Pending
         || session.owner_node_id.0 == 0
         || payload["workflow_id"] != "scan-run"
@@ -451,4 +457,352 @@ fn validate_outcome(
         retryable
     };
     if valid { Ok(()) } else { Err(invalid()) }
+}
+
+/// The active link used within a transition. A terminal change must be
+/// followed by a checked request read before committing the transaction.
+#[derive(Debug)]
+pub struct AdmittedScanAttempt {
+    pub request_id: ScanRequestId,
+    pub number: u32,
+    pub ticket: Ticket,
+    pub held_lease: Option<LeaseId>,
+}
+
+impl AdmittedScanAttempt {
+    /// Retire a checked, never-dispatched attempt under its original writer
+    /// reservation. A local stop can precede dispatch eligibility after a
+    /// backward clock adjustment.
+    pub async fn retire_ready_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        now: time::OffsetDateTime,
+    ) -> Result<Ticket, VoomError> {
+        if self.ticket.state != TicketState::Ready || self.held_lease.is_some() {
+            return Err(invalid());
+        }
+        SqliteTicketRepo::write_ready_failure_in_tx(tx, self.ticket.id, 0, 1, &super::iso8601(now)?)
+            .await
+    }
+}
+
+impl SqliteScanSessionRepo {
+    /// Check linkage without rescanning a traversal's observation ledger
+    /// on every batch. The session may have just reached its terminal state,
+    /// while the request must still name this attempt as admitted.
+    pub async fn admitted_attempt_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        session: &ScanSession,
+    ) -> Result<Option<AdmittedScanAttempt>, VoomError> {
+        let row = sqlx::query(
+            "SELECT s.request_id, s.scoped_lease_id, a.request_id AS parent,
+                a.attempt, a.ticket_id, a.failed_by_routing,
+                r.*, i.provider_relative_locator AS target_locator, i.storage_root_id AS entry_root,
+                root.id AS linked_root,
+                (SELECT count(*) FROM scan_sessions WHERE request_id=r.id) AS linked_sessions,
+                (SELECT count(*) FROM scan_request_attempts WHERE request_id=r.id) AS attempts
+             FROM scan_sessions s LEFT JOIN scan_request_attempts a ON a.session_id=s.id
+             LEFT JOIN scan_requests r ON r.id=a.request_id
+             LEFT JOIN inventory_entries i ON i.id=r.entry_id
+             LEFT JOIN library_roots root ON root.id=r.storage_root_id WHERE s.id=?",
+        )
+        .bind(i64_from_u64(session.id.0, "request session")?)
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(database)?;
+        let id = optional_u64_column(&row, "request_id")?.map(ScanRequestId);
+        if id != optional_u64_column(&row, "parent")?.map(ScanRequestId) {
+            return Err(invalid());
+        }
+        let Some(request_id) = id else {
+            return Ok(None);
+        };
+        let request = decode_request(&row)?;
+        let number = checked_u32(&row, "attempt")?;
+        validate_count(&request, number)?;
+        let inventory_lease = optional_u64_column(&row, "scoped_lease_id")?.map(LeaseId);
+        // A broken inventory binding must not consume a start or batch replay key.
+        if inventory_lease.is_some()
+            != (session.scope == ScanScope::Inventory && session.started_at.is_some())
+        {
+            return Err(invalid());
+        }
+        if request.status != Status::Admitted
+            || request.request_id != request_id
+            || checked_u32(&row, "failed_by_routing")? != 0
+            || checked_u32(&row, "linked_sessions")? != number
+            || checked_u32(&row, "attempts")? != number
+            || request.storage_root_id != session.storage_root_id
+            || request.scope != session.scope
+            || request.idle_timeout_seconds != session.idle_timeout_seconds
+        {
+            return Err(invalid());
+        }
+        let ticket = SqliteTicketRepo::new(StorePool::wrap(&self.pool))
+            .get_in_tx(tx, TicketId(checked_u64(&row, "ticket_id")?))
+            .await?
+            .ok_or_else(invalid)?;
+        check_ticket(&ticket, session)?;
+        let bound = if matches!(session.scope, ScanScope::Verify(_)) {
+            Self::verification_pin_in_tx(tx, session)
+                .await?
+                .ok_or_else(invalid)?
+                .lease_id
+        } else {
+            inventory_lease
+        };
+        let held_lease = Self::held_scan_lease_in_tx(tx, &ticket, bound).await?;
+        Ok(Some(AdmittedScanAttempt {
+            request_id,
+            number,
+            ticket,
+            held_lease,
+        }))
+    }
+
+    pub async fn record_routing_failure_in_tx(
+        tx: &mut StoreTx<'_>,
+        session: ScanSessionId,
+        ticket: TicketId,
+    ) -> Result<(), VoomError> {
+        let changed = sqlx::query(
+            "UPDATE scan_request_attempts SET failed_by_routing=1
+             WHERE session_id=? AND ticket_id=? AND failed_by_routing=0",
+        )
+        .bind(i64_from_u64(session.0, "failed session")?)
+        .bind(i64_from_u64(ticket.0, "failed routing ticket")?)
+        .execute(tx.raw_conn())
+        .await
+        .map_err(database)?
+        .rows_affected();
+        if changed != 1 {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NewScanRequest {
+    pub root: StorageRootId,
+    pub scope: ScanScope,
+    pub entry: Option<InventoryEntryId>,
+    pub revision: Option<ScanSessionId>,
+    pub walk: Option<ScanSessionId>,
+    pub idle: u32,
+}
+fn optional(id: Option<ScanSessionId>) -> Result<Option<i64>, VoomError> {
+    id.map(|v| i64_from_u64(v.0, "scan request session"))
+        .transpose()
+}
+
+impl SqliteScanSessionRepo {
+    /// Caller holds the writer reservation through admission. Return whether
+    /// a new request was inserted, so a duplicate emits no second fact.
+    pub async fn enqueue_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        input: &NewScanRequest,
+    ) -> Result<(ScanRequest, bool), VoomError> {
+        let root = i64_from_u64(input.root.0, "scan request root")?;
+        let entry = input
+            .entry
+            .map(|id| i64_from_u64(id.0, "scan request entry"))
+            .transpose()?;
+        let revision = optional(input.revision)?;
+        let walk = optional(input.walk)?;
+        if let Some(entry) = entry {
+            let existing: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM scan_requests WHERE storage_root_id=? AND entry_id=?
+                 AND scope='verify' AND coalesce(revision_id,walk_id)=?
+                 AND status IN ('waiting','retry','admitted')",
+            )
+            .bind(root)
+            .bind(entry)
+            .bind(revision.or(walk))
+            .fetch_optional(tx.raw_conn())
+            .await
+            .map_err(database)?;
+            if let Some(id) = existing {
+                let id = ScanRequestId(super::u64_from_i64(id, "scan request id")?);
+                return Ok((self.request_in_tx(tx, id).await?, false));
+            }
+        }
+        let id = sqlx::query(
+            "INSERT INTO scan_requests(storage_root_id,scope,entry_id,revision_id,
+             walk_id,idle_timeout_seconds,status) VALUES(?,?,?,?,?,?,'waiting') RETURNING id",
+        )
+        .bind(root)
+        .bind(input.scope.as_str())
+        .bind(entry)
+        .bind(revision)
+        .bind(walk)
+        .bind(input.idle)
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(database)?;
+        Ok((
+            self.request_in_tx(tx, ScanRequestId(checked_u64(&id, "id")?))
+                .await?,
+            true,
+        ))
+    }
+
+    pub async fn request_heads_in_tx(
+        tx: &mut StoreTx<'_>,
+    ) -> Result<Vec<StorageRootId>, VoomError> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT storage_root_id FROM scan_requests r
+             WHERE status IN ('waiting','retry') AND NOT EXISTS (
+                SELECT 1 FROM scan_sessions s WHERE s.storage_root_id=r.storage_root_id
+                AND s.status IN ('requested','running'))
+             ORDER BY storage_root_id",
+        )
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(database)?;
+        rows.iter()
+            .map(|r| checked_u64(r, "storage_root_id").map(StorageRootId))
+            .collect()
+    }
+
+    pub async fn next_request_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        root: StorageRootId,
+    ) -> Result<Option<ScanRequest>, VoomError> {
+        let row = sqlx::query(
+            "SELECT id FROM scan_requests WHERE storage_root_id=? AND status IN ('waiting','retry')
+             ORDER BY scope='verify', id LIMIT 1",
+        )
+        .bind(i64_from_u64(root.0, "scan request root")?)
+        .fetch_optional(tx.raw_conn())
+        .await
+        .map_err(database)?;
+        let Some(row) = row else { return Ok(None) };
+        self.request_in_tx(tx, ScanRequestId(checked_u64(&row, "id")?))
+            .await
+            .map(Some)
+    }
+
+    /// Preserve a failed dependency even if another traversal starts
+    /// before recovery visits the waiting item. Without a saved revision
+    /// the original full walk itself keys the request until it ends.
+    pub async fn wait_for_walk_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        session: &ScanSession,
+    ) -> Result<(), VoomError> {
+        let rows = sqlx::query(
+            "SELECT id FROM scan_requests WHERE storage_root_id=? AND scope='verify'
+             AND status IN ('waiting','retry') ORDER BY id",
+        )
+        .bind(i64_from_u64(session.storage_root_id.0, "walk root")?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(database)?;
+        for row in rows {
+            self.request_in_tx(tx, ScanRequestId(checked_u64(&row, "id")?))
+                .await?;
+        }
+        sqlx::query(
+            "UPDATE scan_requests SET walk_id=? WHERE storage_root_id=? AND scope='verify'
+            AND revision_id IS NOT NULL AND status IN ('waiting','retry')
+            AND (walk_id IS NULL OR
+              EXISTS(SELECT 1 FROM scan_sessions WHERE id=walk_id AND status='succeeded'))",
+        )
+        .bind(i64_from_u64(session.id.0, "blocking walk")?)
+        .bind(i64_from_u64(session.storage_root_id.0, "walk root")?)
+        .execute(tx.raw_conn())
+        .await
+        .map_err(database)?;
+        Ok(())
+    }
+
+    pub async fn link_request_in_tx(
+        tx: &mut StoreTx<'_>,
+        request: &ScanRequest,
+        session: ScanSessionId,
+        ticket: TicketId,
+    ) -> Result<(), VoomError> {
+        let request_id = i64_from_u64(request.request_id.0, "request")?;
+        let session_id = i64_from_u64(session.0, "request session")?;
+        let changed =
+            sqlx::query("UPDATE scan_sessions SET request_id=? WHERE id=? AND request_id IS NULL")
+                .bind(request_id)
+                .bind(session_id)
+                .execute(tx.raw_conn())
+                .await
+                .map_err(database)?
+                .rows_affected();
+        if changed != 1 {
+            return Err(invalid());
+        }
+        sqlx::query(
+            "INSERT INTO scan_request_attempts(request_id,attempt,session_id,ticket_id)
+             VALUES(?,?,?,?)",
+        )
+        .bind(request_id)
+        .bind(request.attempts + 1)
+        .bind(session_id)
+        .bind(i64_from_u64(ticket.0, "request ticket")?)
+        .execute(tx.raw_conn())
+        .await
+        .map_err(database)?;
+        Ok(())
+    }
+
+    pub async fn set_request_status_in_tx(
+        tx: &mut StoreTx<'_>,
+        id: ScanRequestId,
+        status: Status,
+        reason: Option<&str>,
+    ) -> Result<(), VoomError> {
+        let changed = sqlx::query(
+            "UPDATE scan_requests SET status=?,reason=?
+             WHERE id=? AND status IN ('waiting','admitted','retry')",
+        )
+        .bind(status.as_str())
+        .bind(reason)
+        .bind(i64_from_u64(id.0, "scan request")?)
+        .execute(tx.raw_conn())
+        .await
+        .map_err(database)?
+        .rows_affected();
+        if changed != 1 {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    // A one-attempt ticket can have only one lease, even after settlement.
+    // Read at most two rows to distinguish a unique link from ambiguity.
+    async fn held_scan_lease_in_tx(
+        tx: &mut StoreTx<'_>,
+        ticket: &Ticket,
+        bound: Option<LeaseId>,
+    ) -> Result<Option<LeaseId>, VoomError> {
+        let rows = sqlx::query("SELECT id,state FROM leases WHERE ticket_id=? ORDER BY id LIMIT 2")
+            .bind(i64_from_u64(ticket.id.0, "request ticket")?)
+            .fetch_all(tx.raw_conn())
+            .await
+            .map_err(database)?;
+        let held = match rows.as_slice() {
+            [] if bound.is_none() => None,
+            [row] if ticket.state != TicketState::Ready => {
+                let id = LeaseId(checked_u64(row, "id")?);
+                if id.0 == 0 || bound.is_some_and(|lease| lease != id) {
+                    return Err(invalid());
+                }
+                (LeaseState::parse(&string_column(row, "state")?)? == LeaseState::Held)
+                    .then_some(id)
+            }
+            _ => return Err(invalid()),
+        };
+        if held.is_some() != (ticket.state == TicketState::Leased) {
+            return Err(invalid());
+        }
+        Ok(held)
+    }
 }

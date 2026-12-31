@@ -4866,6 +4866,1265 @@ mod batch_publication {
         group
     }
 
+    async fn request_state(f: &Fixture, entry: voom_core::InventoryEntryId) -> (i64, String, i64) {
+        sqlx::query_as(
+            "SELECT r.id,r.status,count(a.session_id) FROM scan_requests r
+            LEFT JOIN scan_request_attempts a ON r.id=a.request_id WHERE r.entry_id=?
+            GROUP BY r.id ORDER BY r.id DESC LIMIT 1",
+        )
+        .bind(i64::try_from(entry.0).unwrap())
+        .fetch_one(f.cp.pool_for_test())
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn verification_queue_waits_for_the_running_inventory_and_replays_once() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let (walk, lease) = start_reinventory(&f).await;
+        cp.accept_scan_observation_batch(batch_of(
+            &f,
+            walk,
+            0,
+            "seen",
+            vec![seen("a.mkv", 'a', None)],
+        ))
+        .await
+        .unwrap();
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let (first, second) = tokio::join!(
+            cp.request_inventory_verification(entry, 30),
+            cp.request_inventory_verification(entry, 31)
+        );
+        assert!(
+            first.is_ok() && second.is_ok(),
+            "busy root must retain verification intent"
+        );
+        let (id, status, count) = request_state(&f, entry).await;
+        assert_eq!((status.as_str(), count), ("waiting", 0));
+        assert_eq!(session_count(cp).await, 1);
+        let done = complete_input(&f, walk, "done", Some(0), 1);
+        cp.complete_scoped_scan_session(done.clone(), Some(0))
+            .await
+            .unwrap();
+        cp.complete_scoped_scan_session(done, Some(0))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), cp.clock().now())
+            .await
+            .unwrap();
+        let restarted = crate::ControlPlane::open_with_pool_and_rng(
+            voom_store::connect(&format!("sqlite://{}", f.database.path().display()))
+                .await
+                .unwrap()
+                .into(),
+            f.clock.clone(),
+            Arc::new(Mutex::new(FrozenRng::new(418))),
+        )
+        .await
+        .unwrap();
+        install_abort_trigger(cp, "scan_request_attempts", "reject_attempt").await;
+        assert!(restarted.remote_recover(T0).await.is_err());
+        assert_eq!(session_count(cp).await, 1);
+        assert_eq!(request_state(&f, entry).await, (id, "waiting".into(), 0));
+        drop_trigger(cp, "reject_attempt").await;
+        restarted.remote_recover(T0).await.unwrap();
+        restarted.remote_recover(T0).await.unwrap();
+        assert_eq!(request_state(&f, entry).await, (id, "admitted".into(), 1));
+        let ScanRunOutcome::Requested(admitted) =
+            cp.request_inventory_verification(entry, 30).await.unwrap()
+        else {
+            panic!("expected coalesced admission")
+        };
+        assert_eq!(admitted.membership_session_id, Some(walk));
+        assert_eq!(session_count(cp).await, 2);
+        cp.cancel_scan_session(
+            admitted.scan_session_id,
+            ScanTerminalReason::new("stop").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(request_state(&f, entry).await, (id, "cancelled".into(), 1));
+        let state: String = sqlx::query_scalar("SELECT state FROM tickets WHERE id=?")
+            .bind(i64::try_from(admitted.ticket_id.0).unwrap())
+            .fetch_one(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert_eq!(state, "failed", "a cancelled attempt must no longer route");
+    }
+
+    #[tokio::test]
+    async fn verification_queue_blocks_on_a_failed_walk_and_does_not_change_revision() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a"], vec![]).await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let (walk, lease) = start_reinventory(&f).await;
+        assert!(cp.request_inventory_verification(entry, 30).await.is_ok());
+        cp.fail_scan_session(fail_input(&f, walk, "lost-walk"))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+        publish_inventory(&f, &["a"], vec![]).await;
+        cp.remote_recover(T0).await.unwrap();
+        let (_, status, count) = request_state(&f, entry).await;
+        assert_eq!((status.as_str(), count), ("blocked", 0));
+    }
+
+    #[tokio::test]
+    async fn verification_history_ticket_repair_reuses_start_key() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let ScanRunOutcome::Requested(run) =
+            cp.request_inventory_verification(entry, 30).await.unwrap()
+        else {
+            panic!("expected immediate admission");
+        };
+        let lease = acquire_scan_lease(&f, run.ticket_id, Duration::seconds(60)).await;
+        let key = start_input(&f, run.scan_session_id, "repaired-start");
+        let start = || cp.start_scoped_scan_session(key.clone(), Some(lease.id));
+        for workflow in ["wrong", "scan-run"] {
+            sqlx::query(
+                "UPDATE tickets SET payload=json_set(payload, '$.workflow_id', ?) WHERE id=?",
+            )
+            .bind(workflow)
+            .bind(i64::try_from(run.ticket_id.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+            if workflow == "wrong" {
+                let error = start().await.unwrap_err();
+                assert!(
+                    matches!(error, voom_core::VoomError::Database { .. }),
+                    "{error}"
+                );
+                assert_eq!(replay_rows_for_key(cp, "repaired-start").await, 0);
+            }
+        }
+        let started = start().await.unwrap();
+        assert_eq!(started.membership, Some(keyed_group()));
+        assert_eq!(start().await.unwrap(), started);
+    }
+
+    #[tokio::test]
+    async fn verification_history_owner_rejection_stays_terminal() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a"], vec![]).await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let (session, lease) = select_entry(&f, entry).await;
+        let mut input = fail_input(&f, session, "rejected");
+        let reason = format!("routing ticket {} failed", lease.ticket_id);
+        input.reason = ScanTerminalReason::new(reason.clone()).unwrap();
+        let failed = cp.fail_scan_session(input.clone()).await.unwrap();
+        for settled in [false, true] {
+            if settled {
+                cp.fail_lease(
+                    lease.id,
+                    reason.clone(),
+                    voom_core::FailureClass::WorkerTimeout,
+                    T0,
+                )
+                .await
+                .unwrap();
+                cp.remote_recover(T0).await.unwrap();
+            }
+            assert_eq!(cp.fail_scan_session(input.clone()).await.unwrap(), failed);
+            let state = request_state(&f, entry).await;
+            assert_eq!((state.1.as_str(), state.2), ("failed", 1));
+            let (stored, routing): (String, i64) = sqlx::query_as(
+                "SELECT r.reason,a.failed_by_routing FROM scan_requests r
+                 JOIN scan_request_attempts a ON a.request_id=r.id WHERE r.id=?",
+            )
+            .bind(state.0)
+            .fetch_one(cp.pool_for_test())
+            .await
+            .unwrap();
+            let request = cp
+                .scan_request(voom_core::ScanRequestId(u64::try_from(state.0).unwrap()))
+                .await
+                .unwrap();
+            assert_eq!(request.status, voom_core::ScanRequestStatus::Failed);
+            assert_eq!(stored, reason);
+            assert_eq!(routing, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_queue_waits_during_full_even_after_the_film_batch() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a"], vec![]).await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let full = running_session(&f, 30).await;
+        assert!(cp.request_inventory_verification(entry, 30).await.is_ok());
+        let first = request_state(&f, entry).await;
+        cp.accept_scan_observation_batch(batch_of(
+            &f,
+            full.id,
+            0,
+            "full-batch",
+            vec![
+                seen("a.mkv", 'a', Some("film")),
+                seen("b.mkv", 'b', Some("other")),
+            ],
+        ))
+        .await
+        .unwrap();
+        let other = cp.inventory_page(f.root_id, None, 2).await.unwrap()[1].id;
+        for target in [entry, other] {
+            assert!(cp.request_inventory_verification(target, 30).await.is_ok());
+        }
+        assert_eq!(request_state(&f, entry).await, first);
+        cp.complete_scan_session(complete_input(&f, full.id, "full-done", Some(0), 2))
+            .await
+            .unwrap();
+        for target in [entry, other] {
+            cp.remote_recover(T0).await.unwrap();
+            let (_, status, count) = request_state(&f, target).await;
+            assert_eq!((status.as_str(), count), ("superseded", 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_queue_new_inventory_cannot_absorb_a_revisionless_selection() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let full = running_session(&f, 30).await;
+        cp.accept_scan_observation_batch(batch_of(
+            &f,
+            full.id,
+            0,
+            "first-sighting",
+            vec![seen("a.mkv", 'a', Some("film"))],
+        ))
+        .await
+        .unwrap();
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let ScanRunOutcome::Queued(old) =
+            cp.request_inventory_verification(entry, 30).await.unwrap()
+        else {
+            panic!("waiting for the first full walk")
+        };
+        assert_eq!(old.expected_inventory_id, None);
+        cp.complete_scan_session(complete_input(&f, full.id, "done", Some(0), 1))
+            .await
+            .unwrap();
+
+        // The next walk can finish before recovery sees the old selection.
+        let revision = publish_inventory(&f, &["a"], vec![]).await;
+        let ScanRunOutcome::Queued(new) =
+            cp.request_inventory_verification(entry, 30).await.unwrap()
+        else {
+            panic!("waiting for the earlier selection")
+        };
+        assert_ne!(new.request_id, old.request_id);
+        cp.remote_recover(T0).await.unwrap();
+        let ended = cp.scan_request(old.request_id).await.unwrap();
+        assert_eq!(ended.status, voom_core::ScanRequestStatus::Superseded);
+        assert_eq!(ended.waiting_for_session_id, Some(full.id));
+        cp.remote_recover(T0).await.unwrap();
+        let admitted = cp.scan_request(new.request_id).await.unwrap();
+        assert_eq!(admitted.membership_session_id, Some(revision));
+    }
+
+    #[tokio::test]
+    async fn verification_queue_gives_traversals_the_next_slot() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        let (scan, lease) = select_entry(&f, entries[0].id).await;
+        assert!(
+            cp.request_inventory_verification(entries[1].id, 30)
+                .await
+                .is_ok()
+        );
+        assert!(cp.request_inventory(f.root_id, 30).await.is_ok());
+        assert!(cp.request_scan_run(f.root_id, 30).await.is_err());
+        cp.fail_scan_session(fail_input(&f, scan, "done-a"))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+        // The active slot is free but the waiting traversal owns it.
+        // Even an unscheduled manual session must wait for that walk.
+        assert!(matches!(
+            cp.request_scan_session(f.root_id, 30).await,
+            Err(voom_core::VoomError::Conflict(_))
+        ));
+        cp.remote_recover(T0).await.unwrap();
+        let scope: String =
+            sqlx::query_scalar("SELECT scope FROM scan_sessions WHERE status='requested'")
+                .fetch_one(cp.pool_for_test())
+                .await
+                .unwrap();
+        assert_eq!(scope, "inventory");
+        assert_eq!(request_state(&f, entries[1].id).await.2, 0);
+    }
+
+    #[tokio::test]
+    async fn verification_queue_walk_gets_its_full_idle_interval_at_admission() {
+        for (delay, cutoff) in [(2, 0), (0, 2)] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            publish_inventory(&f, &["a"], vec![]).await;
+            let (active, _) = select_group(&f).await;
+            let ScanRunOutcome::Queued(walk) = cp.request_scan_run(f.root_id, 1).await.unwrap()
+            else {
+                panic!("walk must wait for verification")
+            };
+            cp.cancel_scan_session(active, ScanTerminalReason::new("stop").unwrap())
+                .await
+                .unwrap();
+
+            // Acquiring the writer can take longer than the idle timeout.
+            // An earlier clock reading must not predate the pass cutoff either.
+            let writer = cp
+                .pool_for_test()
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .unwrap();
+            let admission = cp.admit_waiting_scan(f.root_id, T0 + Duration::seconds(cutoff));
+            tokio::pin!(admission);
+            tokio::select! {
+                biased;
+                result = &mut admission => panic!("admission escaped writer: {result:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+            f.clock.advance(Duration::seconds(delay));
+            writer.commit().await.unwrap();
+            admission.await.unwrap();
+            let request = cp.scan_request(walk.request_id).await.unwrap();
+            assert_eq!(request.attempts, 1);
+            assert!(request.ticket_id.is_some());
+            let session = cp
+                .scan_session(request.scan_session_id.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(session.requested_at, T0 + Duration::seconds(2));
+            assert_eq!(session.progress_deadline_at, T0 + Duration::seconds(3));
+            f.clock.advance(Duration::seconds(cutoff));
+            acquire_scan_lease(&f, request.ticket_id.unwrap(), Duration::seconds(5)).await;
+            cp.start_scan_session(start_input(&f, session.id, "start-after-admission"))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_queue_cancel_both_selectors_respect_staleness_and_stop_retries() {
+        for (by_request, expired) in [(true, true), (false, true), (true, false), (false, false)] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            publish_inventory(&f, &["a"], vec![]).await;
+            let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+            let ScanRunOutcome::Requested(run) =
+                cp.request_inventory_verification(entry, 10).await.unwrap()
+            else {
+                panic!("expected immediate admission")
+            };
+            let id = run.request_id.unwrap();
+            if expired {
+                f.clock.advance(Duration::seconds(10));
+            } else {
+                sqlx::query("UPDATE library_roots SET root_epoch = root_epoch + 1 WHERE id = ?")
+                    .bind(i64::try_from(f.root_id.0).unwrap())
+                    .execute(cp.pool_for_test())
+                    .await
+                    .unwrap();
+            }
+            let error = if by_request {
+                cp.cancel_scan_request(id).await.unwrap_err()
+            } else {
+                cp.cancel_scan_session(
+                    run.scan_session_id,
+                    ScanTerminalReason::new("stop").unwrap(),
+                )
+                .await
+                .unwrap_err()
+            };
+            assert_eq!(error.error_code(), ErrorCode::Conflict);
+            let stale = cp.scan_session(run.scan_session_id).await.unwrap();
+            assert_eq!(stale.status, ScanSessionStatus::Stale);
+            let reason = stale.terminal_reason.unwrap();
+            assert!(
+                reason
+                    .as_str()
+                    .contains(if expired { "deadline" } else { "fence" })
+            );
+            assert_eq!(event_count(cp, EventKind::ScanSessionStale).await, 1);
+            assert_eq!(event_count(cp, EventKind::ScanSessionCancelled).await, 0);
+            cp.remote_recover(cp.clock().now()).await.unwrap();
+            let stopped = cp.scan_request(id).await.unwrap();
+            assert_eq!(stopped.status, voom_core::ScanRequestStatus::Cancelled);
+            assert_eq!(stopped.attempts, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_queue_lost_lease_retries_once_and_never_accepts_late_evidence() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a"], vec![]).await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let (first, _) = select_entry(&f, entry).await;
+        f.clock.advance(Duration::seconds(6));
+        cp.remote_recover(cp.clock().now()).await.unwrap();
+        assert_eq!(request_state(&f, entry).await.2, 2);
+        assert!(
+            cp.accept_scan_observation_batch(batch_of(
+                &f,
+                first,
+                0,
+                "late",
+                vec![seen("a.mkv", 'a', Some("late"))]
+            ))
+            .await
+            .is_err()
+        );
+        f.clock.advance(Duration::seconds(31));
+        cp.remote_recover(cp.clock().now()).await.unwrap();
+        cp.remote_recover(cp.clock().now()).await.unwrap();
+        let (_, status, count) = request_state(&f, entry).await;
+        assert_eq!((status.as_str(), count), ("failed", 2));
+        assert!(published(cp).await.is_empty());
+        let ready: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM tickets WHERE state IN ('leased','ready')")
+                .fetch_one(cp.pool_for_test())
+                .await
+                .unwrap();
+        assert_eq!(ready, 0);
+    }
+
+    #[tokio::test]
+    async fn verification_queue_never_retries_published_evidence_or_corrupt_counters() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let (session, _) = select_entry(&f, entry).await;
+        let batch = batch_of(
+            &f,
+            session,
+            0,
+            "published",
+            vec![with_sidecar(
+                keyed("a.mkv", 'a', Some("film")),
+                "a.srt",
+                '5',
+            )],
+        );
+        let result = cp
+            .accept_scan_observation_batch(batch.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            cp.accept_scan_observation_batch(batch).await.unwrap(),
+            result
+        );
+        let before = published(cp).await;
+        let counters = |n: i64| {
+            sqlx::query("UPDATE scan_sessions SET next_sequence=?, batch_count=?, observation_count=? WHERE scope='verify'").bind(n).bind(n).bind(n).execute(cp.pool_for_test())
+        };
+        counters(0).await.unwrap();
+        f.clock.advance(Duration::seconds(6));
+        assert!(matches!(
+            cp.remote_recover(cp.clock().now()).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        counters(1).await.unwrap();
+        cp.remote_recover(cp.clock().now()).await.unwrap();
+        let (old, status, count) = request_state(&f, entry).await;
+        assert_eq!((status.as_str(), count), ("failed", 1));
+        assert_eq!(published(cp).await, before);
+        cp.request_inventory_verification(entry, 30).await.unwrap();
+        assert_ne!(request_state(&f, entry).await.0, old);
+    }
+
+    // Leave both incoming links intact. All changes are confined to a
+    // disposable connection to the generated fixture.
+    async fn move_request(f: &Fixture, from: i64, to: i64) {
+        let mut conn = f.cp.pool_for_test().acquire().await.unwrap();
+        conn.close_on_drop();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let changed = sqlx::query("UPDATE scan_requests SET id=? WHERE id=?")
+            .bind(to)
+            .bind(from)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    async fn retry_after_repair(f: &Fixture, session: ScanSessionId, file: ScanObservation) {
+        let cp = &f.cp;
+        let id: i64 = sqlx::query_scalar("SELECT request_id FROM scan_sessions WHERE id=?")
+            .bind(i64::try_from(session.0).unwrap())
+            .fetch_one(cp.pool_for_test())
+            .await
+            .unwrap();
+        let batch = batch_of(f, session, 0, "repair-parent", vec![file]);
+        let before = replay_count(cp).await;
+        move_request(f, id, id + 100).await;
+        assert!(matches!(
+            cp.scan_request(voom_core::ScanRequestId(999)).await,
+            Err(voom_core::VoomError::NotFound(_))
+        ));
+        let result = cp.accept_scan_observation_batch(batch.clone()).await;
+        assert!(
+            matches!(result, Err(voom_core::VoomError::Database { .. })),
+            "{result:?}"
+        );
+        assert_eq!(replay_count(cp).await, before);
+        assert_eq!(observation_count(cp, session).await, 0);
+        move_request(f, id + 100, id).await;
+        let ok = cp
+            .accept_scan_observation_batch(batch.clone())
+            .await
+            .unwrap();
+        assert_eq!(cp.accept_scan_observation_batch(batch).await.unwrap(), ok);
+        assert_eq!(observation_count(cp, session).await, 1);
+    }
+
+    #[tokio::test]
+    async fn verification_history_broken_parent_does_not_cache_a_rejection() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        let (session, _) = select_group(&f).await;
+        retry_after_repair(
+            &f,
+            session,
+            with_sidecar(keyed("a.mkv", 'a', Some("film")), "a.srt", '5'),
+        )
+        .await;
+    }
+
+    async fn queued_walk(
+        f: &Fixture,
+        inventory: bool,
+    ) -> voom_store::repo::scan::sessions::ScanRequest {
+        let cp = &f.cp;
+        publish_inventory(f, &["a"], vec![]).await;
+        let (active, _) = select_group(f).await;
+        let submitted = if inventory {
+            cp.request_inventory(f.root_id, 30).await
+        } else {
+            cp.request_scan_run(f.root_id, 30).await
+        };
+        let ScanRunOutcome::Queued(walk) = submitted.unwrap() else {
+            panic!("walk must wait")
+        };
+        cp.cancel_scan_session(active, ScanTerminalReason::new("stop").unwrap())
+            .await
+            .unwrap();
+        cp.remote_recover(T0).await.unwrap();
+        cp.scan_request(walk.request_id).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn verification_history_inventory_binding_repair_preserves_replay_keys() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let walk = queued_walk(&f, true).await;
+        let session = walk.scan_session_id.unwrap();
+        let lease = acquire_scan_lease(&f, walk.ticket_id.unwrap(), Duration::seconds(5)).await;
+        let bind = |id: Option<i64>| async move {
+            sqlx::query("UPDATE scan_sessions SET scoped_lease_id=? WHERE id=?")
+                .bind(id)
+                .bind(i64::try_from(session.0).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+        };
+        let stored = Some(i64::try_from(lease.id.0).unwrap());
+        let start = || {
+            cp.start_scoped_scan_session(start_input(&f, session, "repair-walk"), Some(lease.id))
+        };
+        bind(stored).await;
+        let result = start().await;
+        assert!(
+            matches!(result, Err(voom_core::VoomError::Database { .. })),
+            "{result:?}"
+        );
+        assert_eq!(replay_rows_for_key(cp, "repair-walk").await, 0);
+        bind(None).await;
+        start().await.unwrap();
+
+        let batch = batch_of(
+            &f,
+            session,
+            0,
+            "repair-walk-batch",
+            vec![seen("b.mkv", 'b', None)],
+        );
+        bind(None).await;
+        let result = cp.accept_scan_observation_batch(batch.clone()).await;
+        assert!(
+            matches!(result, Err(voom_core::VoomError::Database { .. })),
+            "{result:?}"
+        );
+        assert_eq!(replay_rows_for_key(cp, "repair-walk-batch").await, 0);
+        bind(stored).await;
+        cp.accept_scan_observation_batch(batch).await.unwrap();
+        assert_eq!(observation_count(cp, session).await, 1);
+    }
+
+    #[tokio::test]
+    async fn verification_history_queued_traversals_require_a_parent_before_publication() {
+        for inventory in [false, true] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            let admitted = queued_walk(&f, inventory).await;
+            let session = admitted.scan_session_id.unwrap();
+            let start = start_input(&f, session, "start-walk");
+            let lease =
+                acquire_scan_lease(&f, admitted.ticket_id.unwrap(), Duration::seconds(5)).await;
+            if inventory {
+                cp.start_scoped_scan_session(start, Some(lease.id))
+                    .await
+                    .unwrap();
+            } else {
+                cp.start_scan_session(start).await.unwrap();
+            }
+            retry_after_repair(
+                &f,
+                session,
+                seen("b.mkv", 'b', (!inventory).then_some("film")),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_history_missing_inventory_revision_cannot_absorb_or_discard_intent() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let (walk, lease) = start_reinventory(&f).await;
+        cp.accept_scan_observation_batch(batch_of(
+            &f,
+            walk,
+            0,
+            "seen",
+            vec![seen("a.mkv", 'a', None)],
+        ))
+        .await
+        .unwrap();
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let ScanRunOutcome::Queued(queued) =
+            cp.request_inventory_verification(entry, 30).await.unwrap()
+        else {
+            panic!("expected waiting selection")
+        };
+        sqlx::query("UPDATE scan_requests SET revision_id=NULL")
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let id = queued.request_id;
+        let events = event_count(cp, EventKind::ScanRequestChanged).await;
+        assert!(matches!(
+            cp.scan_request(id).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert!(matches!(
+            cp.request_inventory_verification(entry, 30).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        cp.complete_scoped_scan_session(complete_input(&f, walk, "done", Some(0), 1), Some(0))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+        assert!(matches!(
+            cp.remote_recover(T0).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert_eq!(event_count(cp, EventKind::ScanRequestChanged).await, events);
+        sqlx::query("UPDATE scan_requests SET revision_id=walk_id")
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert_eq!(
+            cp.scan_request(id).await.unwrap().status,
+            voom_core::ScanRequestStatus::Waiting
+        );
+        cp.remote_recover(T0).await.unwrap();
+        assert_eq!(
+            cp.scan_request(id).await.unwrap().membership_session_id,
+            Some(walk)
+        );
+    }
+
+    #[tokio::test]
+    async fn verification_history_success_requires_published_evidence() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a"], vec![]).await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let (session, _) = select_entry(&f, entry).await;
+        let id = voom_core::ScanRequestId(u64::try_from(request_state(&f, entry).await.0).unwrap());
+        sqlx::query(
+            "UPDATE scan_sessions SET status='succeeded',terminal_at=started_at WHERE id=?",
+        )
+        .bind(i64::try_from(session.0).unwrap())
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+        sqlx::query("UPDATE scan_requests SET status='succeeded'")
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        for result in [cp.scan_request(id).await, cp.cancel_scan_request(id).await] {
+            assert!(
+                matches!(result, Err(voom_core::VoomError::Database { .. })),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_history_later_walk_only_gates_the_retry() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a"], vec![]).await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let (first, _) = select_entry(&f, entry).await;
+        let id = voom_core::ScanRequestId(u64::try_from(request_state(&f, entry).await.0).unwrap());
+        let ScanRunOutcome::Queued(walk) = cp.request_scan_run(f.root_id, 30).await.unwrap() else {
+            panic!("expected queued walk")
+        };
+        f.clock.advance(Duration::seconds(6));
+        cp.remote_recover(cp.clock().now()).await.unwrap();
+        let admitted = cp.scan_request(walk.request_id).await.unwrap();
+        let scan = admitted.scan_session_id.unwrap();
+        acquire_scan_lease(&f, admitted.ticket_id.unwrap(), Duration::seconds(5)).await;
+        cp.start_scan_session(start_input(&f, scan, "retry-walk"))
+            .await
+            .unwrap();
+        let retry = cp.scan_request(id).await.unwrap();
+        assert_eq!(retry.status, voom_core::ScanRequestStatus::Retry);
+        assert_eq!(retry.waiting_for_session_id, Some(scan));
+        cp.fail_scan_session(fail_input(&f, scan, "failed-walk"))
+            .await
+            .unwrap();
+        cp.remote_recover(cp.clock().now()).await.unwrap();
+        let blocked = cp.scan_request(id).await.unwrap();
+        assert_eq!(blocked.status, voom_core::ScanRequestStatus::Blocked);
+        assert_eq!(
+            (blocked.attempts, blocked.scan_session_id),
+            (1, Some(first))
+        );
+    }
+
+    #[tokio::test]
+    async fn verification_queue_missing_attempt_cannot_publish_or_close_as_legacy() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        let (session, _) = select_group(&f).await;
+        sqlx::query("DELETE FROM scan_request_attempts")
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let batch = batch_of(
+            &f,
+            session,
+            0,
+            "missing-attempt",
+            vec![with_sidecar(
+                keyed("a.mkv", 'a', Some("film")),
+                "a.srt",
+                '5',
+            )],
+        );
+        assert!(matches!(
+            cp.accept_scan_observation_batch(batch).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert!(published(cp).await.is_empty());
+        assert!(matches!(
+            cp.cancel_scan_session(session, ScanTerminalReason::new("stop").unwrap())
+                .await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert_eq!(
+            cp.scan_session(session).await.unwrap().status,
+            ScanSessionStatus::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn verification_queue_status_rejects_contradictory_history_before_cancelling() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a"], vec![]).await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let ScanRunOutcome::Requested(run) =
+            cp.request_inventory_verification(entry, 30).await.unwrap()
+        else {
+            panic!("expected admission")
+        };
+        let id = run.request_id.unwrap();
+        let before = event_count(cp, EventKind::ScanRequestChanged).await;
+        cp.request_inventory_verification(entry, 30).await.unwrap();
+        assert_eq!(before, event_count(cp, EventKind::ScanRequestChanged).await);
+        sqlx::query("UPDATE scan_requests SET status='succeeded'")
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert!(matches!(
+            cp.scan_request(id).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert!(matches!(
+            cp.cancel_scan_request(id).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn verification_queue_cannot_cancel_ambiguous_routing() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a"], vec![]).await;
+        let (session, lease) = select_group(&f).await;
+        let ticket = i64::try_from(lease.ticket_id.0).unwrap();
+        let before = event_count(cp, EventKind::ScanRequestChanged).await;
+        let cancel = || cp.cancel_scan_session(session, ScanTerminalReason::new("stop").unwrap());
+
+        // A locally stopped attempt must never strand a still-dispatchable lease.
+        for state in ["failed", "ready"] {
+            sqlx::query("UPDATE tickets SET state=? WHERE id=?")
+                .bind(state)
+                .bind(ticket)
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            let result = cancel().await;
+            assert!(
+                matches!(result, Err(voom_core::VoomError::Database { .. })),
+                "{result:?}"
+            );
+        }
+        sqlx::query("UPDATE tickets SET state='leased' WHERE id=?")
+            .bind(ticket)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO leases(ticket_id, worker_id, state, acquired_at, expires_at, last_heartbeat_at, ttl_seconds)
+             SELECT ticket_id, worker_id, state, acquired_at, expires_at, last_heartbeat_at, ttl_seconds FROM leases WHERE ticket_id=?")
+            .bind(ticket)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let result = cancel().await;
+        assert!(
+            matches!(result, Err(voom_core::VoomError::Database { .. })),
+            "{result:?}"
+        );
+        let held: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM leases WHERE state='held' AND ticket_id=?")
+                .bind(ticket)
+                .fetch_one(cp.pool_for_test())
+                .await
+                .unwrap();
+        assert_eq!(held, 2);
+        assert_eq!(before, event_count(cp, EventKind::ScanRequestChanged).await);
+        assert_eq!(
+            cp.scan_session(session).await.unwrap().status,
+            ScanSessionStatus::Running
+        );
+        sqlx::query("DELETE FROM leases WHERE ticket_id=? AND id!=?")
+            .bind(ticket)
+            .bind(i64::try_from(lease.id.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn verification_queue_rejects_consumed_ready_attempts_before_cancel_or_expiry() {
+        for (cancel, attempts) in [(true, 1), (false, u32::MAX)] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            publish_inventory(&f, &["a"], vec![]).await;
+            let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+            let ScanRunOutcome::Requested(run) =
+                cp.request_inventory_verification(entry, 10).await.unwrap()
+            else {
+                panic!("expected immediate admission")
+            };
+            let before = event_count(cp, EventKind::ScanRequestChanged).await;
+            sqlx::query("UPDATE tickets SET attempt=? WHERE id=?")
+                .bind(attempts)
+                .bind(i64::try_from(run.ticket_id.0).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            let error = if cancel {
+                cp.cancel_scan_request(run.request_id.unwrap())
+                    .await
+                    .unwrap_err()
+            } else {
+                f.clock.advance(Duration::seconds(10));
+                cp.remote_recover(cp.clock().now()).await.unwrap_err()
+            };
+            assert!(
+                matches!(error, voom_core::VoomError::Database { .. }),
+                "{error}"
+            );
+            assert_eq!(before, event_count(cp, EventKind::ScanRequestChanged).await);
+            assert_eq!(
+                cp.scan_session(run.scan_session_id).await.unwrap().status,
+                ScanSessionStatus::Requested
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_queue_stop_does_not_wait_for_dispatch_eligibility() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a"], vec![]).await;
+        let (active, _) = select_group(&f).await;
+        let ScanRunOutcome::Queued(walk) = cp.request_scan_run(f.root_id, 30).await.unwrap() else {
+            panic!("walk must wait")
+        };
+        cp.cancel_scan_session(active, ScanTerminalReason::new("stop").unwrap())
+            .await
+            .unwrap();
+        // Recovery uses its cutoff even when the local clock has moved back.
+        let cutoff = T0 + Duration::seconds(2);
+        cp.admit_waiting_scan(f.root_id, cutoff).await.unwrap();
+        let admitted = cp.scan_request(walk.request_id).await.unwrap();
+        let ticket = admitted.ticket_id.unwrap();
+        let stopped = cp.cancel_scan_request(walk.request_id).await.unwrap();
+        assert_eq!(stopped.status, voom_core::ScanRequestStatus::Cancelled);
+        f.clock.advance(Duration::seconds(2));
+        cp.remote_recover(cutoff).await.unwrap();
+        let state: String = sqlx::query_scalar("SELECT state FROM tickets WHERE id=?")
+            .bind(i64::try_from(ticket.0).unwrap())
+            .fetch_one(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert_eq!(state, "failed");
+    }
+
+    #[tokio::test]
+    async fn verification_history_queued_full_start_requires_dispatch_and_current_lease() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let walk = queued_walk(&f, false).await;
+        let session = walk.scan_session_id.unwrap();
+        let before = start_input(&f, session, "before-dispatch");
+        let rejected = cp.start_scan_session(before.clone()).await.unwrap_err();
+        assert_eq!(rejected.error_code(), ErrorCode::Conflict);
+        acquire_scan_lease(&f, walk.ticket_id.unwrap(), Duration::seconds(5)).await;
+        // Dispatch cannot retroactively authorize an earlier rejected start.
+        assert_eq!(
+            cp.start_scan_session(before).await.unwrap_err().to_string(),
+            rejected.to_string()
+        );
+        f.clock.advance(Duration::seconds(5));
+        let expired = start_input(&f, session, "after-expiry");
+        assert_eq!(
+            cp.start_scan_session(expired)
+                .await
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            cp.scan_session(session).await.unwrap().status,
+            ScanSessionStatus::Requested
+        );
+    }
+
+    #[tokio::test]
+    async fn verification_history_queued_full_cannot_publish_after_losing_the_owner_lease() {
+        for loss in ["expired", "failed", "incarnation", "owner"] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            let walk = queued_walk(&f, false).await;
+            let session = walk.scan_session_id.unwrap();
+            let live = seed_rooted_location(cp, f.root_id, "movie.mkv").await;
+            let lease = acquire_scan_lease(&f, walk.ticket_id.unwrap(), Duration::seconds(5)).await;
+            let start = start_input(&f, session, "leased-full");
+            let original = cp.start_scan_session(start.clone()).await.unwrap();
+            match loss {
+                "expired" => f.clock.advance(Duration::seconds(5)),
+                "failed" => {
+                    cp.fail_lease(
+                        lease.id,
+                        "lost route".into(),
+                        voom_core::FailureClass::WorkerTimeout,
+                        cp.clock().now(),
+                    )
+                    .await
+                    .unwrap();
+                }
+                "incarnation" => {
+                    sqlx::query("UPDATE workers SET node_incarnation_id=NULL WHERE id=?")
+                        .bind(i64::try_from(lease.worker_id.0).unwrap())
+                        .execute(cp.pool_for_test())
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    let other = seed_other_scan_incarnation(cp).await;
+                    sqlx::query("UPDATE workers SET node_incarnation_id=?, node_id=(SELECT node_id FROM node_incarnations WHERE incarnation_id=?) WHERE id=?")
+                        .bind(&other).bind(&other).bind(i64::try_from(lease.worker_id.0).unwrap())
+                        .execute(cp.pool_for_test()).await.unwrap();
+                }
+            }
+            // Before the next recovery pass the session is still running.
+            // Exact replay is historical, but no fresh report can publish.
+            assert_eq!(cp.start_scan_session(start).await.unwrap(), original);
+            let complete = complete_input(&f, session, "late-empty", None, 0);
+            let result = cp.complete_scan_session(complete).await;
+            assert!(
+                matches!(result, Err(voom_core::VoomError::Conflict(_))),
+                "{loss}: {result:?}"
+            );
+            let batch = batch_of(
+                &f,
+                session,
+                0,
+                "late-batch",
+                vec![seen("other.mkv", 'b', Some("film"))],
+            );
+            let result = cp.accept_scan_observation_batch(batch).await;
+            assert!(
+                matches!(result, Err(voom_core::VoomError::Conflict(_))),
+                "{loss}: {result:?}"
+            );
+            let result = cp
+                .fail_scan_session(fail_input(&f, session, "late-failure"))
+                .await;
+            assert!(
+                matches!(result, Err(voom_core::VoomError::Conflict(_))),
+                "{loss}: {result:?}"
+            );
+            let after = cp.scan_request(walk.request_id).await.unwrap();
+            assert_eq!(after.status, voom_core::ScanRequestStatus::Running);
+            assert_eq!(after.observation_count, 0);
+            assert!(location_retirement(cp, live).await.0.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_history_queued_full_requires_canonical_filters_before_retirement() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let walk = queued_walk(&f, false).await;
+        let session = walk.scan_session_id.unwrap();
+        let live = seed_rooted_location(cp, f.root_id, "movie.mkv").await;
+        acquire_scan_lease(&f, walk.ticket_id.unwrap(), Duration::seconds(5)).await;
+        let ticket = i64::try_from(walk.ticket_id.unwrap().0).unwrap();
+        let filters = |json: &'static str| async move {
+            sqlx::query("UPDATE tickets SET payload=json_set(payload,'$.rendered_payload.extension_allowlist',json(?)) WHERE id=?")
+                .bind(json)
+                .bind(ticket)
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+        };
+        let start = || cp.start_scan_session(start_input(&f, session, "full-start"));
+        // Malformed storage must roll back the owner key for repair.
+        filters("null").await;
+        let error = start().await.unwrap_err();
+        assert!(
+            matches!(error, voom_core::VoomError::Database { .. }),
+            "{error}"
+        );
+        assert_eq!(replay_rows_for_key(cp, "full-start").await, 0);
+        filters(r#"["mp4"]"#).await;
+        let error = cp
+            .start_scan_session(start_input(&f, session, "wrong-filter"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::Conflict);
+        filters("[]").await;
+        let started = start().await.unwrap();
+        let successes = event_count(cp, EventKind::ScanSessionSucceeded).await;
+        // A well-formed but stale filter is a replayable conflict. It cannot
+        // turn a live file omitted by the walk into confirmed absence.
+        filters(r#"["mp4"]"#).await;
+        assert_eq!(start().await.unwrap(), started);
+        let batch = batch_of(
+            &f,
+            session,
+            0,
+            "full-batch",
+            vec![seen("other.mp4", 'b', Some("film"))],
+        );
+        assert_eq!(
+            cp.accept_scan_observation_batch(batch)
+                .await
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::Conflict
+        );
+        assert_eq!(observation_count(cp, session).await, 0);
+        let complete =
+            || cp.complete_scan_session(complete_input(&f, session, "full-done", None, 0));
+        assert_eq!(
+            complete().await.unwrap_err().error_code(),
+            ErrorCode::Conflict
+        );
+        filters("[]").await;
+        assert_eq!(
+            complete().await.unwrap_err().error_code(),
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            cp.scan_request(walk.request_id).await.unwrap().status,
+            voom_core::ScanRequestStatus::Running
+        );
+        assert_eq!(
+            event_count(cp, EventKind::ScanSessionSucceeded).await,
+            successes
+        );
+        assert!(location_retirement(cp, live).await.0.is_none());
+    }
+
+    #[tokio::test]
+    async fn verification_queue_cancel_after_batch_fences_the_lease_and_retains_proof() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let (session, lease) = select_entry(&f, entry).await;
+        let id = voom_core::ScanRequestId(u64::try_from(request_state(&f, entry).await.0).unwrap());
+        cp.accept_scan_observation_batch(batch_of(
+            &f,
+            session,
+            0,
+            "accepted",
+            vec![with_sidecar(
+                keyed("a.mkv", 'a', Some("film")),
+                "a.srt",
+                '5',
+            )],
+        ))
+        .await
+        .unwrap();
+        let ScanRunOutcome::Requested(duplicate) =
+            cp.request_inventory_verification(entry, 30).await.unwrap()
+        else {
+            panic!("expected the running attempt")
+        };
+        assert_eq!(duplicate.request_id, Some(id));
+        assert_eq!(duplicate.scan_session_id, session);
+        assert_eq!(duplicate.ticket_id, lease.ticket_id);
+        assert_eq!(duplicate.status, voom_core::ScanRequestStatus::Running);
+        let before = published(cp).await;
+        assert!(!before.is_empty());
+        let result = cp.cancel_scan_request(id).await.unwrap();
+        assert_eq!(result.observation_count, 1);
+        assert_eq!(result.status, voom_core::ScanRequestStatus::Cancelled);
+        let events = event_count(cp, EventKind::ScanRequestChanged).await;
+        cp.cancel_scan_request(id).await.unwrap();
+        assert_eq!(events, event_count(cp, EventKind::ScanRequestChanged).await);
+        assert!(cp.release_lease(lease.id, json!({}), T0).await.is_err());
+        assert!(
+            cp.complete_scan_session(complete_input(&f, session, "late-complete", Some(0), 1))
+                .await
+                .is_err()
+        );
+        cp.remote_recover(T0).await.unwrap();
+        assert_eq!(published(cp).await, before);
+        assert_eq!(request_state(&f, entry).await.2, 1);
+
+        // Cancellation before admission is valid, but a lost attempt must
+        // never hide the published observation on status or repeat cancel.
+        sqlx::query("DELETE FROM scan_request_attempts WHERE request_id=?")
+            .bind(i64::try_from(id.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        for result in [cp.scan_request(id).await, cp.cancel_scan_request(id).await] {
+            assert!(
+                matches!(result, Err(voom_core::VoomError::Database { .. })),
+                "{result:?}"
+            );
+        }
+        assert_eq!(published(cp).await, before);
+        assert_eq!(event_count(cp, EventKind::ScanRequestChanged).await, events);
+    }
+
+    #[tokio::test]
+    async fn verification_queue_walk_cannot_erase_a_corrupt_dependency_behind_the_head() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a", "b", "c"], vec![]).await;
+        let other = create_root(cp, f.node_id, "other-walk").await;
+        let wrong = cp.request_scan_session(other, 30).await.unwrap().id;
+        cp.start_scan_session(start_input(&f, wrong, "other-start"))
+            .await
+            .unwrap();
+        cp.complete_scan_session(complete_input(&f, wrong, "other-done", None, 0))
+            .await
+            .unwrap();
+        let entries = cp.inventory_page(f.root_id, None, 3).await.unwrap();
+        let (active, _) = select_entry(&f, entries[0].id).await;
+        for item in &entries[1..] {
+            assert!(cp.request_inventory_verification(item.id, 30).await.is_ok());
+        }
+        cp.cancel_scan_session(active, ScanTerminalReason::new("release").unwrap())
+            .await
+            .unwrap();
+        let id = request_state(&f, entries[2].id).await.0;
+        let dependency = || {
+            sqlx::query_scalar::<_, i64>("SELECT walk_id FROM scan_requests WHERE id=?")
+                .bind(id)
+                .fetch_one(cp.pool_for_test())
+        };
+        let wrong = i64::try_from(wrong.0).unwrap();
+        sqlx::query("UPDATE scan_requests SET walk_id=? WHERE id=?")
+            .bind(wrong)
+            .bind(id)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let before = session_count(cp).await;
+        let tickets = || {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM tickets")
+                .fetch_one(cp.pool_for_test())
+        };
+        let prior = tickets().await.unwrap();
+        assert!(matches!(
+            cp.request_scan_run(f.root_id, 30).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert_eq!(dependency().await.unwrap(), wrong);
+        assert_eq!(session_count(cp).await, before);
+        assert_eq!(tickets().await.unwrap(), prior);
+        sqlx::query("UPDATE scan_requests SET walk_id=NULL WHERE id=?")
+            .bind(id)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let ScanRunOutcome::Requested(walk) = cp.request_scan_run(f.root_id, 30).await.unwrap()
+        else {
+            panic!("a repaired queue should allow traversal");
+        };
+        assert_eq!(
+            dependency().await.unwrap(),
+            i64::try_from(walk.scan_session_id.0).unwrap()
+        );
+    }
+
     async fn select_group(fixture: &Fixture) -> (ScanSessionId, Lease) {
         let cp = &fixture.cp;
         let entry = cp

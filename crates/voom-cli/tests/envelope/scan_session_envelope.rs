@@ -525,7 +525,11 @@ async fn start(
     id
 }
 
-fn batch_input(node_id: NodeId, id: ScanSessionId, token: &SecretString) -> RemoteScanBatchInput {
+pub(super) fn batch_input(
+    node_id: NodeId,
+    id: ScanSessionId,
+    token: &SecretString,
+) -> RemoteScanBatchInput {
     RemoteScanBatchInput {
         node_id,
         scan_session_id: id,

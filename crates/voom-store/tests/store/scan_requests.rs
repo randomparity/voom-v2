@@ -3,8 +3,7 @@
     clippy::panic,
     reason = "fixture and invariant failures abort each test"
 )]
-//! ADR 0192. Use real direct scan tickets, then build request history in
-//! the fixture. Runtime submission still creates no request in this phase.
+//! ADR 0192. Use real admission links before injecting corrupt history.
 use std::sync::Arc;
 
 use voom_control_plane::{ControlPlane, scan::ScanRunOutcome};
@@ -101,6 +100,7 @@ impl Fixture {
         f.seed(
             "INSERT INTO node_incarnations(incarnation_id,node_id,status,started_at,last_seen_at)
              VALUES('abababababababababababababababab',9000001,'active','1970-01-01T00:00:00Z','1970-01-01T00:00:00Z');
+             UPDATE nodes SET active_incarnation_id=(SELECT incarnation_id FROM node_incarnations) WHERE id=9000001;
              INSERT INTO workers(name,kind,status,registered_at,last_seen_at,node_id,node_incarnation_id)
              SELECT 'owner','local','active',started_at,last_seen_at,node_id,incarnation_id FROM node_incarnations;
              INSERT INTO leases(ticket_id,worker_id,state,acquired_at,expires_at,last_heartbeat_at,ttl_seconds,release_reason,released_at)
@@ -127,34 +127,22 @@ impl Fixture {
              SELECT storage_root_id,'verify',id,1,30,'waiting' FROM inventory_entries;").await;
     }
 
-    async fn attempt(&self, number: u64) {
-        let ScanRunOutcome::Requested(run) = self
-            .cp
-            .request_inventory_verification(InventoryEntryId(1), 30)
-            .await
-            .unwrap()
+    async fn admitted() -> Self {
+        let f = Self::inventory().await;
+        let ScanRunOutcome::Requested(run) =
+            f.cp.request_inventory_verification(InventoryEntryId(1), 30)
+                .await
+                .unwrap()
         else {
             panic!("completed inventory")
         };
-        let id = number + 1;
         assert_eq!(
             (run.scan_session_id, run.ticket_id),
-            (ScanSessionId(id), TicketId(id))
+            (ScanSessionId(2), TicketId(2))
         );
-        self.seed(&format!(
-            "UPDATE scan_sessions SET request_id=1 WHERE id={id};
-             INSERT INTO scan_request_attempts(request_id,attempt,session_id,ticket_id)
-             VALUES(1,{number},{id},{id});
-             UPDATE scan_requests SET status='admitted',reason=NULL;"
-        ))
-        .await;
-    }
-
-    async fn admitted() -> Self {
-        let f = Self::inventory().await;
-        f.selection().await;
-        f.attempt(1).await;
-        assert_eq!(f.read().await.unwrap().status, Status::Admitted);
+        let request = f.read().await.unwrap();
+        assert_eq!(request.status, Status::Admitted);
+        assert_eq!(request.ticket_id, Some(run.ticket_id));
         f
     }
 
@@ -264,7 +252,25 @@ async fn owner_failure_is_terminal_even_when_settlement_and_text_look_like_routi
         f.corrupt(2).await;
         f.seed("UPDATE scan_requests SET status='failed'").await;
     }
-    f.attempt(2).await;
+    // A new selection is valid. Relinking it to the rejection must fail.
+    let ScanRunOutcome::Requested(next) =
+        f.cp.request_inventory_verification(InventoryEntryId(1), 30)
+            .await
+            .unwrap()
+    else {
+        panic!("expected fresh selection")
+    };
+    assert_eq!(
+        (next.scan_session_id, next.ticket_id),
+        (ScanSessionId(3), TicketId(3))
+    );
+    f.seed(
+        "UPDATE scan_sessions SET request_id=1 WHERE id=3;
+            UPDATE scan_request_attempts SET request_id=1,attempt=2 WHERE session_id=3;
+            DELETE FROM scan_requests WHERE id=2;
+            UPDATE scan_requests SET status='admitted',reason=NULL;",
+    )
+    .await;
     f.corrupt(3).await;
 }
 
@@ -290,7 +296,8 @@ async fn only_proven_interruption_can_precede_another_attempt() {
             .await;
         }
         assert_eq!(f.read().await.unwrap().status, Status::Retry);
-        f.attempt(2).await;
+        f.cp.remote_recover(T0).await.unwrap();
+        assert_eq!(f.read().await.unwrap().ticket_id, Some(TicketId(3)));
         let request = f.linked(2).await.unwrap().unwrap();
         assert_eq!(
             (request.attempts, request.scan_session_id),
@@ -382,8 +389,11 @@ async fn revisionless_keys_require_a_full_walk_and_only_outstanding_keys_are_uni
     f.seed("UPDATE scan_requests SET walk_id=1,revision_id=NULL")
         .await;
     assert!(matches!(f.read().await, Err(VoomError::Database { .. })));
+    f.seed("UPDATE scan_requests SET revision_id=1,walk_id=NULL")
+        .await;
     f.cp.request_scan_run(f.root, 30).await.unwrap();
-    f.seed("UPDATE scan_requests SET walk_id=2").await;
+    f.seed("UPDATE scan_requests SET walk_id=2,revision_id=NULL")
+        .await;
     assert_eq!(f.read().await.unwrap().status, Status::Waiting);
     f.seed("UPDATE scan_requests SET revision_id=1,status='cancelled',reason='stop'")
         .await;

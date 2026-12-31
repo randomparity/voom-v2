@@ -31,6 +31,7 @@ impl ControlPlane {
         let stale_scan_sessions = self.recover_expired_scan_sessions(now).await?;
         let expired = self.expire_due(now).await?;
         self.recover_failed_scan_runs(now).await?;
+        self.recover_scan_requests(now).await?;
         Ok(RemoteRecoverReport {
             stale_nodes: stale_nodes.iter().map(|node| node.id).collect(),
             stale_scan_sessions,

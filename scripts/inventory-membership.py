@@ -115,6 +115,7 @@ def exercise(stack, root, db):
         return stack.voom("scan", "--root", root_id, "--inventory-only")["data"]
 
     timings = {}
+    requests = set()
 
     def select(path, revision):
         entry, = db.execute("SELECT id FROM inventory_entries WHERE provider_relative_locator=?",
@@ -126,7 +127,13 @@ def exercise(stack, root, db):
         start = time.monotonic()
         selection = stack.voom("inventory", "verify", "--id", entry)["data"]
         assert selection.get("membership_session_id") == revision, selection
+        request = selection.get("request_id")
+        assert request and request not in requests and selection["status"] == "admitted", selection
+        requests.add(request)
         session = wait_for_verification(db, selection)
+        result = stack.voom("inventory", "status", "--request-id", request)["data"]
+        assert (result["status"], result["scan_session_id"], result["ticket_id"],
+                result["observation_count"]) == ("succeeded", session, selection["ticket_id"], 1), result
         timings.setdefault("verification", time.monotonic() - start)
         return session
 
@@ -172,6 +179,19 @@ def exercise(stack, root, db):
     revision = inventory()["scan_session_id"]
     (root / COMPETITOR).write_bytes((root / PRIMARY).read_bytes() + b"new")
     assert evidence(db, select(PRIMARY, revision), PRIMARY) == original
+    # Alter the interior of a known Matroska metadata field. Preserve the
+    # inode, length, mtime and decodability of the generated primary.
+    movie = root / PRIMARY
+    before = movie.stat()
+    marker = movie.read_bytes().index(b"verification-fixture")
+    with movie.open("r+b") as stream:
+        stream.seek(marker + 5)
+        stream.write(b"X")
+    os.utime(movie, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = movie.stat()
+    assert (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns)
+    refreshed = evidence(db, select(PRIMARY, revision), PRIMARY)
+    assert refreshed[1]["content_hash"] != original[1]["content_hash"]
     latest = inventory()["scan_session_id"]
     assert members(revision, PRIMARY) == SIDECARS
     pinned, = db.execute("SELECT inventory_session_id FROM verification_membership "
@@ -187,7 +207,7 @@ def exercise(stack, root, db):
             "inventory_directory_count": len(walked), "inventory_payload_count": len(files),
             "verification_directory_count": len(dirs), "verification_payload_count": len(accessed),
             "verification_directories": dirs, "verification_payload_paths": accessed,
-            "full_evidence_parity": True, "reassignment": True, "fresh_smb_counters": "unavailable"}
+            "restored_mtime_refresh": True, "full_evidence_parity": True, "reassignment": True, "fresh_smb_counters": "unavailable"}
 
 
 def main():
@@ -204,6 +224,7 @@ def main():
             (root / name).mkdir(parents=True)
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
                         "color=size=32x32:rate=1:duration=1", "-c:v", "libx264", "-threads", "1",
+                        "-metadata", "comment=verification-fixture",
                         root / PRIMARY], check=True, timeout=30)
         media = (root / PRIMARY).read_bytes()
         (root / SUBTITLE).write_text("1\n00:00:00,000 --> 00:00:00,900\nTest\n")
