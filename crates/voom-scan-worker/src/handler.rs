@@ -199,16 +199,18 @@ async fn run_scan(
     inventory: Option<tokio::sync::mpsc::Sender<WalkFile>>,
 ) -> Result<WalkOutcome, ScanWorkerError> {
     let root = PathBuf::from(&request.provider_locator);
-    let extension_allowlist = request.extension_allowlist.clone();
-    let patterns = request.patterns.clone();
-    let scope = request.scope.clone();
+    let request = request.clone();
     let walked = tokio::task::spawn_blocking(move || {
+        if matches!(request.scope, voom_core::ScanScope::Verify(_)) || request.membership.is_some()
+        {
+            return crate::walk::verify_group(&root, &request);
+        }
         walk_root(
             &root,
-            &extension_allowlist,
-            &patterns,
+            &request.extension_allowlist,
+            &request.patterns,
             &progress,
-            &scope,
+            &request.scope,
             inventory,
         )
     })

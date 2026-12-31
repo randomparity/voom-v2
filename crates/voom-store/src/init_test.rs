@@ -13,7 +13,7 @@ async fn init_in_memory_applies_every_embedded_migration() {
     let pool = connect("sqlite::memory:").await.unwrap();
     let report = init_on(&pool).await.unwrap();
     assert!(!report.already_initialized);
-    assert_eq!(expected_migrations(), 25);
+    assert_eq!(expected_migrations(), 26);
     assert_eq!(report.migrations_applied, expected_migrations());
 }
 
@@ -650,8 +650,9 @@ async fn migration_0037_preserves_every_scheduler_decision_column_index_and_sequ
     // (tool runs), 0052 (policy decisions), 0053 (profile deinterlacing),
     // 0054 (profile tuning), 0055 (profile encoder options), 0056 (kept originals),
     // 0057 (original swaps), 0058 (deleting held files), 0059 (inventory), 0060 (membership),
-    // 0061 (quality checks), 0062 (quality verdicts), and 0063 (film pictures).
-    assert_eq!(report.migrations_applied, 24);
+    // 0061 (quality checks), 0062 (quality verdicts), 0063 (film pictures),
+    // and 0066 (verification membership).
+    assert_eq!(report.migrations_applied, 25);
 
     // Every pre-existing column value survives, and the new column is NULL.
     let row = sqlx::query("SELECT * FROM scheduler_decisions WHERE id = 41")

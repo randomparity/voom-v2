@@ -130,6 +130,10 @@ const MIGRATION_0062_SQL: &str = include_str!("../../../migrations/0062_quality_
 const MIGRATION_0063_SQL: &str =
     include_str!("../../../migrations/0063_video_profile_deinterlace_film.sql");
 
+/// Migration 0066 (physical version 26) pins direct verification to a completed group.
+const MIGRATION_0066_SQL: &str =
+    include_str!("../../../migrations/0066_verification_membership.sql");
+
 /// Embedded migration set, constructed without the `sqlx::migrate!` macro.
 ///
 /// We don't use sqlx's `macros` feature: it pulls `sqlx-macros-core`, which
@@ -318,6 +322,13 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
             Cow::Borrowed("video_profile_deinterlace_film"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0063_SQL),
+            false,
+        ),
+        Migration::new(
+            26,
+            Cow::Borrowed("verification_membership"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0066_SQL),
             false,
         ),
     ]),

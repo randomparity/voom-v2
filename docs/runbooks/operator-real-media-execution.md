@@ -429,11 +429,12 @@ VideoToolbox keeps claim/crash/retirement checks in a separate database.
 ### 3. Scan the library
 
 For a large first import, start with metadata. Back up an existing database
-before applying migrations with `voom init`. Inventory groups use migration
-0060. Follow the [release procedure](../release-process.md) to stop ticket
-creation, drain unfinished media work and finish or cancel older inventories
-before switching versions in either direction. Deploy protocol 23 on the
-CLI, API, agents, workers and custom quality scorers together.
+before applying migrations with `voom init`. Direct verification uses migration
+0066 (physical 26). Follow the [release procedure](../release-process.md) to
+stop ticket creation, drain unfinished media work and finish or cancel scans
+before switching versions in either direction. Deploy protocol 24 on the
+CLI, API, agents, workers and custom quality scorers together. Restore the
+backup and prior binaries for rollback. Re-inventory legacy roots.
 
 ```
 voom scan --root <storage-root-id> --inventory-only
@@ -457,11 +458,26 @@ keeps accepted sightings and publishes no new groups. Buffered sightings
 can be lost. If the lease expires or the walk fails, inspect the session,
 resolve the cause and request another inventory when the root is idle.
 
-Wait for the root to be idle before requesting verification. The request
-returns a session ID and ticket ID. The owner rechecks the directory tree for
-sidecar matches, then processes only the chosen movie and its sidecars. Check
-the session for success. No background sweep starts on its own. An inventory
-that encounters unreadable directories fails and retains accepted sightings.
+Wait for the root to be idle before requesting verification. Check
+`membership_session_id` on the listing and again on the response alongside
+the new session and ticket IDs. The response identifies the completed
+inventory used for this request. The owner checks access and metadata for
+the named movie and its saved sidecars before hashing and after probing.
+Verification never enumerates the tree. A newly added, closer match stays
+undiscovered until another inventory. Repeat requests read the group afresh.
+
+Check the session for success. For a missing ID, list the root again. For
+a stale entry or changed group, check access and root settings, run a complete
+inventory and select the listed entry again. A later inventory attempt, even
+an interrupted one, or a later full sighting of that path requires a fresh
+inventory. No background sweep starts on its own.
+
+To exercise this flow on Linux with FFmpeg, FFprobe and the local debug
+binaries, run `python3 scripts/inventory-membership.py`. It generates 5,463
+primaries under the checkout's test temp root. Linux access watches count
+unique paths, with no measurement of read volume or SMB traffic. Local
+elapsed times cover the inventory and full scan commands through completion
+and the first verification request through observed session success.
 
 Inventory withholds changed and missing addresses from new policy inputs until verified again. To verify
 the whole root, refresh snapshots and reconcile missing locations, run a

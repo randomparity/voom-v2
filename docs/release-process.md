@@ -210,6 +210,16 @@ and custom quality scorers together. This change uses migration 0060 and adds no
 migration. Back up the database before upgrading. Restore that backup to return
 to a writer that cannot maintain inventory membership.
 
+**Direct verification / protocol 24 (ADR 0188).** Stored `media_dispatch.schema`
+advances from 23 to 24. Before changing versions, stop ticket creation, finish
+or cancel scans including inventory and verification, and drain or explicitly
+resolve unfinished media work as described for protocol 5. Back up SQLite.
+Upgrade the CLI, API, agents, bundled workers and custom quality scorers together.
+Apply migration 0066 (physical 26) with `voom init` before restarting services.
+Earlier sessions have no verification binding. Re-inventory legacy roots before
+selecting an entry. To roll back, restore the pre-upgrade backup and matching
+binaries. Earlier binaries reject the migrated database with `DB_SCHEMA_TOO_NEW`.
+
 `tickets.payload` carries a breaking change under this contract (ADR 0069): a
 byte-touching workflow ticket now requires a `declared_artifact_access` declaration, and a
 row written before that binary no longer decodes. No backfill is possible — the

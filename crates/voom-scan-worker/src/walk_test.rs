@@ -857,7 +857,10 @@ fn a_file_that_is_left_out_cannot_be_verified() {
     let error = scan_with(dir.path(), &[], &["trash"], &scope).unwrap_err();
 
     assert!(error.message.contains("leave this file out"), "{error}");
-    assert!(scan_with(dir.path(), &[], &["other"], &scope).is_ok());
+    assert!(
+        scan_with(dir.path(), &[], &["other"], &scope).is_err(),
+        "verification cannot fall back to a root walk"
+    );
 }
 
 #[test]

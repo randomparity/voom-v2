@@ -25,6 +25,7 @@ pub struct InventoryEntry {
     pub size_bytes: u64,
     pub modified_at: String,
     pub last_session_id: ScanSessionId,
+    pub membership_session_id: Option<ScanSessionId>,
     pub verified_at: Option<String>,
     pub missing: bool,
     pub stale_root: bool,
@@ -109,12 +110,25 @@ pub(super) async fn finish_in_tx(
 }
 
 const SELECT_ENTRY: &str =
-    "SELECT i.id, i.storage_root_id, i.last_session_id, i.verified_at, i.missing,
+    "SELECT i.id, i.storage_root_id, i.last_session_id, i.verified_at, i.missing, i.membership_session_id,
+    (SELECT max(id) FROM scan_sessions WHERE storage_root_id=i.storage_root_id AND scope='inventory') AS latest_inventory,
+    g.session_id AS grouped_revision, v.inventory_session_id AS verified_revision,
+    l.id AS verification_lease, s.scope, s.target_locator,
     o.provider_relative_locator, o.size_bytes, o.modified_at, s.storage_root_id AS observed_root,
     s.root_epoch AS observed_epoch, r.root_epoch AS current_epoch
-    FROM inventory_entries i JOIN scan_sessions s ON s.id = i.last_session_id
-    JOIN library_roots r ON r.id = i.storage_root_id
-    JOIN scan_observations o ON o.scan_session_id = i.last_session_id
+    FROM inventory_entries i LEFT JOIN scan_sessions s ON s.id = i.last_session_id
+    LEFT JOIN library_roots r ON r.id = i.storage_root_id
+    LEFT JOIN scan_sessions source ON source.id=i.membership_session_id
+        AND source.scope='inventory' AND source.status='succeeded'
+        AND source.storage_root_id=i.storage_root_id AND source.scoped_lease_id IS NOT NULL
+    LEFT JOIN inventory_groups g ON g.session_id=source.id
+        AND g.primary_locator=i.provider_relative_locator
+    LEFT JOIN verification_membership v ON v.session_id=i.last_session_id
+    LEFT JOIN verification_groups chosen ON chosen.inventory_session_id=v.inventory_session_id
+        AND chosen.primary_locator=v.primary_locator AND chosen.primary_locator=i.provider_relative_locator
+    LEFT JOIN leases l ON l.id=v.lease_id AND l.ticket_id=v.ticket_id
+        AND chosen.inventory_session_id IS NOT NULL
+    LEFT JOIN scan_observations o ON o.scan_session_id = i.last_session_id
     AND o.provider_relative_locator = i.provider_relative_locator";
 
 fn entry_state(row: &sqlx::sqlite::SqliteRow) -> Result<(bool, Option<OffsetDateTime>), VoomError> {
@@ -142,16 +156,47 @@ fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<InventoryEntry, VoomError> {
     let (missing, verified_at) = entry_state(row)?;
     let verified_at = verified_at.map(iso8601).transpose()?;
     let stale = checked_u64(row, "observed_epoch")? != checked_u64(row, "current_epoch")?;
+    let revision = super::optional_scan_session_id(row, "membership_session_id")?;
+    let latest = super::optional_scan_session_id(row, "latest_inventory")?;
+    let last_session_id = ScanSessionId(checked_u64(row, "last_session_id")?);
+    let locator = ProviderRelativeLocator::parse_database(
+        "inventory locator",
+        &string_column(row, "provider_relative_locator")?,
+    )?;
+    let grouped = super::optional_scan_session_id(row, "grouped_revision")?;
+    if revision != grouped || revision.is_some_and(|id| id > last_session_id) {
+        return Err(VoomError::database("invalid inventory revision reference"));
+    }
+    // A pre-upgrade verification performed a new walk. It could have
+    // followed a full sighting, so it cannot vouch for an earlier group.
+    let verified = super::optional_scan_session_id(row, "verified_revision")?;
+    let lease = super::optional_u64_column(row, "verification_lease")?;
+    let source = match (decode_scope(row)?, verified) {
+        (ScanScope::Inventory, None) => Some(last_session_id),
+        (ScanScope::Full, None) => None,
+        (ScanScope::Verify(target), pin) if target == locator => {
+            if pin.is_some() != lease.is_some()
+                || pin.is_some_and(|id| id >= last_session_id)
+                || pin.zip(revision).is_some_and(|(a, b)| a != b)
+            {
+                return Err(VoomError::database(
+                    "invalid verification membership reference",
+                ));
+            }
+            pin
+        }
+        _ => return Err(VoomError::database("invalid inventory sighting linkage")),
+    };
+    let membership_session_id =
+        revision.filter(|id| !stale && !missing && Some(*id) == latest && Some(*id) == source);
     Ok(InventoryEntry {
+        membership_session_id,
         id: InventoryEntryId(checked_u64(row, "id")?),
         storage_root_id: root,
-        provider_relative_locator: ProviderRelativeLocator::parse_database(
-            "inventory locator",
-            &string_column(row, "provider_relative_locator")?,
-        )?,
+        provider_relative_locator: locator,
         size_bytes: checked_u64(row, "size_bytes")?,
         modified_at: iso8601(timestamp_column(row, "modified_at")?)?,
-        last_session_id: ScanSessionId(checked_u64(row, "last_session_id")?),
+        last_session_id,
         verified_at: if stale { None } else { verified_at },
         missing,
         stale_root: stale,
@@ -4889,16 +4934,22 @@ impl SqliteScanSessionRepo {
         tx: &mut StoreTx<'_>,
         id: InventoryEntryId,
     ) -> Result<InventoryEntry, VoomError> {
+        let not_found = || {
+            VoomError::NotFound(format!(
+                "inventory entry {id} not found. Run scan --root <id> --inventory-only and inventory list --root <id>"
+            ))
+        };
         let row = sqlx::query(&format!("{SELECT_ENTRY} WHERE i.id = ?"))
-            .bind(i64_from_u64(id.0, "inventory ID")?)
+            .bind(i64::try_from(id.0).map_err(|_| not_found())?)
             .fetch_optional(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("inspect inventory", e))?
-            .ok_or_else(|| VoomError::NotFound(format!("inventory entry {id} not found")))?;
+            .ok_or_else(not_found)?;
         let item = entry(&row)?;
-        if item.missing || item.stale_root {
+        if item.membership_session_id.is_none() {
             return Err(VoomError::Conflict(format!(
-                "inventory entry {id} is missing or stale"
+                "inventory entry {id} is missing, stale or has no current group. Run scan --root {0} --inventory-only and inventory list --root {0}",
+                item.storage_root_id
             )));
         }
         Ok(item)

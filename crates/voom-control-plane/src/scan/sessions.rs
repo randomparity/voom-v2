@@ -102,6 +102,8 @@ pub struct RemoteScanReconciliationInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteScanStartOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<voom_core::InventoryGroup>,
     pub scan_session_id: ScanSessionId,
     pub status: ScanSessionStatus,
     pub owner_incarnation_id: NodeIncarnationId,
@@ -226,6 +228,16 @@ impl ControlPlane {
             .reserve_scan_replay_in_tx(&mut tx, &input.replay(ROUTE_SCAN_START), now)
             .await?;
         if let Some(replay) = replay {
+            // Rejected starts can predate the session. Keep the normal replay
+            // path for those and for undecodable responses.
+            if let RemoteMutationReplay::Ok { data } = &replay
+                && let Ok(outcome) = RemoteScanStartOutcome::deserialize(data)
+            {
+                self.check_start_replay(&mut tx, &input, lease, &outcome)
+                    .await?;
+                commit_tx(tx).await?;
+                return Ok(outcome);
+            }
             return self
                 .finish_scan_replay(tx, &input.replay(ROUTE_SCAN_START), replay, "scan start")
                 .await;
@@ -259,14 +271,17 @@ impl ControlPlane {
                 .stale_remote_scan(tx, &input.replay(ROUTE_SCAN_START), session, error, now)
                 .await;
         }
-        if let Err(error) = self
+        let membership = match self
             .require_scan_lease_in_tx(&mut tx, &session, input.incarnation_id, lease, now)
             .await
         {
-            return self
-                .finish_scan_error(tx, &input.replay(ROUTE_SCAN_START), error)
-                .await;
-        }
+            Ok(group) => group,
+            Err(error) => {
+                return self
+                    .finish_scan_error(tx, &input.replay(ROUTE_SCAN_START), error)
+                    .await;
+            }
+        };
         let started = self
             .scan_session_repo()
             .start_in_tx(
@@ -278,11 +293,50 @@ impl ControlPlane {
             )
             .await?;
         append_lifecycle_event(self, &mut tx, &started, now).await?;
-        let outcome = start_outcome(&started)?;
+        let mut outcome = start_outcome(&started)?;
+        outcome.membership = membership;
         self.complete_scan_ok_in_tx(&mut tx, &input.replay(ROUTE_SCAN_START), &outcome)
             .await?;
         commit_tx(tx).await?;
         Ok(outcome)
+    }
+
+    async fn check_start_replay(
+        &self,
+        tx: &mut StoreTx<'_>,
+        input: &RemoteScanStartInput,
+        lease: Option<voom_core::LeaseId>,
+        outcome: &RemoteScanStartOutcome,
+    ) -> Result<(), VoomError> {
+        let invalid = || VoomError::database("scan start replay contradicts historical binding");
+        let session = self
+            .scan_session_repo()
+            .get_in_tx(tx, input.scan_session_id)
+            .await?
+            .ok_or_else(invalid)?;
+        let pin = SqliteScanSessionRepo::verification_pin_in_tx(tx, &session).await?;
+        if outcome.scan_session_id != session.id
+            || session.owner_node_id != input.node_id
+            || session.owner_incarnation_id != Some(input.incarnation_id)
+            || outcome.owner_incarnation_id != input.incarnation_id
+            || outcome.status != ScanSessionStatus::Running
+            || outcome.location_high_watermark_id != session.location_high_watermark_id
+        {
+            return Err(invalid());
+        }
+        match (pin, &session.scope, &outcome.membership) {
+            (Some(pin), ScanScope::Verify(path), Some(group))
+                if pin.lease_id == lease
+                    && lease.is_some()
+                    && &group.primary.provider_relative_locator == path
+                    && super::run::group_digest(pin.inventory_session_id, group)? == pin.digest =>
+            {
+                Ok(())
+            }
+            (None, ScanScope::Verify(_), None) if lease.is_some() => Err(invalid()),
+            (None, _, None) => Ok(()),
+            _ => Err(invalid()),
+        }
     }
 
     /// Accept one ordered observation batch or return its exact accepted replay.
@@ -739,20 +793,25 @@ impl ControlPlane {
                 .stale_remote_scan(tx, &replay, session, error, now)
                 .await;
         }
-        if let Err(error) = self
+        let membership = match self
             .require_scan_lease_in_tx(&mut tx, &session, input.incarnation_id, None, now)
             .await
         {
-            return self.finish_scan_error(tx, &replay, error).await;
-        }
+            Ok(group) => group,
+            Err(error) => return self.finish_scan_error(tx, &replay, error).await,
+        };
         let valid = match &session.scope {
             ScanScope::Full => true,
             ScanScope::Inventory => input.observations.iter().all(|o| {
                 o.evidence.is_none()
                     && voom_core::InventoryMember::allows_locator(&o.provider_relative_locator)
             }),
-            ScanScope::Verify(path) => matches!(input.observations.as_slice(), [one] if
-                input.sequence == 0 && &one.provider_relative_locator == path && one.evidence.is_some()),
+            ScanScope::Verify(_) => {
+                matches!(
+                    (input.observations.as_slice(), membership.as_ref()),
+                    ([one], Some(group)) if input.sequence == 0 && matches_inventory(one, group)
+                )
+            }
         };
         if !valid {
             return self
@@ -820,7 +879,9 @@ impl ControlPlane {
             now,
         )
         .await?;
-        if matches!(session.scope, ScanScope::Verify(_)) && summary.published != 1 {
+        if matches!(session.scope, ScanScope::Verify(_))
+            && (summary.published != 1 || summary.skipped_sidecar)
+        {
             return Err(VoomError::Conflict(
                 "verification blocked by a protected location".to_owned(),
             ));
@@ -1202,6 +1263,35 @@ fn error_with_stale_context(error: VoomError, id: ScanSessionId) -> VoomError {
     }
 }
 
+fn matches_inventory(observation: &ScanObservation, group: &voom_core::InventoryGroup) -> bool {
+    let Some(evidence) = &observation.evidence else {
+        return false;
+    };
+    let primary = &group.primary;
+    observation.provider_relative_locator == primary.provider_relative_locator
+        && observation.provider_object_identity == primary.provider_object_identity
+        && observation.size_bytes == primary.size_bytes
+        && voom_core::format_iso8601(observation.modified_at) == primary.modified_at
+        && evidence.size_bytes == primary.size_bytes
+        && OffsetDateTime::parse(
+            &evidence.modified_at,
+            &time::format_description::well_known::Rfc3339,
+        ) == Ok(observation.modified_at)
+        && evidence.file_key.is_some_and(|key| {
+            format!("dev={};ino={}", key.dev, key.ino) == primary.provider_object_identity
+        })
+        && evidence.sidecars.len() == group.sidecars.len()
+        && evidence
+            .sidecars
+            .iter()
+            .zip(&group.sidecars)
+            .all(|(seen, saved)| {
+                seen.provider_relative_locator == saved.provider_relative_locator.as_str()
+                    && Some(seen.role.as_str()) == saved.kind.as_deref()
+                    && seen.size_bytes == saved.size_bytes
+            })
+}
+
 fn start_outcome(session: &ScanSession) -> Result<RemoteScanStartOutcome, VoomError> {
     let owner_incarnation_id = session.owner_incarnation_id.ok_or_else(|| {
         VoomError::database(format!(
@@ -1210,6 +1300,7 @@ fn start_outcome(session: &ScanSession) -> Result<RemoteScanStartOutcome, VoomEr
         ))
     })?;
     Ok(RemoteScanStartOutcome {
+        membership: None,
         scan_session_id: session.id,
         status: session.status,
         owner_incarnation_id,
