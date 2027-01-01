@@ -35,7 +35,9 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > the held file. Compare adjacent discoveries and groups, allowing an
 > equal-size legacy file to remain unheld on first insertion. A changed
 > group repeats the lookup. Later verification starts can constrain when
-> the file arrived. A single departure can rule out new local lookups
+> the file arrived. Bound the held file and the live occupant separately.
+> After a required arrival uses the last move, an exact local start
+> fixes the live address. A single departure can rule out new local lookups
 > while leaving an earlier hold intact. #1473 owns omission feasibility,
 > missing entries, survivor protection and retirement validation.
 >

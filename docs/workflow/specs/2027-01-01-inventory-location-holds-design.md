@@ -31,11 +31,21 @@ envelopes. No schema change. Metadata alone cannot authorize operations.
   publisher's start as the initial allocation bound. A later verification
   can constrain earlier acquisition even after the final inventory. It
   cannot make a path missing.
-- A live immobile location or one still witnessed at a later start
-  constrains the address from its allocation. A lower mark excludes
-  earlier presence. A prior higher allocation mark may make that
-  exclusion contradictory. Keep root presence separate from occupancy
-  of a particular path.
+- For each entry, follow the held file and today's live occupant
+  independently through those same starts. Even an empty hold requires
+  checking that occupant. A higher mark proves allocation, an exact
+  mark requires local presence, and a lower mark after allocation
+  requires absence. Count each forced arrival once. Repeated exclusions
+  need no further moves until a local witness or an acquisition.
+- Once an exact local start spends the last available move on arrival,
+  the file must occupy its current address from then on. If a move
+  remains it can be renamed later. If arrival is only required after
+  the lookup, allow later occupancy. A lower mark before allocation
+  alone cannot require travel.
+- An immobile location fixes the address from allocation through
+  its last proven presence, including a later witness before retirement.
+  A lower mark during that interval is contradictory. A movable file
+  can appear at several starts before a same-root rename.
 - Deduct retirement from the location epoch before counting moves. A
   same-root rename leaves the file on that root. A departure and return
   require two moves. A single departure after proven allocation and a
