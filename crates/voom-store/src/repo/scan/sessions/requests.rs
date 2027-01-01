@@ -277,12 +277,7 @@ impl SqliteScanSessionRepo {
             }
             ScanScope::Full => {}
         }
-        let routing = match checked_u32(row, "failed_by_routing")? {
-            0 => false,
-            1 => true,
-            _ => return Err(invalid()),
-        };
-        validate_outcome(request, &session, &ticket, routing, n == total)?;
+        validate_outcome(request, &session, &ticket, row, n == total)?;
         request.attempts = n;
         request.scan_session_id = Some(session_id);
         request.ticket_id = Some(ticket_id);
@@ -415,9 +410,14 @@ fn validate_outcome(
     request: &ScanRequest,
     session: &ScanSession,
     ticket: &Ticket,
-    routing: bool,
+    attempt: &SqliteRow,
     current: bool,
 ) -> Result<(), VoomError> {
+    let routing = match checked_u32(attempt, "failed_by_routing")? {
+        0 => false,
+        1 => true,
+        _ => return Err(invalid()),
+    };
     let reason = session
         .terminal_reason
         .as_ref()
@@ -593,26 +593,10 @@ pub(super) async fn check_prior_dispatches(
 ) -> Result<(), VoomError> {
     let ids: Vec<_> = page.iter().map(|(s, _)| s.id).collect();
     let attempts = attempt_rows(tx, &ids).await?;
-    let mut keys = Vec::with_capacity(page.len());
-    let mut waits = Vec::new();
-    for ((session, pin), row) in page.iter().zip(attempts) {
-        let binding =
-            publication_value(decode_evidence_binding(&row, session))?.ok_or_else(invalid)?;
-        binding.check_pin(pin)?;
-        if let Some(mut request) = binding.request
-            && let Some(walk) = request.waiting_for_session_id
-        {
-            // Only a retryable first attempt without observations can
-            // acquire a later dependency. Every sighting here was accepted.
-            if walk >= session.id {
-                return Err(invalid());
-            }
-            request.scan_session_id = Some(session.id);
-            waits.push((walk, request));
-        }
-        keys.push(i64_from_u64(pin.ticket_id.0, "prior verification ticket")?);
-    }
-    check_prior_walks(tx, &waits).await?;
+    let keys = page
+        .iter()
+        .map(|(_, pin)| i64_from_u64(pin.ticket_id.0, "prior verification ticket"))
+        .collect::<Result<Vec<_>, _>>()?;
     let rows = sqlx::query(DISPATCH_SQL)
         .bind(super::serialize_json(&keys, "prior verification tickets")?)
         .fetch_all(tx.raw_conn())
@@ -621,7 +605,11 @@ pub(super) async fn check_prior_dispatches(
     if rows.len() != page.len() {
         return Err(invalid());
     }
-    for ((session, pin), row) in page.iter().zip(&rows) {
+    let mut waits = Vec::new();
+    for (((session, pin), attempt), row) in page.iter().zip(&attempts).zip(&rows) {
+        let binding =
+            publication_value(decode_evidence_binding(attempt, session))?.ok_or_else(invalid)?;
+        binding.check_pin(pin)?;
         let ticket = publication_value(row_to_ticket(row))?;
         if ticket.id != pin.ticket_id {
             return Err(invalid());
@@ -633,8 +621,26 @@ pub(super) async fn check_prior_dispatches(
             pin.lease_id,
             true,
         ))?;
+        if let Some(mut request) = binding.request {
+            // Match the ordinary reader's count before this attempt. Only
+            // an empty first attempt can be retried, so a sighting is final.
+            let number = checked_u32(attempt, "attempt")?;
+            let total = checked_u32(attempt, "attempts")?;
+            request.attempts = number.checked_sub(1).ok_or_else(invalid)?;
+            publication_value(validate_outcome(
+                &request,
+                session,
+                &ticket,
+                attempt,
+                number == total,
+            ))?;
+            if let Some(walk) = request.waiting_for_session_id {
+                request.scan_session_id = Some(session.id);
+                waits.push((walk, request));
+            }
+        }
     }
-    Ok(())
+    check_prior_walks(tx, &waits).await
 }
 
 struct EvidenceBinding {

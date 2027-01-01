@@ -5507,6 +5507,88 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_repeat_published_attempt_cannot_precede_another_attempt() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        let first = verify_keyed_group(&f).await;
+        let second = verify_keyed_group(&f).await;
+        verify_keyed_group(&f).await;
+        let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        select_entry(&f, page[1].id).await;
+        // Both published, so the second cannot be a retry of the first.
+        // Keep both tickets and both directions of the request link intact.
+        let request: i64 = sqlx::query_scalar("SELECT request_id FROM scan_sessions WHERE id=?")
+            .bind(i64::try_from(first.0).unwrap())
+            .fetch_one(cp.pool_for_test())
+            .await
+            .unwrap();
+        for sql in [
+            "UPDATE scan_request_attempts SET request_id=?,attempt=2 WHERE session_id=?",
+            "UPDATE scan_sessions SET request_id=? WHERE id=?",
+        ] {
+            let changed = sqlx::query(sql)
+                .bind(request)
+                .bind(i64::try_from(second.0).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+        }
+        assert!(matches!(
+            cp.scan_request(voom_core::ScanRequestId(u64::try_from(request).unwrap()))
+                .await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_repeat_published_attempt_cannot_claim_routing_failure() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        let first = verify_keyed_group(&f).await;
+        verify_keyed_group(&f).await;
+        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        select_entry(&f, page[1].id).await;
+        sqlx::query("UPDATE scan_request_attempts SET failed_by_routing=1 WHERE session_id=?")
+            .bind(i64::try_from(first.0).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_repeat_published_attempt_after_empty_retry_and_upgrade() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        // A requestless 0066 selection followed by a genuine retry. Its
+        // interrupted first attempt never delivered evidence.
+        upgraded_pin(&f).await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let (interrupted, _) = select_entry(&f, entry).await;
+        let request = request_state(&f, entry).await.0;
+        f.clock.advance(Duration::seconds(6));
+        cp.remote_recover(cp.clock().now()).await.unwrap();
+        let published = verify_keyed_group(&f).await;
+        assert_ne!(published, interrupted);
+        assert_eq!(
+            request_state(&f, entry).await,
+            (request, "succeeded".into(), 2)
+        );
+        let repeat = verify_keyed_group(&f).await;
+        let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert_eq!(page[0].last_session_id, repeat);
+        assert!(page[0].verified_at.is_some());
+        select_entry(&f, page[1].id).await;
+        assert!(matches!(
+            cp.request_inventory_verification(entry, 30).await.unwrap(),
+            ScanRunOutcome::Queued(_)
+        ));
+    }
+
+    #[tokio::test]
     async fn inventory_repeat_checks_the_preexisting_location_at_each_start() {
         let f = fixture().await;
         publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
@@ -6257,7 +6339,9 @@ mod batch_publication {
         cp.complete_scan_session(complete_input(f, id, &format!("done-{id}"), Some(0), 1))
             .await
             .unwrap();
-        cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+        cp.release_lease(lease.id, json!({}), cp.clock().now())
+            .await
+            .unwrap();
         id
     }
 
