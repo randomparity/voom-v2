@@ -1304,6 +1304,12 @@ async fn migration_0068_binds_only_existing_timestamps() {
          VALUES (9000001,'one.mkv',3,'1970-01-01T00:00:02Z'),(9000001,'workflow-fixture.mkv',3,NULL),
                 (9000001,'future.mkv',3,'1970-01-01T00:00:02Z'),(9000001,'zero.mkv',3,'1970-01-01T00:00:02Z');"
     ).execute(&pool).await.unwrap();
+    // The unverified sighting differs in size from the seeded live file.
+    // Its first inventory lookup must withhold that file on both schemas.
+    sqlx::query("UPDATE inventory_entries SET withheld_location_id=9000001 WHERE id=2")
+        .execute(&pool)
+        .await
+        .unwrap();
     crate::init::init_on(&pool).await.unwrap();
     let publishers: Vec<Option<i64>> =
         sqlx::query_scalar("SELECT verified_session_id FROM inventory_entries ORDER BY id")
@@ -1324,7 +1330,7 @@ async fn migration_0068_binds_only_existing_timestamps() {
             .await,
         Err(voom_core::VoomError::Database { .. })
     ));
-    sqlx::query("UPDATE inventory_entries SET verified_session_id=2,verified_at='1970-01-01T00:00:02Z' WHERE id=2")
+    sqlx::query("UPDATE inventory_entries SET withheld_location_id=NULL,verified_session_id=2,verified_at='1970-01-01T00:00:02Z' WHERE id=2")
         .execute(&pool).await.unwrap();
     assert!(matches!(
         repo.inventory_page(root, None, 2).await,

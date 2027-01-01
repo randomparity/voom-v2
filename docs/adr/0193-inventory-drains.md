@@ -31,6 +31,21 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > `inventory_projection_cannot_be_restored_across_an_omission`. Detecting
 > this requires reading intervening walks in the same transaction.
 
+> Amendment for #1471. Track which active relist could have acquired
+> the held file. Compare adjacent discoveries and groups, allowing an
+> equal-size legacy file to remain unheld on first insertion. A changed
+> group repeats the lookup. Later verification starts can constrain when
+> the file arrived. Bound the held file and the live occupant separately.
+> After a required arrival uses the last move, an exact local start
+> fixes the live address. A single departure can rule out new local lookups
+> while leaving an earlier hold intact. #1473 owns omission feasibility,
+> missing entries, survivor protection and retirement validation.
+>
+> **Check only the final sighting.** A matching relist can retain the
+> lookup made when a group changed. See the writer in
+> `sessions/membership.rs` and the earlier-lookup regression
+> `inventory_projection_verification_excludes_an_earlier_acquisition`.
+
 ## Context
 
 Operators can select a movie while another request occupies the root.

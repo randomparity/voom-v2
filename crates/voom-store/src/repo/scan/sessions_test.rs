@@ -12,7 +12,7 @@ use crate::test_support::{
     T0, fresh_initialized_pool_at, seed_test_storage_root, with_check_constraints_disabled,
 };
 
-async fn fresh_pool() -> (sqlx::SqlitePool, voom_test_support::TempDatabase) {
+pub(super) async fn fresh_pool() -> (sqlx::SqlitePool, voom_test_support::TempDatabase) {
     let tmp = voom_test_support::TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
     (pool, tmp)
@@ -166,7 +166,7 @@ async fn scan_session_capacity_typed_read_rejects_coherent_over_cap_counters() {
     );
 }
 
-async fn insert_requested_session(pool: &sqlx::SqlitePool) -> i64 {
+pub(super) async fn insert_requested_session(pool: &sqlx::SqlitePool) -> i64 {
     sqlx::query(
         "INSERT INTO scan_sessions (\
              storage_root_id, root_epoch, owner_node_id, status, idle_timeout_seconds, \
@@ -6987,6 +6987,11 @@ mod inventory {
                 .fetch_all(w.tx.raw_conn())
                 .await
                 .unwrap();
+        assert!(
+            plan.iter().any(|(_, _, _, step)| step.contains("inventory_retirements")
+                && step.contains("storage_root_id=? AND provider_relative_locator=? AND retired_by_scan_session_id=?")),
+            "{plan:#?}"
+        );
         for index in ["inventory_walks", "inventory_completed"] {
             assert!(
                 plan.iter().any(|(_, _, _, step)| step.contains(index)
@@ -7188,6 +7193,20 @@ mod inventory {
         listing_costs(&mut w).await
     }
 
+    async fn trailing_verification_steps(starts: usize) -> [usize; 2] {
+        let mut w = Walks::new().await;
+        let listing = w.start(ScanScope::Inventory).await;
+        w.record(listing, movies(), false).await.unwrap();
+        w.finish(listing).await;
+        for _ in 0..starts {
+            let id = w
+                .start(ScanScope::Verify(film(1).provider_relative_locator))
+                .await;
+            w.interrupt(id).await;
+        }
+        listing_costs(&mut w).await
+    }
+
     async fn legacy_omission_steps(width: usize) -> [usize; 2] {
         let (pool, db) = fresh_pool().await;
         remove_batch_update_guard(&pool).await;
@@ -7285,6 +7304,11 @@ mod inventory {
                 listing_steps(128, 1, false).await,
             ),
             (
+                "starts after the last lookup",
+                trailing_verification_steps(1).await,
+                trailing_verification_steps(128).await,
+            ),
+            (
                 "omitted batch",
                 [one, page],
                 listing_steps(1, 1000, false).await,
@@ -7307,6 +7331,85 @@ mod inventory {
                 "{source}, thousands of steps: {base} -> {more}, {shared} -> {larger}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_later_start_can_witness_the_retired_occupant() {
+        let mut w = Walks::new().await;
+        w.selected().await;
+        w.legacy(film(2), false).await;
+        w.legacy(film(2), false).await;
+        w.retire(w.location).await;
+        let entry = voom_core::InventoryEntryId(1);
+        // The retired file was live through the second start. That proves
+        // the first changed listing held it even without a retiring walk.
+        SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, entry)
+            .await
+            .unwrap();
+        sqlx::query(LOST_HOLD)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        assert!(matches!(
+            SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, entry).await,
+            Err(VoomError::Database { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_first_legacy_listing_can_follow_a_retirement() {
+        let mut w = Walks::new().await;
+        let source = w.start(ScanScope::Full).await;
+        w.repo
+            .accepted_batch_in_tx(&mut w.tx, batch(source, 0, 'a', vec![full(1)]))
+            .await
+            .unwrap();
+        w.finish(source).await;
+        let gap = w.start(ScanScope::Full).await;
+        w.finish(gap).await;
+        w.alias("film.mkv").await;
+        // No earlier inventory entry existed. The first matching legacy
+        // listing need not hold a replacement with the same size.
+        w.legacy(film(1), false).await;
+        assert_eq!(w.proof().await, (None, None));
+        w.tx.commit().await.unwrap();
+        assert!(
+            w.repo.inventory_page(w.root, None, 1).await.unwrap()[0]
+                .verified_at
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_legacy_listing_requires_a_differently_sized_successor() {
+        let mut w = Walks::new().await;
+        let source = w.start(ScanScope::Full).await;
+        w.repo
+            .accepted_batch_in_tx(&mut w.tx, batch(source, 0, 'a', vec![full(1)]))
+            .await
+            .unwrap();
+        w.finish(source).await;
+        let gap = w.start(ScanScope::Full).await;
+        w.finish(gap).await;
+        let successor = w.alias("film.mkv").await;
+        w.legacy(film(2), false).await;
+        assert_eq!(w.proof().await, (None, Some(successor)));
+        let entry = sqlx::query_scalar::<_, i64>(
+            "UPDATE inventory_entries SET withheld_location_id=NULL RETURNING id",
+        )
+        .fetch_one(w.tx.raw_conn())
+        .await
+        .unwrap();
+        let id = voom_core::InventoryEntryId(u64::try_from(entry).unwrap());
+        assert!(matches!(
+            SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, id).await,
+            Err(VoomError::Database { .. })
+        ));
+        w.tx.commit().await.unwrap();
+        assert!(matches!(
+            w.repo.inventory_page(w.root, None, 1).await,
+            Err(VoomError::Database { .. })
+        ));
     }
 
     #[tokio::test]
