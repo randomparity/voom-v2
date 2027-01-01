@@ -8,7 +8,8 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > publication and the selected group eligible at admission, even
 > if newer inventory has cleared verification. The separate question
 > of whether intervening walks explain retention or clearance,
-> including relists and location holds, belongs to #1467.
+> including relists and location holds, belongs to #1467. This
+> supersedes the issue assignment in Consequences below.
 
 ## Context
 

@@ -17,7 +17,8 @@ Checking only at admission would let a waiting request through.
    pair. Reject evidence on inventory discovery. For a direct source,
    check the session, owner, ticket, batch positions and observation
    even if verification has cleared. Reject membership on direct scans.
-   Validate named evidence, sidecar paths and sizes. Published proof
+   Validate named evidence, timestamps, sidecar paths and sizes even
+   on completion-only legacy batches. Published proof
    needs an accepted batch, matching instant and supporting evidence.
 2. A current nonmissing selected sighting must publish. A full batch can
    encounter a replacement, so use an unmoved pre-start location where
@@ -27,6 +28,8 @@ Checking only at admission would let a waiting request through.
 3. For selected scans, check the original group, digest, observation,
    ticket and lease. Share revision checks with admitted requests.
    Preserve pre-request scans and the earlier unpinned walk format.
+   An earlier pin witnesses the database upgrade. A later selected
+   scan cannot claim the unpinned exception even without a request.
    Admission requires the latest eligible inventory on this root.
    Reject a newer attempt, a changed walk epoch or a displacing sighting
    or retirement before admission. A later walk cannot invalidate past
