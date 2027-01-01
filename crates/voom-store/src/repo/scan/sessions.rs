@@ -1299,6 +1299,7 @@ fn validate_completion_request_watermark(
 
 #[derive(Clone, Copy)]
 struct CompletionLedgerSummary {
+    last_unmarked_sequence: Option<u64>,
     batch_count: u64,
     observation_count: u64,
 }
@@ -1341,6 +1342,7 @@ async fn validate_completion_batches_in_tx(
     let session_id = i64_from_u64(session.id.0, "scan completion session ID")?;
     let mut after_sequence = None;
     let mut summary = CompletionLedgerSummary {
+        last_unmarked_sequence: None,
         batch_count: 0,
         observation_count: 0,
     };
@@ -1398,7 +1400,10 @@ fn validate_completion_batch_row(
     session: &ScanSession,
     summary: &mut CompletionLedgerSummary,
 ) -> Result<(), VoomError> {
-    published_at_acceptance(row)?;
+    if !published_at_acceptance(row)? {
+        // Sequences are contiguous and zero-based, checked before this row.
+        summary.last_unmarked_sequence = Some(summary.batch_count);
+    }
     let request_hash = string_column(row, "request_hash")?;
     if !is_lowercase_sha256(&request_hash) {
         return Err(invalid_completion_ledger(

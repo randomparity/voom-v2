@@ -247,8 +247,8 @@ async fn publication_row(
 }
 
 // Extend a page's proven pre-index prefix, never sorting the root.
-// A scoped session could only be created after the schema upgrade.
-// For a full walk, only this root's surviving entries can date a batch.
+// Scoped sessions and request links both postdate the index. An
+// unlinked full walk may span the upgrade, so date its batches separately.
 // Include the previous endpoint session when advancing to a new walk,
 // since a later batch of that session may have been indexed.
 async fn could_predate_index(
@@ -273,8 +273,9 @@ async fn could_predate_index(
         .map_or(0, |(_, batch)| batch + 1);
     let witness = sqlx::query(
         "SELECT * FROM (
-            SELECT s.id AS source,0 AS batch FROM scan_sessions s WHERE s.id>=?4 AND s.id<?2
-            AND (s.scope IN ('inventory','verify') OR (s.storage_root_id=?1 AND (
+            SELECT s.id AS source,0 AS batch FROM scan_sessions s WHERE s.id BETWEEN ?4 AND ?2
+            AND (s.request_id IS NOT NULL OR s.scope IN ('inventory','verify')
+              OR (s.id<?2 AND s.storage_root_id=?1 AND (
                 EXISTS(SELECT 1 FROM inventory_entries WHERE last_session_id=s.id)
                 OR EXISTS(SELECT 1 FROM inventory_entries WHERE verified_session_id=s.id)
             )))
@@ -739,6 +740,13 @@ impl PublicationPage {
                 return Err(invalid_publication());
             }
             super::validate_completion_observation_distribution_in_tx(tx, walk).await?;
+            // An omitted path has no direct batch to date. If the last
+            // completion-only batch can predate indexing, all earlier ones can.
+            if let Some(sequence) = summary.last_unmarked_sequence
+                && !could_predate_index(tx, walk.storage_root_id, (id, sequence), self).await?
+            {
+                return Err(invalid_publication());
+            }
         }
         Ok(())
     }

@@ -7188,6 +7188,33 @@ mod inventory {
         listing_costs(&mut w).await
     }
 
+    async fn legacy_omission_steps(width: usize) -> [usize; 2] {
+        let (pool, db) = fresh_pool().await;
+        remove_batch_update_guard(&pool).await;
+        let mut w = Walks::from_database(pool, db).await;
+        // Both full walks predate the first index. The second has no
+        // surviving entry to date its batch, even at the end of the page.
+        let others = (0..width)
+            .map(|i| observation(&format!("other{i}.mkv")))
+            .collect();
+        for files in [movies(), others] {
+            let walk = w.start(ScanScope::Full).await;
+            w.repo
+                .accepted_batch_in_tx(&mut w.tx, batch(walk, 0, 'a', files))
+                .await
+                .unwrap();
+            w.finish(walk).await;
+        }
+        sqlx::query("UPDATE scan_observation_batches SET published_at_acceptance=0")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let last = w.start(ScanScope::Inventory).await;
+        w.record(last, movies(), false).await.unwrap();
+        w.finish(last).await;
+        listing_costs(&mut w).await
+    }
+
     async fn listing_costs(w: &mut Walks) -> [usize; 2] {
         use std::sync::atomic::Ordering;
         // Use the actual listing reader on the same connection as the
@@ -7261,6 +7288,11 @@ mod inventory {
                 "omitted batch",
                 [one, page],
                 listing_steps(1, 1000, false).await,
+            ),
+            (
+                "legacy full omission",
+                legacy_omission_steps(1).await,
+                legacy_omission_steps(1000).await,
             ),
             (
                 "interrupted batch",

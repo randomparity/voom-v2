@@ -6787,11 +6787,13 @@ mod batch_publication {
         }
     }
 
-    async fn check_a_alone(f: &Fixture, valid: bool) {
+    async fn check_a_alone(f: &Fixture, after: Option<voom_core::InventoryEntryId>, valid: bool) {
         let cp = &f.cp;
-        let page = cp.inventory_page(f.root_id, None, 1).await;
+        let page = cp.inventory_page(f.root_id, after, 1).await;
         if valid {
-            let id = page.unwrap()[0].id;
+            let page = page.unwrap();
+            assert_eq!(page[0].provider_relative_locator.as_str(), "a.mkv");
+            let id = page[0].id;
             cp.request_inventory_verification(id, 30).await.unwrap();
             assert_eq!(request_state(f, id).await.1, "waiting");
         } else {
@@ -6819,7 +6821,7 @@ mod batch_publication {
                     .unwrap();
                 assert_eq!(removed.rows_affected(), 1);
             }
-            check_a_alone(&f, !lost).await;
+            check_a_alone(&f, None, !lost).await;
         }
     }
 
@@ -6834,14 +6836,178 @@ mod batch_publication {
             let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
             select_entry(&f, entries[1].id).await;
             if !marked {
-                sqlx::query("DROP TRIGGER scan_observation_batches_no_update")
-                    .execute(cp.pool_for_test())
-                    .await
-                    .unwrap();
-                sqlx::query("UPDATE scan_observation_batches SET published_at_acceptance=0 WHERE scan_session_id=?")
-                    .bind(i64::try_from(gap.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
+                unmark_batch(&f, gap, 0).await;
             }
-            check_a_alone(&f, marked).await;
+            check_a_alone(&f, None, marked).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_full_omission_checks_indexing_even_when_interrupted() {
+        for interrupted in [false, true] {
+            for marked in [true, false] {
+                let f = fixture().await;
+                let cp = &f.cp;
+                publish_inventory(&f, &["a"], vec![]).await;
+                let gap = find(&f, vec![seen("b.mkv", 'b', None)]).await;
+                if interrupted {
+                    cp.fail_scan_session(fail_input(&f, gap, "interrupted"))
+                        .await
+                        .unwrap();
+                } else {
+                    cp.complete_scan_session(complete_input(&f, gap, "full", Some(0), 1))
+                        .await
+                        .unwrap();
+                }
+                publish_inventory(&f, &["a", "b"], vec![]).await;
+                let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+                select_entry(&f, entries[1].id).await;
+                // A's first inventory already dates this full walk. B would
+                // reject the old format independently as its direct source.
+                if !marked {
+                    unmark_batch(&f, gap, 0).await;
+                }
+                check_a_alone(&f, None, marked).await;
+            }
+        }
+    }
+
+    async fn unmark_batch(f: &Fixture, id: ScanSessionId, sequence: i64) {
+        drop_trigger(&f.cp, "scan_observation_batches_no_update").await;
+        let changed = sqlx::query(
+            "UPDATE scan_observation_batches SET published_at_acceptance=0
+             WHERE scan_session_id=? AND sequence=?",
+        )
+        .bind(i64::try_from(id.0).unwrap())
+        .bind(sequence)
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_full_omission_dates_the_last_unmarked_batch() {
+        for legacy_prefix_only in [true, false] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            let first = running_session(&f, 30).await.id;
+            let batch = |walk, seq, name: &str| {
+                batch_of(
+                    &f,
+                    walk,
+                    seq,
+                    name,
+                    vec![seen(&format!("{name}.mkv"), 'a', None)],
+                )
+            };
+            accept_legacy_batch(&f, batch(first, 0, "a")).await;
+            cp.complete_scan_session(complete_input(&f, first, "old", Some(0), 1))
+                .await
+                .unwrap();
+            let gap = request(&f).await.id;
+            cp.start_scan_session(start_input(&f, gap, "gap"))
+                .await
+                .unwrap();
+            accept_legacy_batch(&f, batch(gap, 0, "b")).await;
+            cp.accept_scan_observation_batch(batch(gap, 1, "c"))
+                .await
+                .unwrap();
+            cp.accept_scan_observation_batch(batch(gap, 2, "d"))
+                .await
+                .unwrap();
+            cp.complete_scan_session(complete_input(&f, gap, "full", Some(2), 3))
+                .await
+                .unwrap();
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            let entries = cp.inventory_page(f.root_id, None, 4).await.unwrap();
+            // C dates the second batch. B can be legacy, D cannot. Skip
+            // both indexed siblings so A sees this walk only as an omission.
+            let after = Some(entries[1].id);
+            select_entry(&f, entries[3].id).await;
+            if !legacy_prefix_only {
+                unmark_batch(&f, gap, 2).await;
+            }
+            check_a_alone(&f, after, legacy_prefix_only).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_full_omission_request_dates_the_whole_walk() {
+        for marked in [true, false] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            let first = running_session(&f, 30).await.id;
+            accept_legacy_batch(
+                &f,
+                batch_of(&f, first, 0, "a", vec![seen("a.mkv", 'a', None)]),
+            )
+            .await;
+            cp.complete_scan_session(complete_input(&f, first, "old", Some(0), 1))
+                .await
+                .unwrap();
+
+            // Isolate the 0067 link without the earlier scoped walk that
+            // usually queues a full request and would date the index itself.
+            let ScanRunOutcome::Requested(run) = cp.request_scan_run(f.root_id, 30).await.unwrap()
+            else {
+                unreachable!()
+            };
+            let gap = run.scan_session_id;
+            let mut tx = voom_store::test_support::begin_test_immediate_tx(cp.pool_for_test())
+                .await
+                .unwrap();
+            let (walk, _) = cp
+                .scan_session_repo()
+                .enqueue_in_tx(
+                    &mut tx,
+                    &voom_store::repo::scan::sessions::NewScanRequest {
+                        root: f.root_id,
+                        scope: voom_core::ScanScope::Full,
+                        entry: None,
+                        revision: None,
+                        walk: None,
+                        idle: 30,
+                    },
+                )
+                .await
+                .unwrap();
+            SqliteScanSessionRepo::link_request_in_tx(&mut tx, &walk, gap, run.ticket_id)
+                .await
+                .unwrap();
+            SqliteScanSessionRepo::set_request_status_in_tx(
+                &mut tx,
+                walk.request_id,
+                voom_core::ScanRequestStatus::Admitted,
+                None,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            let lease = acquire_scan_lease(&f, run.ticket_id, Duration::seconds(5)).await;
+            cp.start_scan_session(start_input(&f, gap, "gap"))
+                .await
+                .unwrap();
+            cp.accept_scan_observation_batch(batch_of(
+                &f,
+                gap,
+                0,
+                "b",
+                vec![seen("b.mkv", 'b', None)],
+            ))
+            .await
+            .unwrap();
+            cp.complete_scan_session(complete_input(&f, gap, "full", Some(0), 1))
+                .await
+                .unwrap();
+            cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            let b = cp.inventory_page(f.root_id, None, 2).await.unwrap()[0].id;
+            select_entry(&f, b).await;
+            if !marked {
+                unmark_batch(&f, gap, 0).await;
+            }
+            check_a_alone(&f, Some(b), marked).await;
         }
     }
 
@@ -6877,7 +7043,7 @@ mod batch_publication {
                     .unwrap();
                 assert_eq!(changed.rows_affected(), 1);
             }
-            check_a_alone(&f, change.is_empty()).await;
+            check_a_alone(&f, None, change.is_empty()).await;
         }
     }
 
