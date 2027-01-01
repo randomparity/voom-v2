@@ -5435,6 +5435,78 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_repeat_checks_the_walk_that_gated_the_prior_request() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let start_walk = async |root, key: &str| {
+            let id = cp.request_scan_session(root, 30).await.unwrap().id;
+            cp.start_scan_session(start_input(&f, id, key))
+                .await
+                .unwrap();
+            id
+        };
+        let older = start_walk(f.root_id, "older-start").await;
+        cp.complete_scan_session(complete_input(&f, older, "older", None, 0))
+            .await
+            .unwrap();
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        let failed = start_walk(f.root_id, "failed-start").await;
+        cp.fail_scan_session(fail_input(&f, failed, "interrupted"))
+            .await
+            .unwrap();
+        let other = create_root(cp, f.node_id, "other-walk").await;
+        let wrong = start_walk(other, "other-start").await;
+        cp.complete_scan_session(complete_input(&f, wrong, "other-done", None, 0))
+            .await
+            .unwrap();
+
+        let walk = start_walk(f.root_id, "walk-start").await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let ScanRunOutcome::Queued(wait) =
+            cp.request_inventory_verification(entry, 30).await.unwrap()
+        else {
+            panic!("expected to wait on an unfinished full traversal")
+        };
+        assert_eq!(wait.waiting_for_session_id, Some(walk));
+        let mut completed = complete_input(&f, walk, "walk", None, 0);
+        completed.unread = vec![ProviderRelativeLocator::new("a.mkv".to_owned()).unwrap()];
+        cp.complete_scan_session(completed).await.unwrap();
+        cp.remote_recover(T0).await.unwrap();
+        let first = verify_keyed_group(&f).await;
+        let next = verify_keyed_group(&f).await;
+        let active = start_walk(f.root_id, "active-start").await;
+
+        // Both history readers must agree on which walk could have
+        // released this request. Only the last link restores the real wait.
+        for id in [first, next, older, wrong, failed, active, walk] {
+            sqlx::query("UPDATE scan_requests SET walk_id=? WHERE id=?")
+                .bind(i64::try_from(id.0).unwrap())
+                .bind(i64::try_from(wait.request_id.0).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            let history = cp.scan_request(wait.request_id).await;
+            if id == walk {
+                assert_eq!(history.unwrap().scan_session_id, Some(first));
+                let page = cp.inventory_page(f.root_id, None, 1).await.unwrap();
+                assert_eq!(page[0].last_session_id, next);
+                let ScanRunOutcome::Queued(request) =
+                    cp.request_inventory_verification(entry, 30).await.unwrap()
+                else {
+                    panic!("expected the new verification to wait on the current walk")
+                };
+                assert_eq!(request.waiting_for_session_id, Some(active));
+            } else {
+                assert!(matches!(
+                    history,
+                    Err(voom_core::VoomError::Database { .. })
+                ));
+                reject_bad_proof(&f).await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_repeat_checks_the_preexisting_location_at_each_start() {
         let f = fixture().await;
         publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;

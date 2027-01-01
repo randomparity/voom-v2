@@ -2496,6 +2496,18 @@ async fn prior_assignments_probe_dispatch_by_ticket() {
         assert!(plan.iter().any(|(_, _, _, s)| s.contains(key)), "{plan:#?}");
     }
     assert!(attempts.contains("LIMIT 3"));
+
+    let walks = super::requests::PRIOR_WALKS_SQL;
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!("EXPLAIN QUERY PLAN {walks}"))
+        .bind("[1,2]")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|(_, _, _, s)| s.contains("SEARCH w USING INTEGER PRIMARY KEY")),
+        "{plan:#?}"
+    );
 }
 
 #[tokio::test]

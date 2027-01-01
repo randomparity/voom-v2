@@ -195,20 +195,7 @@ impl SqliteScanSessionRepo {
             .mutation_session_in_tx(tx, id)
             .await?
             .ok_or_else(invalid)?;
-        if id.0 == 0
-            || walk.storage_root_id != request.storage_root_id
-            || matches!(walk.scope, ScanScope::Verify(_))
-            || (request.expected_inventory_id.is_none() && walk.scope != ScanScope::Full)
-            || (request.status == Status::Superseded && walk.status != SessionStatus::Succeeded)
-        {
-            return Err(invalid());
-        }
-        if request.scan_session_id.is_some_and(|attempt| id < attempt)
-            && walk.status != SessionStatus::Succeeded
-        {
-            return Err(invalid());
-        }
-        Ok(())
+        validate_dependency(request, &walk)
     }
 
     async fn read_attempt_in_tx(
@@ -404,6 +391,26 @@ fn validate_count(request: &ScanRequest, n: u32) -> Result<(), VoomError> {
     Ok(())
 }
 
+fn validate_dependency(request: &ScanRequest, walk: &ScanSession) -> Result<(), VoomError> {
+    if walk.id.0 == 0
+        || request.waiting_for_session_id != Some(walk.id)
+        || walk.storage_root_id != request.storage_root_id
+        || matches!(walk.scope, ScanScope::Verify(_))
+        || (request.expected_inventory_id.is_none() && walk.scope != ScanScope::Full)
+        || request
+            .expected_inventory_id
+            .is_some_and(|revision| walk.id < revision)
+        || ((request.status == Status::Superseded
+            || request
+                .scan_session_id
+                .is_some_and(|attempt| walk.id < attempt))
+            && walk.status != SessionStatus::Succeeded)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn validate_outcome(
     request: &ScanRequest,
     session: &ScanSession,
@@ -547,6 +554,39 @@ pub(super) const DISPATCH_SQL: &str = "SELECT t.id,t.job_id,t.kind,t.state,t.pri
        SELECT id FROM leases WHERE ticket_id=t.id ORDER BY id LIMIT 2)
     ORDER BY k.key";
 
+pub(super) const PRIOR_WALKS_SQL: &str = "SELECT w.*,
+        CASE WHEN w.owner_incarnation_id IS NULL OR c.node_id=w.owner_node_id
+             THEN 1 ELSE 0 END AS owner_incarnation_valid
+    FROM json_each(?) k CROSS JOIN scan_sessions w ON w.id=k.value
+    LEFT JOIN node_incarnations c ON c.incarnation_id=w.owner_incarnation_id
+    ORDER BY k.key";
+
+async fn check_prior_walks(
+    tx: &mut StoreTx<'_>,
+    waits: &[(ScanSessionId, ScanRequest)],
+) -> Result<(), VoomError> {
+    if waits.is_empty() {
+        return Ok(());
+    }
+    let ids = waits
+        .iter()
+        .map(|(id, _)| i64_from_u64(id.0, "prior walk"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let walks = sqlx::query(PRIOR_WALKS_SQL)
+        .bind(super::serialize_json(&ids, "prior walks")?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(database)?;
+    if walks.len() != waits.len() {
+        return Err(invalid());
+    }
+    for ((_, request), row) in waits.iter().zip(&walks) {
+        let walk = publication_value(super::row_to_mutation_session(row))?;
+        validate_dependency(request, &walk)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn check_prior_dispatches(
     tx: &mut StoreTx<'_>,
     page: &[(ScanSession, super::VerificationPin)],
@@ -554,12 +594,25 @@ pub(super) async fn check_prior_dispatches(
     let ids: Vec<_> = page.iter().map(|(s, _)| s.id).collect();
     let attempts = attempt_rows(tx, &ids).await?;
     let mut keys = Vec::with_capacity(page.len());
+    let mut waits = Vec::new();
     for ((session, pin), row) in page.iter().zip(attempts) {
         let binding =
             publication_value(decode_evidence_binding(&row, session))?.ok_or_else(invalid)?;
         binding.check_pin(pin)?;
+        if let Some(mut request) = binding.request
+            && let Some(walk) = request.waiting_for_session_id
+        {
+            // Only a retryable first attempt without observations can
+            // acquire a later dependency. Every sighting here was accepted.
+            if walk >= session.id {
+                return Err(invalid());
+            }
+            request.scan_session_id = Some(session.id);
+            waits.push((walk, request));
+        }
         keys.push(i64_from_u64(pin.ticket_id.0, "prior verification ticket")?);
     }
+    check_prior_walks(tx, &waits).await?;
     let rows = sqlx::query(DISPATCH_SQL)
         .bind(super::serialize_json(&keys, "prior verification tickets")?)
         .fetch_all(tx.raw_conn())
