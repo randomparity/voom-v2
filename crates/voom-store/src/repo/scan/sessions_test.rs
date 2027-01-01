@@ -7007,6 +7007,25 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_projection_seeks_retirement_at_either_address() {
+        let mut w = Walks::new().await;
+        let sql = super::super::inventory::RETIREMENT_AT_ADDRESS;
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .bind(i64::try_from(w.root.0).unwrap())
+                .bind("film.mkv")
+                .bind(2_i64)
+                .fetch_all(w.tx.raw_conn())
+                .await
+                .unwrap();
+        assert!(
+            plan.iter().any(|(_, _, _, step)| step.contains("inventory_retirements")
+                && step.contains("storage_root_id=? AND provider_relative_locator=? AND retired_by_scan_session_id=?")),
+            "{plan:#?}"
+        );
+    }
+
+    #[tokio::test]
     async fn inventory_projection_returns_from_indexed_to_an_earlier_legacy_batch() {
         let (pool, db) = fresh_pool().await;
         remove_batch_update_guard(&pool).await;
@@ -7495,12 +7514,31 @@ mod inventory {
         w.finish(current).await;
         w.tx.commit().await.unwrap();
         SIDECAR_PAGES.set((0, 0));
-        assert_eq!(w.repo.inventory_page(root, None, 2).await.unwrap().len(), 2);
+        let entries = w.repo.inventory_page(root, None, 2).await.unwrap();
+        assert_eq!(entries.len(), 2);
         assert_eq!(
             SIDECAR_PAGES.get(),
             (page + 1, page),
             "two moved holds share one bounded pass over the retiring walk"
         );
+
+        // A duplicate at the actual retirement address must fail even
+        // when no destination inventory entry names either retired file.
+        sqlx::query("UPDATE file_locations SET provider_relative_locator='film.mkv' WHERE id=?")
+            .bind(second)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let listed = w.repo.inventory_page(root, None, 2).await.unwrap_err();
+        let mut tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        let selected = SqliteScanSessionRepo::inventory_selection_in_tx(&mut tx, entries[0].id)
+            .await
+            .unwrap_err();
+        for error in [listed, selected] {
+            assert!(matches!(error, VoomError::Database { .. }));
+        }
     }
 
     #[tokio::test]
