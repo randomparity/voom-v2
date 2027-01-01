@@ -21,16 +21,19 @@ selections made before requests existed.
    after omission, clear or replacement. Keep present eligibility separate.
 2. Compare session IDs because one session occupies the root at a time.
    The revision must be the latest inventory started or requested before
-   assignment, including interrupted inventories. A conflicting walk epoch,
+   assignment, including interrupted inventories. A conflicting root epoch on an intervening session,
    full sighting of the movie or attributed retirement between revision and
    admission invalidates it. Allow unrelated full sightings and later walks.
 3. Within those bounds page earlier sightings by locator and session ID,
    32 at a time. Each earlier sighting must be a started, ended verification
    of the same movie, revision and digest. Validate owner and incarnation,
    epoch, single accepted batch and physical observation count, including a
-   second locator despite counters of one. Match the saved group and reuse
+   second locator despite counters of one. Probe a second row directly,
+   without counting an unbounded batch. Check the reverse link from pins
+   with accepted batches to the rooted observation so a missing or moved
+   sighting cannot disappear. Match the saved group and reuse
    request, ticket and unique lease checks, including spent attempt, release
-   reason and instant. An attempt without a sighting does not displace a
+   reason and instant. An attempt that failed before acceptance preserves a
    valid selection. Read dispatch evidence in sets. One interval covers the
    shorter prefixes without recursion.
 4. A 0066 assignment can lack a request. A legacy verification can lack a
