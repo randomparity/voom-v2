@@ -480,6 +480,7 @@ async fn attempt_row(tx: &mut StoreTx<'_>, session: &ScanSession) -> Result<Sqli
     sqlx::query(
         "SELECT s.request_id, s.scoped_lease_id, l.ticket_id AS lease_ticket, a.request_id AS parent,
             a.attempt, a.ticket_id, a.failed_by_routing, p.ticket_id AS pin_ticket,
+            EXISTS (SELECT 1 FROM inventory_groups WHERE session_id=s.id) AS has_groups,
             r.*, i.provider_relative_locator AS target_locator, i.storage_root_id AS entry_root,
             root.id AS linked_root, owner.owner_node_id AS root_owner, owner.root_epoch AS current_epoch,
             (SELECT count(*) FROM scan_sessions WHERE request_id=r.id) AS linked_sessions,
@@ -506,6 +507,7 @@ pub(super) async fn check_evidence_binding(
     session: &ScanSession,
 ) -> Result<(), VoomError> {
     let row = attempt_row(tx, session).await?;
+    super::inventory::validate_direct_scope(&row, session)?;
     let id = optional_u64_column(&row, "request_id")?.map(ScanRequestId);
     if id != optional_u64_column(&row, "parent")?.map(ScanRequestId)
         || voom_core::NodeId(checked_u64(&row, "root_owner")?) != session.owner_node_id

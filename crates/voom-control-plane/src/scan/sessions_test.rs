@@ -5603,6 +5603,36 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_projection_rejects_grouping_on_a_direct_publisher() {
+        for selected in [false, true] {
+            let f = fixture().await;
+            if selected {
+                publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+                verify_keyed_group(&f).await;
+            } else {
+                whole_scan(&f, vec![seen("a.mkv", 'a', Some("film"))]).await;
+            }
+            let source = f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].last_session_id;
+            let groups = if selected {
+                vec![keyed_group()]
+            } else {
+                vec![]
+            };
+            publish_inventory(&f, &["a", "b"], groups).await;
+            let entries = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            assert!(entries[0].verified_at.is_some());
+            select_entry(&f, entries[1].id).await;
+            // A newer valid assignment cannot authorize a publisher to stage groups.
+            sqlx::query("INSERT INTO inventory_groups VALUES(?,'a.mkv','[]')")
+                .bind(i64::try_from(source.0).unwrap())
+                .execute(f.cp.pool_for_test())
+                .await
+                .unwrap();
+            reject_bad_proof(&f).await;
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_projection_retained_pin_requires_its_original_inventory_lease() {
         let f = fixture().await;
         let cp = &f.cp;

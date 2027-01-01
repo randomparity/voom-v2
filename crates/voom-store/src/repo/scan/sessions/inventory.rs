@@ -1476,6 +1476,21 @@ struct History {
     pending: BTreeMap<BatchPosition, Vec<Comparison>>,
 }
 
+pub(super) fn validate_direct_scope(
+    row: &sqlx::sqlite::SqliteRow,
+    source: &ScanSession,
+) -> Result<(), VoomError> {
+    // A direct sighting may end inheritance before its ordinary
+    // source is visited. Even a sibling group contradicts this scope.
+    if source.scope != ScanScope::Inventory
+        && (super::optional_u64_column(row, "scoped_lease_id")?.is_some()
+            || checked_u64(row, "has_groups")? != 0)
+    {
+        return Err(VoomError::database("direct scan has inventory membership"));
+    }
+    Ok(())
+}
+
 // Ordinary sightings, direct evidence and interrupted groups may each
 // supply just one endpoint of a gap, in either order and on separate pages.
 #[derive(Default)]
@@ -1487,14 +1502,7 @@ impl CheckedBatches {
         row: &sqlx::sqlite::SqliteRow,
         source: &ScanSession,
     ) -> Result<(), VoomError> {
-        // A direct sighting may end inheritance before its ordinary
-        // source is visited. Even a sibling group contradicts this scope.
-        if source.scope != ScanScope::Inventory
-            && (super::optional_u64_column(row, "scoped_lease_id")?.is_some()
-                || checked_u64(row, "has_groups")? != 0)
-        {
-            return Err(VoomError::database("direct scan has inventory membership"));
-        }
+        validate_direct_scope(row, source)?;
         // Check every observation, even when its batch is already known.
         let batch = validate_prior_batch(row, source)?;
         let key = (batch.scan_session_id, batch.sequence);
