@@ -2438,6 +2438,35 @@ async fn verification_selection_uses_both_keys_even_for_a_miss() {
 }
 
 #[tokio::test]
+async fn prior_assignments_seek_the_locator_and_both_admission_bounds() {
+    let (pool, _tmp) = fresh_pool().await;
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+        "EXPLAIN QUERY PLAN {}",
+        super::membership::PRIOR_SELECTIONS_SQL
+    ))
+    .bind("a.mkv")
+    .bind(1_i64)
+    .bind(5_i64)
+    .bind(1_i64)
+    .bind(1_i64)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    // Neither older histories nor unrelated movies should grow this stream.
+    assert!(
+        plan.iter().any(|(_, _, _, step)| {
+            step.contains("scan_observations_by_locator")
+                && step.contains("provider_relative_locator=?")
+                && step.contains("scan_session_id>?")
+                && step.contains("scan_session_id<?")
+        }) && plan
+            .iter()
+            .all(|(_, _, _, step)| !step.contains("SCAN ") && !step.contains("TEMP B-TREE")),
+        "{plan:#?}"
+    );
+}
+
+#[tokio::test]
 async fn reconciliation_page_sql_is_indexed_bounded_and_set_based() {
     let (pool, _tmp) = fresh_pool().await;
     assert!(super::RECONCILIATION_PAGE_AFTER_SQL.contains("l.id > ?"));

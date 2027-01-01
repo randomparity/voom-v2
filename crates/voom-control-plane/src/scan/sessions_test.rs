@@ -4986,9 +4986,12 @@ mod batch_publication {
         (original, selected)
     }
 
-    async fn redirect_upgraded_pin(refresh: bool) {
+    async fn redirect_upgraded_pin(refresh: bool, repeat: bool) {
         let f = fixture().await;
         let (original, selected) = upgraded_pin(&f).await;
+        if repeat {
+            verify_keyed_group(&f).await;
+        }
         if refresh {
             publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
         }
@@ -5011,12 +5014,13 @@ mod batch_publication {
 
     #[tokio::test]
     async fn inventory_upgraded_pin_requires_the_publishing_ticket() {
-        redirect_upgraded_pin(false).await;
+        redirect_upgraded_pin(false, false).await;
+        redirect_upgraded_pin(false, true).await;
     }
 
     #[tokio::test]
     async fn inventory_upgraded_pin_requires_the_original_ticket_after_reinventory() {
-        redirect_upgraded_pin(true).await;
+        redirect_upgraded_pin(true, false).await;
     }
 
     #[tokio::test]
@@ -5071,6 +5075,16 @@ mod batch_publication {
             "UPDATE verification_membership SET lease_id=NULL WHERE session_id=?",
             "UPDATE scan_sessions SET target_locator='b.mkv' WHERE id=?",
             "UPDATE scan_sessions SET root_epoch=root_epoch+1 WHERE id=?",
+            "UPDATE scan_request_attempts SET ticket_id=(
+                SELECT l.ticket_id FROM leases l JOIN scan_sessions s ON s.scoped_lease_id=l.id)
+             WHERE session_id=?",
+            "UPDATE scan_requests SET entry_id=(SELECT id FROM inventory_entries
+                 WHERE provider_relative_locator='b.mkv')
+             WHERE id=(SELECT request_id FROM scan_sessions WHERE id=?)",
+            "UPDATE scan_sessions SET batch_count=0,observation_count=0,next_sequence=0 WHERE id=?",
+            "UPDATE scan_sessions SET started_at='bad-time' WHERE id=?",
+            "UPDATE scan_sessions SET status='failed',terminal_reason='cancelled',started_at=NULL,
+                owner_incarnation_id=NULL,location_high_watermark_id=NULL WHERE id=?",
         ] {
             let f = fixture().await;
             let revision = publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
@@ -5090,6 +5104,54 @@ mod batch_publication {
                 .await
                 .unwrap();
             assert_eq!(changed.rows_affected(), 1);
+            reject_bad_proof(&f).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_pin_chronology_checks_every_previous_owner_before_waiting() {
+        for change_owner in [true, false] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            let revision = publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+            let first = verify_keyed_group(&f).await;
+            verify_keyed_group(&f).await;
+            let latest = verify_keyed_group(&f).await;
+            let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            select_entry(&f, page[1].id).await;
+
+            // The valid repeat is still selectable while b holds the slot.
+            let requests = || async {
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM scan_requests")
+                    .fetch_one(cp.pool_for_test())
+                    .await
+                    .unwrap()
+            };
+            let before = (requests().await, total_event_count(cp).await);
+            let listed = cp.inventory_page(f.root_id, None, 1).await.unwrap();
+            let mut tx = voom_store::test_support::begin_test_immediate_tx(cp.pool_for_test())
+                .await
+                .unwrap();
+            let (selected, _) =
+                SqliteScanSessionRepo::inventory_selection_in_tx(&mut tx, page[0].id)
+                    .await
+                    .unwrap();
+            tx.commit().await.unwrap();
+            for entry in [&listed[0], &selected] {
+                assert_eq!(entry.last_session_id, latest);
+                assert_eq!(entry.membership_session_id, Some(revision));
+                assert!(entry.verified_at.is_some());
+            }
+
+            assert_eq!(before, (requests().await, total_event_count(cp).await));
+
+            // Matching the immediately preceding owner is insufficient.
+            if change_owner {
+                redirect_owner(&f, first).await;
+            } else {
+                let other = seed_other_scan_incarnation(cp).await;
+                corrupt_public_owner_incarnation(cp, first, &other).await;
+            }
             reject_bad_proof(&f).await;
         }
     }

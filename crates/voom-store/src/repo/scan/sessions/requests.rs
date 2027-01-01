@@ -299,16 +299,26 @@ impl SqliteScanSessionRepo {
 // Check the scan identity and single-dispatch budget before any increment.
 // The control plane owns validation of the full workflow and access policy.
 fn check_ticket(ticket: &Ticket, session: &ScanSession) -> Result<(), VoomError> {
-    let payload = &ticket.payload;
-    let rendered = &payload["rendered_payload"];
-    let scan = OperationKind::ScanLibrary.as_str();
-    if ticket.kind.as_str() != "synthetic.workflow.operation.scan_library"
-        || ticket.job_id.is_some()
+    if ticket.job_id.is_some()
         || ticket.max_attempts != 1
         || ticket.attempt > ticket.max_attempts
         || (ticket.state == TicketState::Ready && ticket.attempt != 0)
         || (ticket.state == TicketState::Leased && ticket.attempt != 1)
         || ticket.state == TicketState::Pending
+    {
+        return Err(invalid());
+    }
+    check_ticket_identity(ticket.kind.as_str(), &ticket.payload, session)
+}
+
+pub(super) fn check_ticket_identity(
+    kind: &str,
+    payload: &serde_json::Value,
+    session: &ScanSession,
+) -> Result<(), VoomError> {
+    let rendered = &payload["rendered_payload"];
+    let scan = OperationKind::ScanLibrary.as_str();
+    if kind != "synthetic.workflow.operation.scan_library"
         || session.owner_node_id.0 == 0
         || payload["workflow_id"] != "scan-run"
         || payload["operation"] != scan
