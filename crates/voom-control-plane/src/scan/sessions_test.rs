@@ -4878,13 +4878,14 @@ mod batch_publication {
         .await
         .unwrap();
         let id = voom_core::InventoryEntryId(u64::try_from(entry).unwrap());
-        let error = cp.request_inventory_verification(id, 30).await.unwrap_err();
-        assert!(matches!(error, voom_core::VoomError::Database { .. }));
-        assert!(!error.to_string().contains("bad-time"));
+        let rejected = cp.request_inventory_verification(id, 30).await.unwrap_err();
         assert_eq!(events, total_event_count(cp).await);
-        let error = page.unwrap_err();
-        assert!(matches!(error, voom_core::VoomError::Database { .. }));
-        assert!(!error.to_string().contains("bad-time"));
+        for error in [rejected, page.unwrap_err()] {
+            assert!(matches!(error, voom_core::VoomError::Database { .. }));
+            let message = error.to_string();
+            assert!(!message.contains("bad-time"));
+            assert!(!message.contains("9223372036854775808"));
+        }
         let after: i64 = sqlx::query_scalar("SELECT count(*) FROM scan_requests")
             .fetch_one(cp.pool_for_test())
             .await
@@ -5577,6 +5578,59 @@ mod batch_publication {
             let (_, status, attempts) = request_state(&f, id).await;
             assert_eq!((status.as_str(), attempts), ("waiting", 0));
         }
+    }
+
+    #[tokio::test]
+    async fn inventory_cleared_direct_evidence_masks_the_original_group() {
+        for damage in [
+            "UPDATE scan_observations SET evidence_json=json_object('size_bytes','bad-time')",
+            "UPDATE scan_observations SET modified_at='bad-time'",
+        ] {
+            let f = cleared_direct_proof(true).await;
+            // Only the original pinned inventory is corrupt. The current
+            // group and the direct verification still decode normally.
+            let changed = sqlx::query(&format!(
+                "{damage} WHERE scan_session_id=(SELECT min(inventory_session_id) FROM verification_membership)
+                    AND provider_relative_locator='a.mkv'"
+            ))
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            reject_bad_proof(&f).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_cleared_direct_evidence_still_requires_a_nonzero_source() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(page[0].verified_at.is_none());
+        select_entry(&f, page[1].id).await;
+        // The missing publisher pair cannot conceal a zero-key full batch.
+        // Copy the valid inventory facts to an earlier, unpinned full walk.
+        sqlx::raw_sql(
+            "INSERT INTO scan_sessions(id,storage_root_id,root_epoch,owner_node_id,owner_incarnation_id,
+                status,next_sequence,batch_count,observation_count,idle_timeout_seconds,
+                progress_deadline_at,requested_at,started_at,terminal_at,scope)
+             SELECT 0,storage_root_id,root_epoch,owner_node_id,owner_incarnation_id,status,
+                1,1,1,idle_timeout_seconds,progress_deadline_at,requested_at,started_at,terminal_at,'full'
+             FROM scan_sessions WHERE scope='inventory';
+             INSERT INTO scan_observation_batches(scan_session_id,sequence,request_hash,
+                observation_count,accepted_at,cumulative_observation_count,published_at_acceptance)
+             SELECT 0,0,request_hash,1,accepted_at,1,1 FROM scan_observation_batches;
+             INSERT INTO scan_observations(scan_session_id,batch_sequence,ordinal,
+                provider_relative_locator,provider_object_identity,size_bytes,
+                modified_at,stability_started_at,stability_confirmed_at)
+             SELECT 0,0,0,provider_relative_locator,provider_object_identity,size_bytes,
+                modified_at,stability_started_at,stability_confirmed_at
+             FROM scan_observations WHERE provider_relative_locator='a.mkv';",
+        )
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        reject_bad_proof(&f).await;
     }
 
     #[tokio::test]

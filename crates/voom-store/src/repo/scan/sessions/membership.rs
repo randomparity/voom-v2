@@ -175,7 +175,9 @@ async fn group_sighting(
     if !staged && optional_scan_session_id(&row, "scan_session_id")?.is_none() {
         return Ok(None);
     }
-    let observed = super::decode_observation_row(&row)?;
+    // Timestamp and evidence decoding errors can quote stored values.
+    let observed = super::decode_observation_row(&row)
+        .map_err(|_| VoomError::database("invalid inventory group sighting"))?;
     let sequence = checked_u64(&row, "batch_sequence")?;
     let batch = super::validate_batch_link(&row, session.id, sequence)?;
     if sequence >= session.batch_count

@@ -232,7 +232,8 @@ async fn validate_publication(
     let publisher = super::optional_scan_session_id(row, "verified_session_id")?;
     let direct = super::optional_scan_session_id(row, "direct_id")?;
     if publisher.is_some() != verified_at.is_some()
-        || publisher.is_some_and(|id| id.0 == 0 || Some(id) != direct)
+        || direct == Some(ScanSessionId(0))
+        || publisher.is_some_and(|id| Some(id) != direct)
     {
         return Err(invalid_publication());
     }
@@ -252,7 +253,7 @@ async fn validate_publication(
     let observed = super::decode_observation_row(&source).map_err(|_| invalid_publication())?;
     if let Some(proof) = &observed.evidence {
         validate_proof_shape(&source)?;
-        validate_sidecar_metadata(proof)?;
+        validate_sidecar_metadata(proof).map_err(|_| invalid_publication())?;
     }
     let selected = matches!(session.scope, ScanScope::Verify(_));
     // A completion-only full batch may predate the index. Read the
