@@ -4,12 +4,11 @@
 
 Proposed. Extends [ADR 0192](0192-verification-requests.md).
 
-> Amendment for #1465. Listing and selection also check the original
-> publication and intervening walks before reporting verification or
-> queueing. A surviving pre-start location can rule out a readable
-> omission. Check the first relist for a required hold. A full walk
-> cannot retire a path it names as a sidecar. Preserve uncertainty
-> when the stored history permits it.
+> Amendment for #1465. Listing and selection check the direct
+> publication and the selected group eligible at admission, even
+> if newer inventory has cleared verification. The separate question
+> of whether intervening walks explain retention or clearance,
+> including relists and location holds, belongs to #1467.
 
 ## Context
 
