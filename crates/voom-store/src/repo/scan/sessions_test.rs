@@ -2438,6 +2438,91 @@ async fn verification_selection_uses_both_keys_even_for_a_miss() {
 }
 
 #[tokio::test]
+async fn prior_assignments_seek_the_locator_and_both_admission_bounds() {
+    let (pool, _tmp) = fresh_pool().await;
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+        "EXPLAIN QUERY PLAN {}",
+        super::inventory::prior_selections_sql()
+    ))
+    .bind("a.mkv")
+    .bind(1_i64)
+    .bind(5_i64)
+    .bind(1_i64)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    // Neither older histories nor unrelated movies should grow this stream.
+    assert!(
+        plan.iter().any(|(_, _, _, step)| {
+            step.contains("scan_observations_by_locator")
+                && step.contains("provider_relative_locator=?")
+                && step.contains("scan_session_id>?")
+                && step.contains("scan_session_id<?")
+        }) && plan
+            .iter()
+            .any(|(_, _, _, step)| step.contains("SEARCH extra")
+                && step.contains("scan_session_id=?")),
+        "{plan:#?}"
+    );
+}
+
+#[tokio::test]
+async fn prior_assignments_probe_dispatch_by_ticket() {
+    let (pool, _tmp) = fresh_pool().await;
+    let sql = super::requests::DISPATCH_SQL;
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .bind("[1,2]")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    for key in ["SEARCH t USING INTEGER PRIMARY KEY", "leases_by_ticket"] {
+        assert!(plan.iter().any(|(_, _, _, s)| s.contains(key)), "{plan:#?}");
+    }
+    // A duplicate is sufficient evidence of ambiguity.
+    assert!(sql.contains("LIMIT 2"));
+
+    let attempts = super::requests::EVIDENCE_ATTEMPTS_SQL;
+    let plan: Vec<(i64, i64, i64, String)> =
+        sqlx::query_as(&format!("EXPLAIN QUERY PLAN {attempts}"))
+            .bind("[1,2]")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    for key in [
+        "SEARCH s USING INTEGER PRIMARY KEY",
+        "scan_sessions_by_request",
+        "SEARCH a USING INDEX",
+    ] {
+        assert!(plan.iter().any(|(_, _, _, s)| s.contains(key)), "{plan:#?}");
+    }
+    assert!(attempts.contains("LIMIT 3"));
+}
+
+#[tokio::test]
+async fn prior_assignments_check_scoped_walk_and_retirement_indexes() {
+    let (pool, _tmp) = fresh_pool().await;
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+        "EXPLAIN QUERY PLAN {}",
+        super::inventory::ADMISSION_SQL
+    ))
+    .bind(1_i64)
+    .bind(1_i64)
+    .bind(5_i64)
+    .bind(1_i64)
+    .bind("a.mkv")
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for key in [
+        "SEARCH w USING INTEGER PRIMARY KEY",
+        "inventory_retirements",
+        "verification_by_inventory",
+    ] {
+        assert!(plan.iter().any(|(_, _, _, s)| s.contains(key)), "{plan:#?}");
+    }
+}
+
+#[tokio::test]
 async fn reconciliation_page_sql_is_indexed_bounded_and_set_based() {
     let (pool, _tmp) = fresh_pool().await;
     assert!(super::RECONCILIATION_PAGE_AFTER_SQL.contains("l.id > ?"));

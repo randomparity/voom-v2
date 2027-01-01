@@ -304,8 +304,8 @@ async fn validate_publication(
     last: &ScanSession,
     state: (bool, Option<OffsetDateTime>),
     boundary: &mut Option<BatchPosition>,
-) -> Result<Option<super::ScanObservation>, VoomError> {
-    super::requests::check_evidence_binding(tx, last).await?;
+) -> Result<(), VoomError> {
+    let latest_pin = super::requests::check_evidence_binding(tx, last).await?;
     let (missing, verified_at) = state;
     publication_value(held_location(row, verified_at))?;
     let publisher = publication_value(super::optional_scan_session_id(row, "verified_session_id"))?;
@@ -317,16 +317,18 @@ async fn validate_publication(
         return Err(invalid_publication());
     }
     let Some(id) = direct else {
-        return Ok(None);
+        return Ok(());
     };
     let source = publication_row(tx, row, last.storage_root_id, id).await?;
     let prior;
-    let session = if id == last.id {
-        last
+    let (session, pin) = if id == last.id {
+        (last, latest_pin)
     } else {
         prior = publication_value(historical_session(&source, last))?;
-        super::requests::check_evidence_binding(tx, &prior).await?;
-        &prior
+        (
+            &prior,
+            super::requests::check_evidence_binding(tx, &prior).await?,
+        )
     };
     let batch = publication_value(validate_prior_batch(&source, session))?;
     let observed = publication_value(super::decode_observation_row(&source))?;
@@ -348,7 +350,7 @@ async fn validate_publication(
         if let Some(proof) = &observed.evidence {
             publication_value(validate_evidence_metadata(proof))?;
         }
-        return Ok(None);
+        return Ok(());
     }
     let current = id == last.id && !missing;
     let agrees = publication_value(supports_discovery(
@@ -371,8 +373,10 @@ async fn validate_publication(
         let proof = observed.evidence.as_ref().ok_or_else(invalid_publication)?;
         validate_published_streams(&proof.probe_snapshot)?;
     }
-    // Only a usable current assignment needs discovery to agree here.
-    Ok((selected && current && agrees).then_some(observed))
+    if selected {
+        validate_selected_proof(tx, session, &observed, pin.as_ref()).await?;
+    }
+    Ok(())
 }
 
 async fn evidence_session(
@@ -387,37 +391,197 @@ async fn evidence_session(
     publication_value(super::row_to_mutation_session(&row))
 }
 
-// Selection can queue without admission. Validate the usable group
-// and any previous assignment before the caller can commit a request.
-async fn check_current_group(
+// A newer inventory can replace the live group. The original selected
+// proof still has to describe its pinned historical group.
+async fn validate_selected_proof(
     tx: &mut StoreTx<'_>,
-    last: &ScanSession,
-    id: ScanSessionId,
-    locator: &ProviderRelativeLocator,
-    selected: Option<&super::ScanObservation>,
+    session: &ScanSession,
+    observed: &super::ScanObservation,
+    pin: Option<&super::VerificationPin>,
 ) -> Result<(), VoomError> {
-    let pinned;
-    let inventory = if id == last.id {
-        last
-    } else {
-        pinned = evidence_session(tx, id).await?;
-        super::requests::check_evidence_binding(tx, &pinned).await?;
-        &pinned
+    let Some(pin) = pin else {
+        // Before 0066 selection walked the tree. An earlier pin proves
+        // this catalog already required one, even before 0067 requests.
+        // A surviving assignment on the original revision also rules
+        // out the old format. A tree walk made that revision ineligible.
+        let previous = sqlx::query(
+            "SELECT EXISTS(SELECT 1 FROM verification_membership WHERE session_id<?1)
+             OR EXISTS(SELECT 1 FROM verification_groups WHERE primary_locator=?2
+                AND inventory_session_id=(SELECT max(id) FROM scan_sessions
+                    WHERE storage_root_id=?3 AND scope='inventory' AND id<?1)) AS pinned",
+        )
+        .bind(i64_from_u64(session.id.0, "verification session")?)
+        .bind(observed.provider_relative_locator.as_str())
+        .bind(i64_from_u64(
+            session.storage_root_id.0,
+            "verification root",
+        )?)
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("historical verification format", e))?;
+        return if checked_u64(&previous, "pinned")? != 0 {
+            Err(invalid_publication())
+        } else {
+            Ok(())
+        };
     };
-    if inventory.storage_root_id != last.storage_root_id
-        || inventory.root_epoch != last.root_epoch
-        || inventory.scope != ScanScope::Inventory
-        || inventory.status != voom_core::ScanSessionStatus::Succeeded
+    let revision = evidence_session(tx, pin.inventory_session_id).await?;
+    if revision.id.0 == 0
+        || revision.id >= session.id
+        || revision.storage_root_id != session.storage_root_id
+        || revision.owner_node_id != session.owner_node_id
+        || revision.root_epoch != session.root_epoch
+        || revision.scope != ScanScope::Inventory
+        || revision.status != voom_core::ScanSessionStatus::Succeeded
     {
-        return Err(VoomError::database("invalid current inventory revision"));
-    }
-    let group = super::membership::historical_group_in_tx(tx, inventory, locator).await?;
-    let digest = super::group_digest(id, &group)?;
-    super::membership::already_assigned(tx, id, locator, &digest).await?;
-    if id != last.id && !selected.is_some_and(|o| super::membership::matches_inventory(o, &group)) {
         return Err(invalid_publication());
     }
-    Ok(())
+
+    super::requests::check_evidence_binding(tx, &revision).await?;
+    let locator = &observed.provider_relative_locator;
+    let group = super::membership::historical_group_in_tx(tx, &revision, locator, true).await?;
+    if !super::membership::matches_inventory(observed, &group)
+        || super::group_digest(revision.id, &group)? != pin.digest
+    {
+        return Err(invalid_publication());
+    }
+    let displaced: i64 = sqlx::query_scalar(ADMISSION_SQL)
+        .bind(i64_from_u64(
+            session.storage_root_id.0,
+            "verification root",
+        )?)
+        .bind(i64_from_u64(revision.id.0, "inventory revision")?)
+        .bind(i64_from_u64(session.id.0, "verification session")?)
+        .bind(i64_from_u64(session.root_epoch, "verification epoch")?)
+        .bind(locator.as_str())
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("verification admission", e))?;
+    if displaced != 0 {
+        return Err(invalid_publication());
+    }
+    check_prior_selections(tx, session, pin, &group).await
+}
+
+// An interrupted inventory still changes the latest selection key.
+// A full walk can leave the path unread. Check its epoch and retirement.
+pub(super) const ADMISSION_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM scan_sessions w NOT INDEXED
+        WHERE w.storage_root_id=?1 AND w.id>?2 AND w.id<?3
+          AND (w.scope='inventory' OR w.root_epoch IS NOT ?4))
+     OR EXISTS(SELECT 1 FROM verification_membership v
+        LEFT JOIN scan_sessions s ON s.id=v.session_id
+        WHERE v.inventory_session_id=?2 AND v.primary_locator=?5
+          AND v.session_id>?2 AND v.session_id<?3
+          AND (s.storage_root_id IS NOT ?1 OR s.scope IS NOT 'verify' OR s.target_locator IS NOT ?5
+            OR ((s.observation_count<>0 OR s.batch_count<>0 OR s.status='succeeded'
+                 OR EXISTS(SELECT 1 FROM scan_observation_batches WHERE scan_session_id=v.session_id)
+                 OR EXISTS(SELECT 1 FROM scan_observations WHERE scan_session_id=v.session_id))
+                AND NOT EXISTS(SELECT 1 FROM scan_observations WHERE scan_session_id=v.session_id
+                               AND provider_relative_locator=?5))))
+     OR EXISTS(SELECT 1 FROM file_locations f
+        WHERE f.storage_root_id=?1 AND f.provider_relative_locator=?5
+          AND f.retired_by_scan_session_id>?2 AND f.retired_by_scan_session_id<?3)";
+
+pub(super) fn prior_selections_sql() -> String {
+    format!(
+        "SELECT d.*, {PROOF_SHAPE}, p.*, g.digest, src.*,
+            c.node_id=src.owner_node_id AS owner_incarnation_valid,
+            b.request_hash, b.accepted_at, b.published_at_acceptance,
+            b.previous_sequence, b.observation_count AS batch_observation_count,
+            b.cumulative_observation_count, NULL AS predecessor_sequence,
+            NULL AS predecessor_cumulative_observation_count,
+            EXISTS(SELECT 1 FROM scan_observations extra
+                WHERE extra.scan_session_id=src.id LIMIT 1 OFFSET 1) AS extra_selected_observation,
+            EXISTS(SELECT 1 FROM scan_observation_batches other
+                WHERE other.scan_session_id=src.id LIMIT 1 OFFSET 1) AS extra_batch,
+            t.id AS linked_ticket, l.ticket_id AS lease_ticket
+         FROM scan_observations d
+         CROSS JOIN scan_sessions src ON src.id=d.scan_session_id
+         LEFT JOIN node_incarnations c ON c.incarnation_id=src.owner_incarnation_id
+         LEFT JOIN scan_observation_batches b ON b.scan_session_id=src.id AND b.sequence=0
+         LEFT JOIN verification_membership p ON p.session_id=src.id
+         LEFT JOIN verification_groups g ON g.inventory_session_id=p.inventory_session_id
+            AND g.primary_locator=p.primary_locator
+         LEFT JOIN tickets t ON t.id=p.ticket_id
+         LEFT JOIN leases l ON l.id=p.lease_id
+         WHERE d.provider_relative_locator=?1 AND d.scan_session_id>?2
+           AND d.scan_session_id<?3 AND src.storage_root_id=?4
+         ORDER BY d.scan_session_id LIMIT 32",
+    )
+}
+
+// One admission interval already covers the shorter prefix for each repeat.
+async fn check_prior_selections(
+    tx: &mut StoreTx<'_>,
+    session: &ScanSession,
+    pin: &super::VerificationPin,
+    group: &voom_core::InventoryGroup,
+) -> Result<(), VoomError> {
+    let mut after = pin.inventory_session_id;
+    let sql = prior_selections_sql();
+    loop {
+        let rows = sqlx::query(&sql)
+            .bind(group.primary.provider_relative_locator.as_str())
+            .bind(i64_from_u64(after.0, "prior verification cursor")?)
+            .bind(i64_from_u64(session.id.0, "verification session")?)
+            .bind(i64_from_u64(
+                session.storage_root_id.0,
+                "verification root",
+            )?)
+            .fetch_all(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("prior verification", e))?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut page = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let prior = publication_value(historical_session(row, session))?;
+            let previous = publication_value(SqliteScanSessionRepo::decode_verification_pin(
+                Some(row),
+                &prior,
+            ))?
+            .ok_or_else(invalid_publication)?;
+            if prior.scope != session.scope
+                || prior.root_epoch != session.root_epoch
+                || previous.inventory_session_id != pin.inventory_session_id
+                || previous.digest != pin.digest
+            {
+                return Err(invalid_publication());
+            }
+            let batch = publication_value(super::validate_batch_link(row, prior.id, 0))?;
+            if prior.batch_count != 1
+                || prior.observation_count != 1
+                || batch.accepted_observation_count != 1
+                || !super::is_lowercase_sha256(&string_column(row, "request_hash")?)
+                || checked_u64(row, "batch_sequence")? != 0
+                || checked_u64(row, "ordinal")? != 0
+                || checked_u64(row, "extra_selected_observation")? != 0
+                || checked_u64(row, "extra_batch")? != 0
+            {
+                return Err(invalid_publication());
+            }
+            let observed = publication_value(super::decode_observation_row(row))?;
+            publication_value(validate_proof_shape(row))?;
+            if !publication_value(supports_discovery(
+                row,
+                &observed,
+                &prior.scope,
+                false,
+                None,
+            ))? || !super::membership::matches_inventory(&observed, group)
+            {
+                return Err(invalid_publication());
+            }
+            after = prior.id;
+            page.push((prior, previous));
+        }
+        super::requests::check_prior_dispatches(tx, &page).await?;
+        if rows.len() < 32 {
+            return Ok(());
+        }
+    }
 }
 
 async fn entry(
@@ -459,7 +623,7 @@ async fn entry(
             "inventory sighting contradicts later history",
         ));
     }
-    let selected = validate_publication(tx, row, &last, (missing, verified_at), boundary).await?;
+    validate_publication(tx, row, &last, (missing, verified_at), boundary).await?;
     let stale = last.root_epoch != publication_value(checked_u64(row, "current_epoch"))?;
     let revision = session_id("membership_session_id")?;
     let latest = session_id("latest_inventory")?;
@@ -501,8 +665,11 @@ async fn entry(
     };
     let membership_session_id =
         revision.filter(|id| !stale && !missing && Some(*id) == latest && Some(*id) == source);
-    if let Some(id) = membership_session_id {
-        check_current_group(tx, &last, id, &locator, selected.as_ref()).await?;
+    // A selected sighting has already proved its assignment and digest.
+    if membership_session_id == Some(last.id) {
+        let group = super::membership::historical_group_in_tx(tx, &last, &locator, true).await?;
+        let digest = super::group_digest(last.id, &group)?;
+        super::membership::already_assigned(tx, last.id, &locator, &digest).await?;
     }
     let verified_at = publication_value(verified_at.map(iso8601).transpose())?;
     Ok(InventoryEntry {

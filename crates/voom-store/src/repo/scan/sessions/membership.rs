@@ -108,7 +108,7 @@ async fn stage_group(
 ) -> Result<(), VoomError> {
     let id = i64_from_u64(session.id.0, "inventory session")?;
     let path = group.primary.provider_relative_locator.as_str();
-    let (observed, saved) = group_sighting(tx, session, path)
+    let (observed, saved) = group_sighting(tx, session, path, false)
         .await?
         .ok_or_else(mismatch)?;
     if let Some(json) = saved {
@@ -140,6 +140,7 @@ async fn group_sighting(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
     path: &str,
+    publication: bool,
 ) -> Result<Option<(super::ScanObservation, Option<String>)>, VoomError> {
     let id = i64_from_u64(session.id.0, "inventory session")?;
     // Read both sides of the key. An orphaned group is corrupt, even
@@ -168,7 +169,12 @@ async fn group_sighting(
     if !staged && optional_scan_session_id(&row, "scan_session_id")?.is_none() {
         return Ok(None);
     }
-    let observed = super::decode_observation_row(&row)?;
+    let observed = super::decode_observation_row(&row);
+    let observed = if publication {
+        super::inventory::publication_value(observed)?
+    } else {
+        observed?
+    };
     let sequence = checked_u64(&row, "batch_sequence")?;
     let batch = super::validate_batch_link(&row, session.id, sequence)?;
     if sequence >= session.batch_count
@@ -702,8 +708,9 @@ pub(super) async fn historical_group_in_tx(
     tx: &mut StoreTx<'_>,
     source: &ScanSession,
     path: &ProviderRelativeLocator,
+    publication: bool,
 ) -> Result<InventoryGroup, VoomError> {
-    let (observed, saved) = group_sighting(tx, source, path.as_str())
+    let (observed, saved) = group_sighting(tx, source, path.as_str(), publication)
         .await?
         .ok_or_else(|| VoomError::database("missing completed inventory observation"))?;
     decode_group(
@@ -758,7 +765,7 @@ impl SqliteScanSessionRepo {
             .await?
             .ok_or_else(|| VoomError::database("missing inventory revision"))?;
         let bound = self.inventory_lease_in_tx(tx, &source).await?;
-        let group = historical_group_in_tx(tx, &source, path).await?;
+        let group = historical_group_in_tx(tx, &source, path, false).await?;
         if source.scope != ScanScope::Inventory
             || source.status != ScanSessionStatus::Succeeded
             || source.storage_root_id != session.storage_root_id
@@ -858,7 +865,7 @@ impl SqliteScanSessionRepo {
         session: &ScanSession,
     ) -> Result<Option<VerificationPin>, VoomError> {
         let row = Self::verification_pin_row_in_tx(tx, session).await?;
-        Self::decode_verification_pin(row, session)
+        Self::decode_verification_pin(row.as_ref(), session)
     }
 
     pub(super) async fn verification_pin_row_in_tx(
@@ -879,25 +886,25 @@ impl SqliteScanSessionRepo {
     }
 
     pub(super) fn decode_verification_pin(
-        row: Option<sqlx::sqlite::SqliteRow>,
+        row: Option<&sqlx::sqlite::SqliteRow>,
         session: &ScanSession,
     ) -> Result<Option<VerificationPin>, VoomError> {
         let Some(row) = row else {
             return Ok(None);
         };
-        let primary = string_column(&row, "primary_locator")?;
+        let primary = string_column(row, "primary_locator")?;
         if !matches!(&session.scope, ScanScope::Verify(path) if path.as_str() == primary) {
             return Err(VoomError::database(
                 "verification binding contradicts scan scope",
             ));
         }
-        let ticket_id = TicketId(checked_u64(&row, "ticket_id")?);
-        let lease_id = optional_u64_column(&row, "lease_id")?.map(LeaseId);
+        let ticket_id = TicketId(checked_u64(row, "ticket_id")?);
+        let lease_id = optional_u64_column(row, "lease_id")?.map(LeaseId);
         let digest: Vec<u8> = row
             .try_get("digest")
             .map_err(|e| VoomError::database_context("verification digest", e))?;
-        if checked_u64(&row, "linked_ticket")? != ticket_id.0
-            || optional_u64_column(&row, "lease_ticket")?.map(TicketId)
+        if checked_u64(row, "linked_ticket")? != ticket_id.0
+            || optional_u64_column(row, "lease_ticket")?.map(TicketId)
                 != lease_id.map(|_| ticket_id)
             || lease_id.is_some() != session.started_at.is_some()
         {
@@ -906,7 +913,7 @@ impl SqliteScanSessionRepo {
             ));
         }
         Ok(Some(VerificationPin {
-            inventory_session_id: ScanSessionId(checked_u64(&row, "inventory_session_id")?),
+            inventory_session_id: ScanSessionId(checked_u64(row, "inventory_session_id")?),
             ticket_id,
             lease_id,
             digest: digest

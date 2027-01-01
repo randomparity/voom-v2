@@ -174,7 +174,7 @@ impl SqliteScanSessionRepo {
         let ScanScope::Verify(path) = &request.scope else {
             return Err(invalid());
         };
-        let group = super::membership::historical_group_in_tx(tx, &source, path).await?;
+        let group = super::membership::historical_group_in_tx(tx, &source, path, false).await?;
         let digest = super::group_digest(source.id, &group)?;
         Ok(Some(HistoricalRevision {
             source,
@@ -487,27 +487,101 @@ impl AdmittedScanAttempt {
     }
 }
 
-async fn attempt_row(tx: &mut StoreTx<'_>, session: &ScanSession) -> Result<SqliteRow, VoomError> {
-    sqlx::query(
-        "SELECT s.request_id, s.scoped_lease_id, l.ticket_id AS lease_ticket, a.request_id AS parent,
+// Every request permits at most two attempts. Three links are already
+// contradictory, even when the reverse session index has many more.
+pub(super) const EVIDENCE_ATTEMPTS_SQL: &str = "SELECT s.id AS source_session, s.request_id, s.scoped_lease_id, l.ticket_id AS lease_ticket, a.request_id AS parent,
             a.attempt, a.ticket_id, a.failed_by_routing, p.ticket_id AS pin_ticket,
             EXISTS (SELECT 1 FROM inventory_groups WHERE session_id=s.id) AS has_groups,
             r.*, i.provider_relative_locator AS target_locator, i.storage_root_id AS entry_root,
             root.id AS linked_root, owner.owner_node_id AS root_owner, owner.root_epoch AS current_epoch,
             (SELECT count(*) FROM (SELECT 1 FROM scan_sessions WHERE request_id=r.id LIMIT 3)) AS linked_sessions,
             (SELECT count(*) FROM scan_request_attempts WHERE request_id=r.id) AS attempts
-         FROM scan_sessions s LEFT JOIN scan_request_attempts a ON a.session_id=s.id
+         FROM json_each(?) k CROSS JOIN scan_sessions s ON s.id=k.value
+         LEFT JOIN scan_request_attempts a ON a.session_id=s.id
          LEFT JOIN leases l ON l.id=s.scoped_lease_id
          LEFT JOIN verification_membership p ON p.session_id=s.id
          LEFT JOIN scan_requests r ON r.id=a.request_id
          LEFT JOIN inventory_entries i ON i.id=r.entry_id
          LEFT JOIN library_roots root ON root.id=r.storage_root_id
-         LEFT JOIN library_roots owner ON owner.id=s.storage_root_id WHERE s.id=?",
-    )
-    .bind(i64_from_u64(session.id.0, "request session")?)
-    .fetch_one(tx.raw_conn())
-    .await
-    .map_err(database)
+         LEFT JOIN library_roots owner ON owner.id=s.storage_root_id ORDER BY k.key";
+
+async fn attempt_rows(
+    tx: &mut StoreTx<'_>,
+    ids: &[ScanSessionId],
+) -> Result<Vec<SqliteRow>, VoomError> {
+    let keys = ids
+        .iter()
+        .map(|id| i64_from_u64(id.0, "request session"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = sqlx::query(EVIDENCE_ATTEMPTS_SQL)
+        .bind(super::serialize_json(&keys, "request sessions")?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(database)?;
+    if rows.len() != ids.len() {
+        return Err(invalid());
+    }
+    for (row, id) in rows.iter().zip(ids) {
+        if ScanSessionId(checked_u64(row, "source_session")?) != *id {
+            return Err(invalid());
+        }
+    }
+    Ok(rows)
+}
+
+async fn attempt_row(tx: &mut StoreTx<'_>, session: &ScanSession) -> Result<SqliteRow, VoomError> {
+    attempt_rows(tx, &[session.id])
+        .await?
+        .pop()
+        .ok_or_else(invalid)
+}
+
+// Keep explicit ticket columns so a broken schema fails on fetch.
+// Two lease rows prove ambiguity even if the first is the expected one.
+pub(super) const DISPATCH_SQL: &str = "SELECT t.id,t.job_id,t.kind,t.state,t.priority,
+    t.payload,t.result,t.attempt,t.max_attempts,t.next_eligible_at,t.created_at,
+    t.state_changed_at,t.epoch,l.id AS dispatch_lease,l.state AS lease_state,
+    l.release_reason,l.released_at
+    FROM json_each(?) k LEFT JOIN tickets t ON t.id=k.value
+    LEFT JOIN leases l ON l.id IN (
+       SELECT id FROM leases WHERE ticket_id=t.id ORDER BY id LIMIT 2)
+    ORDER BY k.key";
+
+pub(super) async fn check_prior_dispatches(
+    tx: &mut StoreTx<'_>,
+    page: &[(ScanSession, super::VerificationPin)],
+) -> Result<(), VoomError> {
+    let ids: Vec<_> = page.iter().map(|(s, _)| s.id).collect();
+    let attempts = attempt_rows(tx, &ids).await?;
+    let mut keys = Vec::with_capacity(page.len());
+    for ((session, pin), row) in page.iter().zip(attempts) {
+        let binding =
+            publication_value(decode_evidence_binding(&row, session))?.ok_or_else(invalid)?;
+        binding.check_pin(pin)?;
+        keys.push(i64_from_u64(pin.ticket_id.0, "prior verification ticket")?);
+    }
+    let rows = sqlx::query(DISPATCH_SQL)
+        .bind(super::serialize_json(&keys, "prior verification tickets")?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(database)?;
+    if rows.len() != page.len() {
+        return Err(invalid());
+    }
+    for ((session, pin), row) in page.iter().zip(&rows) {
+        let ticket = publication_value(row_to_ticket(row))?;
+        if ticket.id != pin.ticket_id {
+            return Err(invalid());
+        }
+        check_publisher_ticket(&ticket, session)?;
+        publication_value(SqliteScanSessionRepo::check_scan_lease(
+            std::slice::from_ref(row),
+            &ticket,
+            pin.lease_id,
+            true,
+        ))?;
+    }
+    Ok(())
 }
 
 struct EvidenceBinding {
@@ -515,6 +589,29 @@ struct EvidenceBinding {
     lease: Option<LeaseId>,
     pinned: bool,
     request: Option<ScanRequest>,
+}
+
+impl EvidenceBinding {
+    fn check_pin(&self, pin: &super::VerificationPin) -> Result<(), VoomError> {
+        if !self.pinned
+            || pin.ticket_id != self.ticket_id
+            || self
+                .request
+                .as_ref()
+                .is_some_and(|r| Some(pin.inventory_session_id) != r.expected_inventory_id)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+fn check_publisher_ticket(ticket: &Ticket, session: &ScanSession) -> Result<(), VoomError> {
+    publication_value(check_ticket(ticket, session))?;
+    if session.started_at.is_some() && ticket.attempt != 1 {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn decode_evidence_binding(
@@ -586,44 +683,38 @@ fn decode_evidence_binding(
 pub(super) async fn check_evidence_binding(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
-) -> Result<(), VoomError> {
+) -> Result<Option<super::VerificationPin>, VoomError> {
     let row = attempt_row(tx, session).await?;
-    let Some(EvidenceBinding {
-        ticket_id,
-        lease,
-        pinned,
-        request,
-    }) = publication_value(decode_evidence_binding(&row, session))?
-    else {
-        return Ok(());
+    let Some(binding) = publication_value(decode_evidence_binding(&row, session))? else {
+        return Ok(None);
     };
-    let row = ticket_row_in_tx(tx, ticket_id).await?.ok_or_else(invalid)?;
+    let row = ticket_row_in_tx(tx, binding.ticket_id)
+        .await?
+        .ok_or_else(invalid)?;
     let ticket = publication_value(row_to_ticket(&row))?;
-    publication_value(check_ticket(&ticket, session))?;
-    if lease.is_some() != (session.scope == ScanScope::Inventory && session.started_at.is_some()) {
+    check_publisher_ticket(&ticket, session)?;
+    if binding.lease.is_some()
+        != (session.scope == ScanScope::Inventory && session.started_at.is_some())
+    {
         return Err(invalid());
     }
-    let bound = if pinned || matches!(session.scope, ScanScope::Verify(_)) {
+    let pin = if binding.pinned || matches!(session.scope, ScanScope::Verify(_)) {
         let row = SqliteScanSessionRepo::verification_pin_row_in_tx(tx, session).await?;
-        let pin = publication_value(SqliteScanSessionRepo::decode_verification_pin(row, session))?
-            .ok_or_else(invalid)?;
-        if pin.ticket_id != ticket_id
-            || request.is_some_and(|r| Some(pin.inventory_session_id) != r.expected_inventory_id)
-        {
-            return Err(invalid());
-        }
-        pin.lease_id
+        let pin = publication_value(SqliteScanSessionRepo::decode_verification_pin(
+            row.as_ref(),
+            session,
+        ))?
+        .ok_or_else(invalid)?;
+        binding.check_pin(&pin)?;
+        Some(pin)
     } else {
-        lease
+        None
     };
-    // A full publisher has no scoped lease ID. Its linked ticket is
-    // the surviving witness of dispatch, including after settlement.
-    let dispatched = session.started_at.is_some();
-    if dispatched && ticket.attempt != 1 {
-        return Err(invalid());
-    }
-    SqliteScanSessionRepo::held_scan_lease_in_tx(tx, &ticket, bound, dispatched).await?;
-    Ok(())
+    let bound = pin.as_ref().and_then(|pin| pin.lease_id).or(binding.lease);
+    // A linked full publisher must have dispatched despite lacking a scoped ID.
+    SqliteScanSessionRepo::held_scan_lease_in_tx(tx, &ticket, bound, session.started_at.is_some())
+        .await?;
+    Ok(pin)
 }
 
 impl SqliteScanSessionRepo {
@@ -910,7 +1001,7 @@ impl SqliteScanSessionRepo {
         dispatched: bool,
     ) -> Result<Option<LeaseId>, VoomError> {
         let rows = sqlx::query(
-            "SELECT id,state,release_reason,released_at FROM leases
+            "SELECT id AS dispatch_lease,state AS lease_state,release_reason,released_at FROM leases
              WHERE ticket_id=? ORDER BY id LIMIT 2",
         )
         .bind(i64_from_u64(ticket.id.0, "request ticket")?)
@@ -934,11 +1025,11 @@ impl SqliteScanSessionRepo {
         let held = match rows {
             [] if bound.is_none() && !dispatched => None,
             [row] if ticket.state != TicketState::Ready => {
-                let id = LeaseId(checked_u64(row, "id")?);
+                let id = LeaseId(checked_u64(row, "dispatch_lease")?);
                 if id.0 == 0 || bound.is_some_and(|lease| lease != id) {
                     return Err(invalid());
                 }
-                let state = LeaseState::parse(&string_column(row, "state")?)?;
+                let state = LeaseState::parse(&string_column(row, "lease_state")?)?;
                 if dispatched {
                     check_publisher_settlement(row, ticket, state)?;
                 }
