@@ -422,6 +422,7 @@ struct PublicationPage {
     boundary: Option<BatchPosition>,
     checked_sidecars: BTreeSet<ScanSessionId>,
     checked: BTreeMap<ScanSessionId, ScanSession>,
+    chronology: Watermarks,
     sidecars: BTreeSet<(ScanSessionId, InventoryEntryId)>,
     primaries: Option<Primaries>,
 }
@@ -759,9 +760,19 @@ impl PublicationPage {
             .copied()
             .filter(|id| !self.checked.contains_key(id))
             .collect();
-        for (walk, _) in Watermarks::default().read_page(tx, last, &missing).await? {
+        for (walk, start) in self.chronology.read_page(tx, last, &missing).await? {
             if walk.id != last.id {
                 super::requests::check_evidence_binding(tx, &walk).await?;
+            }
+            if start.started {
+                if let Some(mark) = start.mark {
+                    self.chronology
+                        .last_start
+                        .entry(mark)
+                        .and_modify(|id| *id = (*id).max(walk.id))
+                        .or_insert(walk.id);
+                }
+                self.chronology.local.insert(walk.id, start);
             }
             self.checked.insert(walk.id, walk);
         }
@@ -785,14 +796,19 @@ impl PublicationPage {
         while after < latest {
             let rows = sqlx::query(
                 "SELECT s.id AS scan,w.id,v.size_bytes
-                 FROM scan_sessions s NOT INDEXED CROSS JOIN file_locations w ON w.id=s.location_high_watermark_id
+                 FROM scan_sessions s NOT INDEXED
+                 LEFT JOIN file_locations w ON w.id=s.location_high_watermark_id
+                   AND w.retired_at IS NOT NULL AND w.epoch=1
+                   AND w.provider_relative_locator=?4 AND w.retired_by_scan_session_id IS NULL
                  LEFT JOIN file_versions v ON v.id=w.file_version_id
-                 WHERE s.storage_root_id=?
-                   AND s.id>? AND s.id<=? AND w.retired_at IS NOT NULL AND w.epoch=1
-                   AND w.provider_relative_locator=? AND w.retired_by_scan_session_id IS NULL
+                 WHERE s.storage_root_id=?1 AND s.id>?2 AND s.id<=?3
+                   AND (s.scope='verify' OR w.id IS NOT NULL)
                  ORDER BY s.id LIMIT 32",
             )
-            .bind(i64_from_u64(last.storage_root_id.0, "inventory witness root")?)
+            .bind(i64_from_u64(
+                last.storage_root_id.0,
+                "inventory witness root",
+            )?)
             .bind(after)
             .bind(latest)
             .bind(path)
@@ -804,8 +820,9 @@ impl PublicationPage {
                 let scan = ScanSessionId(checked_u64(row, "scan")?);
                 ids.push(scan);
                 after = i64_from_u64(scan.0, "inventory witness")?;
-                let file = FileLocationId(checked_u64(row, "id")?);
-                witnesses.insert(scan, (file, required_version_size(row, "size_bytes")?));
+                if let Some(file) = super::optional_file_location_id(row, "id")? {
+                    witnesses.insert(scan, (file, required_version_size(row, "size_bytes")?));
+                }
             }
             self.walks(tx, last, &ids).await?;
             if rows.len() < 32 {
@@ -828,6 +845,7 @@ impl PublicationPage {
         let path = string_column(row, "provider_relative_locator")?;
         let root = i64_from_u64(last.storage_root_id.0, "inventory root")?;
         let latest = i64_from_u64(last.id.0, "current inventory")?;
+        let prior_starts = self.chronology.local.len();
         let mut first = if let Some(d) = &direct {
             self.walks(tx, last, &[d.session.id]).await?;
             i64_from_u64(d.session.id.0, "direct session")? + 1
@@ -843,7 +861,8 @@ impl PublicationPage {
             .await
             .map_err(|e| VoomError::database_context("first inventory sighting", e))?
         };
-        let witnesses = self.read_witnesses(tx, last, &path, first, latest).await?;
+        let after = first.checked_sub(1).ok_or_else(invalid_publication)?;
+        let witnesses = self.read_witnesses(tx, last, &path, after, latest).await?;
         let mut state = Inheritance::new(direct);
         let sql = proof_sql(INHERITANCE_WALKS);
         loop {
@@ -910,6 +929,27 @@ impl PublicationPage {
                 break;
             }
             first = i64_from_u64(end.0, "previous inventory")? + 1;
+        }
+        self.finish_inheritance(row, &state, prior_starts)
+    }
+
+    fn finish_inheritance(
+        &self,
+        row: &sqlx::sqlite::SqliteRow,
+        state: &Inheritance<'_>,
+        prior_starts: usize,
+    ) -> Result<(), VoomError> {
+        // A watermark dates the whole root, even when it names another
+        // path. Keep starts across pages to check later retirement witnesses.
+        if self.chronology.local.len() != prior_starts {
+            self.chronology.check_root(
+                &self
+                    .chronology
+                    .local
+                    .iter()
+                    .map(|(&id, start)| (id, start))
+                    .collect(),
+            )?;
         }
         let (missing, verified) = entry_state(row)?;
         // A missing entry acquired a new hold after the last sighting.

@@ -6845,6 +6845,49 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_projection_keeps_other_paths_in_start_order() {
+        for retired in [true, false] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            let lower = seed_rooted_location(cp, f.root_id, "a.mkv").await;
+            let higher = seed_rooted_location(cp, f.root_id, "other.mkv").await;
+            assert!(lower < higher);
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            if retired {
+                // Only a retirement can release this unrelated upper location.
+                sqlx::query(
+                    "UPDATE file_locations SET retired_at=observed_at, epoch=epoch+1 WHERE id=?",
+                )
+                .bind(i64::try_from(higher).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            }
+            let middle = publish_inventory(&f, &["a", "b"], vec![]).await;
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            select_entry(&f, page[1].id).await;
+            if retired {
+                cp.request_inventory_verification(page[0].id, 30)
+                    .await
+                    .unwrap();
+                let (_, state, _) = request_state(&f, page[0].id).await;
+                assert_eq!(state, "waiting");
+            } else {
+                // The lower mark still covers A. It cannot cover the
+                // unrelated live file witnessed at the preceding start.
+                sqlx::query("UPDATE scan_sessions SET location_high_watermark_id=? WHERE id=?")
+                    .bind(i64::try_from(lower).unwrap())
+                    .bind(i64::try_from(middle.0).unwrap())
+                    .execute(cp.pool_for_test())
+                    .await
+                    .unwrap();
+                reject_bad_proof(&f).await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_gap_another_verification_can_witness_a_retired_primary() {
         for witnessed in [false, true] {
             let f = fixture().await;
