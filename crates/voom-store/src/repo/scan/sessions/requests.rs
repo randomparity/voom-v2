@@ -9,7 +9,8 @@ use voom_core::{
 
 use super::{
     ScanSession, SqliteScanSessionRepo, StorePool, StoreTx, checked_u32, checked_u64, i64_from_u64,
-    inventory::decode_scope, optional_scan_session_id, optional_u64_column, string_column,
+    inventory::{decode_scope, publication_value},
+    optional_scan_session_id, optional_u64_column, string_column,
     validate_completion_high_watermark_in_tx, validate_completion_ledger_in_tx,
     validate_scan_session_integrity,
 };
@@ -509,45 +510,48 @@ async fn attempt_row(tx: &mut StoreTx<'_>, session: &ScanSession) -> Result<Sqli
     .map_err(database)
 }
 
-// Proof may outlive the attempt, its lease and its root epoch. The root owner
-// is fixed, and a linked attempt still identifies the only permitted ticket.
-// Keep this indexed lookup independent of the full request history reader.
-pub(super) async fn check_evidence_binding(
-    tx: &mut StoreTx<'_>,
+struct EvidenceBinding {
+    ticket_id: TicketId,
+    lease: Option<LeaseId>,
+    pinned: bool,
+    request: Option<ScanRequest>,
+}
+
+fn decode_evidence_binding(
+    row: &SqliteRow,
     session: &ScanSession,
-) -> Result<(), VoomError> {
-    let row = attempt_row(tx, session).await?;
-    super::inventory::validate_direct_scope(&row, session)?;
-    let id = optional_u64_column(&row, "request_id")?.map(ScanRequestId);
-    if id != optional_u64_column(&row, "parent")?.map(ScanRequestId)
-        || voom_core::NodeId(checked_u64(&row, "root_owner")?) != session.owner_node_id
-        || session.root_epoch > checked_u64(&row, "current_epoch")?
+) -> Result<Option<EvidenceBinding>, VoomError> {
+    super::inventory::validate_direct_scope(row, session)?;
+    let id = optional_u64_column(row, "request_id")?.map(ScanRequestId);
+    if id != optional_u64_column(row, "parent")?.map(ScanRequestId)
+        || voom_core::NodeId(checked_u64(row, "root_owner")?) != session.owner_node_id
+        || session.root_epoch > checked_u64(row, "current_epoch")?
     {
         return Err(invalid());
     }
-    let lease = optional_u64_column(&row, "scoped_lease_id")?.map(LeaseId);
+    let lease = optional_u64_column(row, "scoped_lease_id")?.map(LeaseId);
     if session.scope == ScanScope::Inventory
         && lease.is_none()
-        && checked_u64(&row, "has_groups")? != 0
+        && checked_u64(row, "has_groups")? != 0
     {
         return Err(VoomError::database("unbound inventory has groups"));
     }
-    let (attempt, revision) = if let Some(id) = id {
-        let request = decode_request(&row).map_err(|_| invalid())?;
-        let attempts = checked_u32(&row, "attempts")?;
-        let number = checked_u32(&row, "attempt")?;
+    let (attempt, request) = if let Some(id) = id {
+        let request = decode_request(row)?;
+        let attempts = checked_u32(row, "attempts")?;
+        let number = checked_u32(row, "attempt")?;
         validate_count(&request, attempts)?;
         if request.request_id != id
             || request.storage_root_id != session.storage_root_id
             || request.scope != session.scope
             || request.idle_timeout_seconds != session.idle_timeout_seconds
-            || checked_u32(&row, "linked_sessions")? != attempts
+            || checked_u32(row, "linked_sessions")? != attempts
             || !(1..=attempts).contains(&number)
         {
             return Err(invalid());
         }
-        let ticket_id = TicketId(checked_u64(&row, "ticket_id")?);
-        (Some(ticket_id), request.expected_inventory_id)
+        let ticket_id = TicketId(checked_u64(row, "ticket_id")?);
+        (Some(ticket_id), Some(request))
     } else {
         (None, None)
     };
@@ -556,11 +560,11 @@ pub(super) async fn check_evidence_binding(
     // also predate requests (0066). Look for all three even on a walk:
     // the pin's foreign key alone cannot enforce its session scope.
     let scoped = lease
-        .map(|_| checked_u64(&row, "lease_ticket").map(TicketId))
+        .map(|_| checked_u64(row, "lease_ticket").map(TicketId))
         .transpose()?;
-    let pinned = optional_u64_column(&row, "pin_ticket")?.map(TicketId);
+    let pinned = optional_u64_column(row, "pin_ticket")?.map(TicketId);
     let Some(ticket_id) = attempt.or(scoped).or(pinned) else {
-        return Ok(());
+        return Ok(None);
     };
     if ticket_id.0 == 0
         || scoped.is_some_and(|id| id != ticket_id)
@@ -568,23 +572,48 @@ pub(super) async fn check_evidence_binding(
     {
         return Err(invalid());
     }
+    Ok(Some(EvidenceBinding {
+        ticket_id,
+        lease,
+        pinned: pinned.is_some(),
+        request,
+    }))
+}
+
+// Proof may outlive the attempt, its lease and its root epoch. The root owner
+// is fixed, and a linked attempt still identifies the only permitted ticket.
+// Keep this indexed lookup independent of the full request history reader.
+pub(super) async fn check_evidence_binding(
+    tx: &mut StoreTx<'_>,
+    session: &ScanSession,
+) -> Result<(), VoomError> {
+    let row = attempt_row(tx, session).await?;
+    let Some(EvidenceBinding {
+        ticket_id,
+        lease,
+        pinned,
+        request,
+    }) = publication_value(decode_evidence_binding(&row, session))?
+    else {
+        return Ok(());
+    };
     // Keep the SQL source but never echo malformed historical ticket values.
     let row = sqlx::query("SELECT * FROM tickets WHERE id=?")
         .bind(i64_from_u64(ticket_id.0, "publisher ticket")?)
         .fetch_one(tx.raw_conn())
         .await
         .map_err(database)?;
-    let ticket = row_to_ticket(&row).map_err(|_| invalid())?;
-    check_ticket(&ticket, session)?;
+    let ticket = publication_value(row_to_ticket(&row))?;
+    publication_value(check_ticket(&ticket, session))?;
     if lease.is_some() != (session.scope == ScanScope::Inventory && session.started_at.is_some()) {
         return Err(invalid());
     }
-    let bound = if pinned.is_some() || matches!(session.scope, ScanScope::Verify(_)) {
-        let pin = SqliteScanSessionRepo::verification_pin_in_tx(tx, session)
-            .await?
+    let bound = if pinned || matches!(session.scope, ScanScope::Verify(_)) {
+        let row = SqliteScanSessionRepo::verification_pin_row_in_tx(tx, session).await?;
+        let pin = publication_value(SqliteScanSessionRepo::decode_verification_pin(row, session))?
             .ok_or_else(invalid)?;
         if pin.ticket_id != ticket_id
-            || (attempt.is_some() && Some(pin.inventory_session_id) != revision)
+            || request.is_some_and(|r| Some(pin.inventory_session_id) != r.expected_inventory_id)
         {
             return Err(invalid());
         }
@@ -893,18 +922,30 @@ impl SqliteScanSessionRepo {
         .fetch_all(tx.raw_conn())
         .await
         .map_err(database)?;
-        let held = match rows.as_slice() {
+        let held = Self::check_scan_lease(&rows, ticket, bound, dispatched);
+        if dispatched {
+            publication_value(held)
+        } else {
+            held
+        }
+    }
+
+    fn check_scan_lease(
+        rows: &[SqliteRow],
+        ticket: &Ticket,
+        bound: Option<LeaseId>,
+        dispatched: bool,
+    ) -> Result<Option<LeaseId>, VoomError> {
+        let held = match rows {
             [] if bound.is_none() && !dispatched => None,
             [row] if ticket.state != TicketState::Ready => {
-                let decode_error = |e| if dispatched { invalid() } else { e };
-                let id = LeaseId(checked_u64(row, "id").map_err(decode_error)?);
+                let id = LeaseId(checked_u64(row, "id")?);
                 if id.0 == 0 || bound.is_some_and(|lease| lease != id) {
                     return Err(invalid());
                 }
-                let state =
-                    LeaseState::parse(&string_column(row, "state")?).map_err(decode_error)?;
+                let state = LeaseState::parse(&string_column(row, "state")?)?;
                 if dispatched {
-                    check_publisher_settlement(row, ticket, state).map_err(|_| invalid())?;
+                    check_publisher_settlement(row, ticket, state)?;
                 }
                 (state == LeaseState::Held).then_some(id)
             }

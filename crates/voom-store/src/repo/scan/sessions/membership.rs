@@ -857,7 +857,15 @@ impl SqliteScanSessionRepo {
         tx: &mut StoreTx<'_>,
         session: &ScanSession,
     ) -> Result<Option<VerificationPin>, VoomError> {
-        let row = sqlx::query(
+        let row = Self::verification_pin_row_in_tx(tx, session).await?;
+        Self::decode_verification_pin(row, session)
+    }
+
+    pub(super) async fn verification_pin_row_in_tx(
+        tx: &mut StoreTx<'_>,
+        session: &ScanSession,
+    ) -> Result<Option<sqlx::sqlite::SqliteRow>, VoomError> {
+        sqlx::query(
             "SELECT p.*, g.digest, t.id AS linked_ticket, l.ticket_id AS lease_ticket
             FROM verification_membership p LEFT JOIN verification_groups g
               ON g.inventory_session_id=p.inventory_session_id AND g.primary_locator=p.primary_locator
@@ -867,7 +875,13 @@ impl SqliteScanSessionRepo {
         .bind(i64_from_u64(session.id.0, "verification session")?)
         .fetch_optional(tx.raw_conn())
         .await
-        .map_err(|e| VoomError::database_context("read verification pin", e))?;
+        .map_err(|e| VoomError::database_context("read verification pin", e))
+    }
+
+    pub(super) fn decode_verification_pin(
+        row: Option<sqlx::sqlite::SqliteRow>,
+        session: &ScanSession,
+    ) -> Result<Option<VerificationPin>, VoomError> {
         let Some(row) = row else {
             return Ok(None);
         };

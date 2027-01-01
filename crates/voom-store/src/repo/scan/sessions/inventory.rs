@@ -169,6 +169,12 @@ fn invalid_publication() -> VoomError {
     VoomError::database("inventory verification contradicts its publication history")
 }
 
+// Only decode values from a successfully fetched publication row here.
+// Fetch errors retain their SQL context and source.
+pub(super) fn publication_value<T>(decoded: Result<T, VoomError>) -> Result<T, VoomError> {
+    decoded.map_err(|_| invalid_publication())
+}
+
 // Serde also accepts positional structs. SQLite's sidecar and retirement
 // lookups need named fields on the evidence and on every sidecar.
 const PROOF_SHAPE: &str = "json_type(d.evidence_json) IS NOT 'object' OR EXISTS (
@@ -221,7 +227,7 @@ async fn publication_row(
     root: StorageRootId,
     id: ScanSessionId,
 ) -> Result<sqlx::sqlite::SqliteRow, VoomError> {
-    let path = string_column(row, "provider_relative_locator")?;
+    let path = publication_value(string_column(row, "provider_relative_locator"))?;
     let sql = proof_sql(&format!(
         "SELECT d.*,d.scan_session_id AS incoming_ordinal,{PROOF_SHAPE},
          l.id AS live_id,l.epoch AS live_epoch,v.size_bytes AS live_size,v.content_hash AS live_hash
@@ -301,11 +307,9 @@ async fn validate_publication(
 ) -> Result<Option<super::ScanObservation>, VoomError> {
     super::requests::check_evidence_binding(tx, last).await?;
     let (missing, verified_at) = state;
-    held_location(row, verified_at)?;
-    let publisher = super::optional_scan_session_id(row, "verified_session_id")
-        .map_err(|_| invalid_publication())?;
-    let direct =
-        super::optional_scan_session_id(row, "direct_id").map_err(|_| invalid_publication())?;
+    publication_value(held_location(row, verified_at))?;
+    let publisher = publication_value(super::optional_scan_session_id(row, "verified_session_id"))?;
+    let direct = publication_value(super::optional_scan_session_id(row, "direct_id"))?;
     if publisher.is_some() != verified_at.is_some()
         || direct == Some(ScanSessionId(0))
         || publisher.is_some_and(|id| Some(id) != direct)
@@ -320,36 +324,41 @@ async fn validate_publication(
     let session = if id == last.id {
         last
     } else {
-        prior = historical_session(&source, last).map_err(|_| invalid_publication())?;
+        prior = publication_value(historical_session(&source, last))?;
         super::requests::check_evidence_binding(tx, &prior).await?;
         &prior
     };
-    let batch = validate_prior_batch(&source, session)?;
-    let observed = super::decode_observation_row(&source).map_err(|_| invalid_publication())?;
+    let batch = publication_value(validate_prior_batch(&source, session))?;
+    let observed = publication_value(super::decode_observation_row(&source))?;
     if let Some(proof) = &observed.evidence {
-        validate_proof_shape(&source)?;
-        validate_sidecar_metadata(proof).map_err(|_| invalid_publication())?;
+        publication_value(validate_proof_shape(&source))?;
+        publication_value(validate_sidecar_metadata(proof))?;
     }
     let selected = matches!(session.scope, ScanScope::Verify(_));
     // Completion-only full batches predate both indexing and requests.
-    if !super::published_at_acceptance(&source)? {
+    if !publication_value(super::published_at_acceptance(&source))? {
         if selected || publisher.is_some() || id == last.id {
             return Err(invalid_publication());
         }
-        if super::optional_u64_column(&source, "request_id")?.is_some() {
+        if publication_value(super::optional_u64_column(&source, "request_id"))?.is_some() {
             return Err(invalid_publication());
         }
         check_legacy_prefix(tx, last.storage_root_id, (id, batch.sequence), boundary).await?;
-        timestamp_column(&source, "accepted_at").map_err(|_| invalid_publication())?;
+        publication_value(timestamp_column(&source, "accepted_at"))?;
         if let Some(proof) = &observed.evidence {
-            validate_evidence_metadata(proof).map_err(|_| invalid_publication())?;
+            publication_value(validate_evidence_metadata(proof))?;
         }
         return Ok(None);
     }
     let current = id == last.id && !missing;
-    let agrees = supports_discovery(&source, &observed, &session.scope, current, verified_at)
-        .map_err(|_| invalid_publication())?;
-    let publication = established_publication(&source, session, &observed)?;
+    let agrees = publication_value(supports_discovery(
+        &source,
+        &observed,
+        &session.scope,
+        current,
+        verified_at,
+    ))?;
+    let publication = publication_value(established_publication(&source, session, &observed))?;
     if publication == Some(false) && (selected || publisher.is_some())
         || current && publication == Some(true) && publisher.is_none()
         || id != last.id && publisher.is_some() && !agrees
@@ -375,7 +384,7 @@ async fn evidence_session(
         .fetch_one(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("verification source", e))?;
-    super::row_to_mutation_session(&row).map_err(|_| invalid_publication())
+    publication_value(super::row_to_mutation_session(&row))
 }
 
 // Selection can queue without admission. Validate the usable group
@@ -418,17 +427,17 @@ async fn entry(
 ) -> Result<InventoryEntry, VoomError> {
     // A pending walk can be a waiting key, but only a started session
     // with an accepted batch can supply the current sighting.
-    let last = super::row_to_mutation_session(row).map_err(|_| invalid_publication())?;
-    let root = StorageRootId(checked_u64(row, "entry_root")?);
-    let last_session_id = ScanSessionId(checked_u64(row, "last_session_id")?);
+    let last = publication_value(super::row_to_mutation_session(row))?;
+    let root = StorageRootId(publication_value(checked_u64(row, "entry_root"))?);
+    let last_session_id = ScanSessionId(publication_value(checked_u64(row, "last_session_id"))?);
     if last.storage_root_id != root
         || last.id != last_session_id
         || !super::has_start_bindings(&last)
     {
         return Err(VoomError::database("invalid inventory observation source"));
     }
-    validate_prior_batch(row, &last)?;
-    if !super::published_at_acceptance(row)? {
+    publication_value(validate_prior_batch(row, &last))?;
+    if !publication_value(super::published_at_acceptance(row))? {
         return Err(VoomError::database(
             "inventory batch was not indexed at acceptance",
         ));
@@ -436,8 +445,9 @@ async fn entry(
     if last.scope == ScanScope::Inventory && checked_u64(row, "has_evidence")? != 0 {
         return Err(invalid_publication());
     }
-    let (missing, verified_at) = entry_state(row).map_err(|_| invalid_publication())?;
-    let completed = super::optional_scan_session_id(row, "completed_inventory")?;
+    let (missing, verified_at) = publication_value(entry_state(row))?;
+    let session_id = |column| publication_value(super::optional_scan_session_id(row, column));
+    let completed = session_id("completed_inventory")?;
     // Inventory completion proves absence. A full walk may leave a path
     // unread, so require an attributed retirement to infer absence there.
     if checked_u64(row, "superseded")? != 0
@@ -450,29 +460,29 @@ async fn entry(
         ));
     }
     let selected = validate_publication(tx, row, &last, (missing, verified_at), boundary).await?;
-    let stale = last.root_epoch != checked_u64(row, "current_epoch")?;
-    let revision = super::optional_scan_session_id(row, "membership_session_id")?;
-    let latest = super::optional_scan_session_id(row, "latest_inventory")?;
-    let locator = ProviderRelativeLocator::parse_database(
-        "inventory locator",
-        &string_column(row, "provider_relative_locator")?,
+    let stale = last.root_epoch != publication_value(checked_u64(row, "current_epoch"))?;
+    let revision = session_id("membership_session_id")?;
+    let latest = session_id("latest_inventory")?;
+    let locator = publication_value(
+        string_column(row, "provider_relative_locator")
+            .and_then(|path| ProviderRelativeLocator::parse_database("inventory locator", &path)),
     )?;
     // A bound completion publishes a group for each observed primary,
     // including singletons. A missing group and link cannot vouch for each other.
-    let expected = super::optional_scan_session_id(row, "expected_revision")?;
-    let grouped = super::optional_scan_session_id(row, "grouped_revision")?;
+    let expected = session_id("expected_revision")?;
+    let grouped = session_id("grouped_revision")?;
     if revision != grouped
         || grouped != expected
         || revision.is_some_and(|id| id > last_session_id)
-        || super::optional_u64_column(row, "completed_lease")?
-            != super::optional_u64_column(row, "inventory_lease")?
+        || publication_value(super::optional_u64_column(row, "completed_lease"))?
+            != publication_value(super::optional_u64_column(row, "inventory_lease"))?
     {
         return Err(VoomError::database("invalid inventory revision reference"));
     }
     // A pre-upgrade verification performed a new walk. It could have
     // followed a full sighting, so it cannot vouch for an earlier group.
-    let verified = super::optional_scan_session_id(row, "verified_revision")?;
-    let lease = super::optional_u64_column(row, "verification_lease")?;
+    let verified = session_id("verified_revision")?;
+    let lease = publication_value(super::optional_u64_column(row, "verification_lease"))?;
     let source = match (&last.scope, verified) {
         (ScanScope::Inventory, None) => Some(last_session_id),
         (ScanScope::Full, None) => None,
@@ -494,14 +504,14 @@ async fn entry(
     if let Some(id) = membership_session_id {
         check_current_group(tx, &last, id, &locator, selected.as_ref()).await?;
     }
-    let verified_at = verified_at.map(iso8601).transpose()?;
+    let verified_at = publication_value(verified_at.map(iso8601).transpose())?;
     Ok(InventoryEntry {
         membership_session_id,
-        id: InventoryEntryId(checked_u64(row, "incoming_ordinal")?),
+        id: InventoryEntryId(publication_value(checked_u64(row, "incoming_ordinal"))?),
         storage_root_id: root,
         provider_relative_locator: locator,
-        size_bytes: checked_u64(row, "size_bytes")?,
-        modified_at: iso8601(timestamp_column(row, "modified_at")?)?,
+        size_bytes: publication_value(checked_u64(row, "size_bytes"))?,
+        modified_at: publication_value(timestamp_column(row, "modified_at").and_then(iso8601))?,
         last_session_id,
         verified_at: if stale { None } else { verified_at },
         missing,

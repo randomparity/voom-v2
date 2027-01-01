@@ -4866,7 +4866,7 @@ mod batch_publication {
         group
     }
 
-    async fn reject_bad_proof(f: &Fixture) {
+    async fn proof_errors(f: &Fixture) -> [voom_core::VoomError; 2] {
         let cp = &f.cp;
         let events = total_event_count(cp).await;
         let page = cp.inventory_page(f.root_id, None, 32).await;
@@ -4880,18 +4880,22 @@ mod batch_publication {
         let id = voom_core::InventoryEntryId(u64::try_from(entry).unwrap());
         let rejected = cp.request_inventory_verification(id, 30).await.unwrap_err();
         assert_eq!(events, total_event_count(cp).await);
-        for error in [rejected, page.unwrap_err()] {
+        let after: i64 = sqlx::query_scalar("SELECT count(*) FROM scan_requests")
+            .fetch_one(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert_eq!(before, after);
+        [rejected, page.unwrap_err()]
+    }
+
+    async fn reject_bad_proof(f: &Fixture) {
+        for error in proof_errors(f).await {
             assert!(matches!(error, voom_core::VoomError::Database { .. }));
             let message = error.to_string();
             assert!(!message.contains("bad-time"));
             assert!(!message.contains("9223372036854775808"));
             assert!(!message.contains("-9374"));
         }
-        let after: i64 = sqlx::query_scalar("SELECT count(*) FROM scan_requests")
-            .fetch_one(cp.pool_for_test())
-            .await
-            .unwrap();
-        assert_eq!(before, after);
     }
 
     async fn redirect_owner(f: &Fixture, id: ScanSessionId) {
@@ -5079,8 +5083,7 @@ mod batch_publication {
         check_publisher_settlements(&f, ticket, lease).await;
     }
 
-    #[tokio::test]
-    async fn inventory_linked_full_publisher_requires_a_single_dispatched_lease() {
+    async fn linked_full_publisher() -> (Fixture, voom_core::TicketId, voom_core::LeaseId) {
         let f = fixture().await;
         let cp = &f.cp;
         let walk = queued_walk(&f, false).await;
@@ -5121,8 +5124,80 @@ mod batch_publication {
             .unwrap();
         tx.commit().await.unwrap();
 
+        (f, ticket, lease.id)
+    }
+
+    async fn historical_pin() -> Fixture {
+        let f = fixture().await;
+        upgraded_pin(&f).await;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        select_entry(&f, page[1].id).await;
+        f
+    }
+
+    #[tokio::test]
+    async fn inventory_masks_signed_historical_links_in_both_readers() {
+        // Negative keys can satisfy every foreign key. The malformed
+        // reference must never appear in an error or its source.
+        const TICKET: &str = "INSERT INTO tickets(id,kind,state,priority,payload,attempt,
+            max_attempts,next_eligible_at,created_at,state_changed_at)
+            SELECT -9374,kind,state,priority,payload,attempt,max_attempts,next_eligible_at,
+                created_at,state_changed_at FROM tickets LIMIT 1;";
+        for (pin, setup, mutation) in [
+            (false, TICKET, "UPDATE scan_request_attempts SET ticket_id=-9374
+                WHERE session_id=(SELECT id FROM scan_sessions WHERE scope='full')"),
+            (false, "", "INSERT INTO scan_requests(id,storage_root_id,scope,idle_timeout_seconds,status)
+                SELECT -9374,storage_root_id,scope,idle_timeout_seconds,status FROM scan_requests WHERE scope='full';
+                UPDATE scan_sessions SET request_id=-9374 WHERE scope='full';
+                UPDATE scan_request_attempts SET request_id=-9374
+                WHERE session_id=(SELECT id FROM scan_sessions WHERE scope='full')"),
+            (false, "", "UPDATE leases SET id=-9374 WHERE ticket_id=(
+                SELECT ticket_id FROM scan_request_attempts a JOIN scan_sessions s
+                ON a.session_id=s.id WHERE s.scope='full')"),
+            (true, TICKET, "UPDATE verification_membership SET ticket_id=-9374 WHERE primary_locator='a.mkv'"),
+            (true, "", "INSERT INTO leases(id,ticket_id,worker_id,state,acquired_at,expires_at,
+                last_heartbeat_at,ttl_seconds,release_reason,released_at,epoch)
+                SELECT -9374,ticket_id,worker_id,state,acquired_at,expires_at,last_heartbeat_at,
+                ttl_seconds,release_reason,released_at,epoch FROM leases WHERE id=(
+                SELECT lease_id FROM verification_membership WHERE primary_locator='a.mkv');
+                UPDATE verification_membership SET lease_id=-9374 WHERE primary_locator='a.mkv'"),
+        ] {
+            let f = if pin {historical_pin().await} else {linked_full_publisher().await.0};
+            let pool = f.cp.pool_for_test();
+            sqlx::raw_sql(&format!("{setup}{mutation}")).execute(pool).await.unwrap();
+            let broken: i64 = sqlx::query_scalar("SELECT count(*) FROM pragma_foreign_key_check")
+                .fetch_one(pool).await.unwrap();
+            assert_eq!(broken, 0);
+            for err in proof_errors(&f).await {
+                assert!(matches!(&err,voom_core::VoomError::Database{message,source:None}
+                    if message=="inventory verification contradicts its publication history"),"{err:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_keeps_the_source_of_a_failed_historical_pin_query() {
+        let f = historical_pin().await;
+        sqlx::query("ALTER TABLE verification_groups RENAME COLUMN digest TO old_digest")
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        for err in proof_errors(&f).await {
+            assert!(
+                matches!(&err, voom_core::VoomError::Database {message, source:Some(source)}
+                if message.contains("read verification pin") && source.is::<sqlx::Error>()),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_linked_full_publisher_requires_a_single_dispatched_lease() {
+        let (f, ticket, lease) = linked_full_publisher().await;
+        let cp = &f.cp;
         let ticket = i64::try_from(ticket.0).unwrap();
-        let lease = i64::try_from(lease.id.0).unwrap();
+        let lease = i64::try_from(lease.0).unwrap();
         check_publisher_settlements(&f, ticket, lease).await;
         for sql in [
             "UPDATE tickets SET created_at='bad-time' WHERE id=?",
