@@ -136,7 +136,7 @@ async fn stage_group(
 }
 
 /// Read the same checked observation and batch position at staging and selection.
-async fn group_sighting(
+pub(super) async fn group_sighting(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
     path: &str,

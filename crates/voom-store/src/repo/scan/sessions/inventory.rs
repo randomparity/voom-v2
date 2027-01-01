@@ -422,6 +422,7 @@ struct PublicationPage {
     chronology: Watermarks,
     ranges: BTreeMap<ScanSessionId, ScanSessionId>,
     covered: BTreeSet<ScanSessionId>,
+    baseline_batches: CheckedBatches,
 }
 
 // Interrupted walks can stage groups, while legacy unbound walks cannot.
@@ -454,7 +455,7 @@ pub(super) const INHERITANCE_WALKS: &str = "SELECT s.id AS incoming_ordinal,o.*,
     CASE WHEN s.scoped_lease_id IS NOT NULL AND s.status='succeeded' THEN s.id END AS grouped_source,
     s.scoped_lease_id AS binding,l.id AS bound_lease,g.session_id AS walk_group,
     prev.id AS baseline,prev.scoped_lease_id AS prior_binding,pl.id AS prior_lease,
-    po.scan_session_id AS prior_sighting,
+    po.scan_session_id AS prior_sighting,po.batch_sequence AS prior_batch,
     g.sidecars_json AS group_members,old.session_id AS previous_group,old.sidecars_json AS previous_members
  FROM scan_sessions s LEFT JOIN scan_observations o
     ON o.scan_session_id=s.id AND o.provider_relative_locator=?2
@@ -568,6 +569,11 @@ impl PublicationPage {
             if walk.id != last.id {
                 super::requests::check_evidence_binding(tx, &walk).await?;
             }
+            // A request can end before dispatch. Only a running walk
+            // could have accepted a batch, even for a different path.
+            if !start.started && walk.batch_count != 0 {
+                return Err(invalid_publication());
+            }
             if start.started {
                 if let Some(mark) = start.mark {
                     self.chronology
@@ -668,14 +674,44 @@ impl PublicationPage {
         tx: &mut StoreTx<'_>,
         last: &ScanSession,
         row: &sqlx::sqlite::SqliteRow,
+        after: ScanSessionId,
     ) -> Result<(), VoomError> {
-        if super::optional_scan_session_id(row, "grouped_source")?.is_some()
-            && let Some(prior) = super::optional_scan_session_id(row, "baseline")?
-        {
-            self.walks(tx, last, &[prior]).await?;
-            if super::optional_scan_session_id(row, "prior_sighting")?.is_none() {
-                self.coverage(tx, prior).await?;
-            }
+        let Some(prior) = super::optional_scan_session_id(row, "baseline")? else {
+            return Ok(());
+        };
+        // The walk loop checks every later inventory on its own turn.
+        // An earlier comparison can precede even the direct publisher.
+        if prior > after || super::optional_scan_session_id(row, "grouped_source")?.is_none() {
+            return Ok(());
+        }
+        self.walks(tx, last, &[prior]).await?;
+        if super::optional_scan_session_id(row, "prior_sighting")?.is_none() {
+            return self.coverage(tx, prior).await;
+        }
+        let walk = self.checked.get(&prior).ok_or_else(invalid_publication)?;
+        let path = string_column(row, "provider_relative_locator")?;
+        let sequence = checked_u64(row, "prior_batch")?;
+        // Count physical positions once per referenced batch. Each
+        // primary must still match its own observation, scope and group.
+        if !self.baseline_batches.0.contains_key(&(prior, sequence)) {
+            let sql = proof_sql(
+                "SELECT o.*,o.scan_session_id AS incoming_ordinal FROM scan_observations o
+                 WHERE o.scan_session_id=? AND o.provider_relative_locator=?",
+            );
+            let batch = sqlx::query(&sql)
+                .bind(i64_from_u64(prior.0, "inventory baseline")?)
+                .bind(&path)
+                .fetch_one(tx.raw_conn())
+                .await
+                .map_err(|e| VoomError::database_context("inventory comparison batch", e))?;
+            publication_value(self.baseline_batches.include(&batch, walk))?;
+            publication_value(timestamp_column(&batch, "accepted_at"))?;
+        }
+        let (observed, saved) = super::membership::group_sighting(tx, walk, &path, true)
+            .await?
+            .ok_or_else(invalid_publication)?;
+        if let Some(json) = saved {
+            publication_value(super::membership::decode_group(&json, &observed, false))?;
         }
         Ok(())
     }
@@ -712,13 +748,14 @@ impl PublicationPage {
         let root = i64_from_u64(last.storage_root_id.0, "inventory root")?;
         let latest = i64_from_u64(last.id.0, "current inventory")?;
         let prior_starts = self.checked.len();
-        let mut after = if let Some(d) = &direct {
+        let lower_bound = if let Some(d) = &direct {
             self.walks(tx, last, &[d.session.id]).await?;
             d.session.id
         } else {
             Self::before_first_sighting(tx, root, &path).await?
         };
-        self.starts(tx, last, after).await?;
+        self.starts(tx, last, lower_bound).await?;
+        let mut after = lower_bound;
         let mut state = Inheritance::new(direct);
         let sql = proof_sql(INHERITANCE_WALKS);
         loop {
@@ -750,7 +787,7 @@ impl PublicationPage {
                 // Acceptance records discovery even on an interrupted walk.
                 // Only successful completion below can establish an omission.
                 if seen {
-                    self.check_baseline(tx, last, row).await?;
+                    self.check_baseline(tx, last, row, lower_bound).await?;
                     publication_value(state.sighting(row, &walk))?;
                 } else {
                     self.coverage(tx, id).await?;

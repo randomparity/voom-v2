@@ -6709,6 +6709,85 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_projection_preceding_group_needs_its_own_accepted_primary() {
+        for change in [
+            "UPDATE scan_observations SET ordinal=7 WHERE scan_session_id=?",
+            "UPDATE scan_observations SET modified_at='bad-time' WHERE scan_session_id=?",
+            "UPDATE inventory_groups SET sidecars_json='[{}]' WHERE session_id=?",
+            "",
+        ] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            let baseline = publish_inventory(&f, &["a"], vec![]).await;
+            whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            select_entry(&f, entries[1].id).await;
+            if change.is_empty() {
+                cp.inventory_page(f.root_id, None, 1).await.unwrap();
+                cp.request_inventory_verification(entries[0].id, 30)
+                    .await
+                    .unwrap();
+                assert_eq!(request_state(&f, entries[0].id).await.1, "waiting");
+            } else {
+                let changed = sqlx::query(change)
+                    .bind(i64::try_from(baseline.0).unwrap())
+                    .execute(cp.pool_for_test())
+                    .await
+                    .unwrap();
+                assert_eq!(changed.rows_affected(), 1);
+                reject_bad_proof(&f).await;
+                assert!(matches!(
+                    cp.inventory_page(f.root_id, None, 1).await,
+                    Err(voom_core::VoomError::Database { .. })
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_cancelled_full_walk_cannot_accept_progress_before_start() {
+        for progress in [true, false] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            publish_inventory(&f, &["a"], vec![]).await;
+            let gap = if progress {
+                find(&f, vec![seen("b.mkv", 'b', None)]).await
+            } else {
+                request(&f).await.id
+            };
+            cp.cancel_scan_session(gap, ScanTerminalReason::new("stop").unwrap())
+                .await
+                .unwrap();
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            select_entry(&f, page[1].id).await;
+            if progress {
+                // Isolate A. Reading B as well would check its own full publisher.
+                sqlx::query(
+                    "UPDATE scan_sessions SET started_at=NULL,owner_incarnation_id=NULL,
+                  location_high_watermark_id=NULL WHERE id=?",
+                )
+                .bind(i64::try_from(gap.0).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+                reject_bad_proof(&f).await;
+                assert!(matches!(
+                    cp.inventory_page(f.root_id, None, 1).await,
+                    Err(voom_core::VoomError::Database { .. })
+                ));
+            } else {
+                cp.inventory_page(f.root_id, None, 1).await.unwrap();
+                cp.request_inventory_verification(page[0].id, 30)
+                    .await
+                    .unwrap();
+                assert_eq!(request_state(&f, page[0].id).await.1, "waiting");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_projection_missing_pair_must_agree_with_accepted_coverage() {
         for direct in [false, true] {
             for omitted in [true, false] {
