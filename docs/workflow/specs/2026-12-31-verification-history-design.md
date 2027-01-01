@@ -34,8 +34,25 @@ Checking only at admission would let a waiting request through.
    Reject a newer attempt, a changed walk epoch or a displacing sighting
    or retirement before admission. A later walk cannot invalidate past
    admission. Repeated verification of the same pin remains valid.
-4. Keep indexed lookups on the locator, batch, original group and the
-   admission interval. Do not replay completion or read media.
+4. A repeated selection relies on earlier sightings of the same primary
+   after its inventory. Require each to be a started, terminal selection
+   of this group by the same owner and epoch with one observation.
+   Check each session, incarnation and pin. A later admission already
+   bounds every earlier admission on that revision for intervening
+   inventories, walk epochs and retirements.
+5. Use the same evidence checks for direct and earlier assignments.
+   Requests, when present, identify the attempt, revision, session
+   and ticket. Check the same counts, primary, root and timeout.
+   Preserve pre-request pins and applicable unpinned walks.
+   Check ticket identity, state and single-dispatch budget through
+   the existing typed ticket decoder. A bound lease must be unique,
+   match the pin and belong to a dispatched ticket. Held and leased
+   must agree. Preserve valid settlement and live checks.
+6. Page the indexed interval by session. Fetch assignment and dispatch
+   records by key in bounded sets within the same transaction. Never
+   recurse through earlier pins or query per prior sighting. Preserve
+   database query diagnostics and mask malformed historical session
+   values. Do not replay completion or read media.
 
 ## Boundary
 
