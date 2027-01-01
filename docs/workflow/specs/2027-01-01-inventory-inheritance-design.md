@@ -18,11 +18,13 @@ change. Inventory metadata alone cannot authorize media operations.
 
 ## Walk and lookup rules
 
-1. For an earlier direct source, follow this locator through the last sighting,
+1. Start at the last direct source or, without one, the first inventory
+   sighting with no proof. Follow this locator through its last sighting,
    taking inventory and full walks in session order, 32 per query. Validate
    session and dispatch links, observations and batches, completed and staged
    group references, start watermarks, root epochs and retirement evidence
-   even after verification clears. Keep state across pages. A pre-index
+   even after verification clears. Decode interrupted stages as nonempty
+   groups without publishing them. Keep state across pages. A pre-index
    full sighting need not have created an entry. Respect the checked index
    boundary and pre-request histories.
 2. Track the possibility of retained proof separately from the possibility of
