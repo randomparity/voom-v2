@@ -210,10 +210,10 @@ impl PublicationPage {
         tx: &mut StoreTx<'_>,
         walk: &ScanSession,
         entry: InventoryEntryId,
-        live: Option<FileLocationId>,
+        survivor: Option<FileLocationId>,
         held: Option<FileLocationId>,
     ) -> Result<bool, VoomError> {
-        let Some(id) = live.filter(|&id| Some(id) <= walk.location_high_watermark_id) else {
+        let Some(id) = survivor else {
             return Ok(true);
         };
         if held != Some(id) {
@@ -443,6 +443,27 @@ fn validate_walk_groups(row: &sqlx::sqlite::SqliteRow) -> Result<(), VoomError> 
     Ok(())
 }
 
+const INHERITANCE_WALKS: &str = "SELECT s.id AS incoming_ordinal,o.*,
+    CASE WHEN s.scoped_lease_id IS NOT NULL AND s.status='succeeded' THEN s.id END AS grouped_source,
+    s.scoped_lease_id AS binding,l.id AS bound_lease,g.session_id AS walk_group,
+    prev.scoped_lease_id AS prior_binding,pl.id AS prior_lease,
+    po.scan_session_id AS prior_sighting,
+    g.sidecars_json AS group_members,old.session_id AS previous_group,old.sidecars_json AS previous_members,
+    EXISTS(SELECT 1 FROM file_locations l WHERE l.retired_by_scan_session_id=s.id
+      AND l.storage_root_id=?1 AND l.provider_relative_locator=?2) AS retired
+ FROM scan_sessions s LEFT JOIN scan_observations o
+    ON o.scan_session_id=s.id AND o.provider_relative_locator=?2
+ LEFT JOIN inventory_groups g ON g.session_id=s.id AND g.primary_locator=?2
+ LEFT JOIN leases l ON l.id=s.scoped_lease_id
+ LEFT JOIN scan_sessions prev ON prev.id=(
+    SELECT id FROM scan_sessions WHERE storage_root_id=?1 AND scope='inventory'
+      AND status='succeeded' AND id<s.id ORDER BY id DESC LIMIT 1)
+ LEFT JOIN leases pl ON pl.id=prev.scoped_lease_id
+ LEFT JOIN scan_observations po ON po.scan_session_id=prev.id AND po.provider_relative_locator=?2
+ LEFT JOIN inventory_groups old ON old.primary_locator=?2 AND old.session_id=prev.id
+ WHERE s.storage_root_id=?1 AND s.scope IN ('inventory','full')
+    AND s.id>?3 AND s.id<=?4 ORDER BY s.id LIMIT 32";
+
 // Follow this locator only, skipping the intervening selected verification
 // queue. Any completed inventory omission breaks continuity. A full gap
 // could have left the path unread unless it actually retired this address.
@@ -457,30 +478,15 @@ async fn check_inheritance(
 ) -> Result<(bool, bool), VoomError> {
     let latest = last.id;
     let mut epoch = source.root_epoch;
+    // A later start may lose its highest location to retirement, but
+    // its watermark must still cover a witnessed, unmoved survivor.
+    let covered =
+        |walk: &ScanSession| live.filter(|&id| Some(id) <= walk.location_high_watermark_id);
+    let mut survivor = covered(source);
     let mut unchanged = true;
     let mut certain = true;
     let mut after = source.id;
-    let sql = proof_sql(
-            "SELECT s.id AS incoming_ordinal,o.*,
-                CASE WHEN s.scoped_lease_id IS NOT NULL AND s.status='succeeded' THEN s.id END AS grouped_source,
-                s.scoped_lease_id AS binding,l.id AS bound_lease,g.session_id AS walk_group,
-                prev.scoped_lease_id AS prior_binding,pl.id AS prior_lease,
-                po.scan_session_id AS prior_sighting,
-                g.sidecars_json AS group_members,old.session_id AS previous_group,old.sidecars_json AS previous_members,
-                EXISTS(SELECT 1 FROM file_locations l WHERE l.retired_by_scan_session_id=s.id
-                  AND l.storage_root_id=?1 AND l.provider_relative_locator=?2) AS retired
-             FROM scan_sessions s LEFT JOIN scan_observations o
-                ON o.scan_session_id=s.id AND o.provider_relative_locator=?2
-             LEFT JOIN inventory_groups g ON g.session_id=s.id AND g.primary_locator=?2
-             LEFT JOIN leases l ON l.id=s.scoped_lease_id
-             LEFT JOIN scan_sessions prev ON prev.id=(
-                SELECT id FROM scan_sessions WHERE storage_root_id=?1 AND scope='inventory'
-                  AND status='succeeded' AND id<s.id ORDER BY id DESC LIMIT 1)
-             LEFT JOIN leases pl ON pl.id=prev.scoped_lease_id
-             LEFT JOIN scan_observations po ON po.scan_session_id=prev.id AND po.provider_relative_locator=?2
-             LEFT JOIN inventory_groups old ON old.primary_locator=?2 AND old.session_id=prev.id
-             WHERE s.storage_root_id=?1 AND s.scope IN ('inventory','full')
-                AND s.id>?3 AND s.id<=?4 ORDER BY s.id LIMIT 32");
+    let sql = proof_sql(INHERITANCE_WALKS);
     while after < latest {
         let rows = sqlx::query(&sql)
             .bind(i64_from_u64(source.storage_root_id.0, "inventory root")?)
@@ -514,6 +520,13 @@ async fn check_inheritance(
                 return Err(VoomError::database("inventory root epoch decreased"));
             }
             epoch = inherited.root_epoch;
+            if inherited.started_at.is_some() {
+                let now = covered(inherited);
+                if now < survivor {
+                    return Err(VoomError::database("inconsistent inventory start order"));
+                }
+                survivor = now;
+            }
             unchanged &= epoch == source.root_epoch;
             if !seen {
                 if inherited.status == voom_core::ScanSessionStatus::Succeeded {
@@ -522,7 +535,9 @@ async fn check_inheritance(
                         unchanged = false;
                     } else if unchanged
                         && certain
-                        && page.could_omit(tx, inherited, entry, live, held).await?
+                        && page
+                            .could_omit(tx, inherited, entry, survivor, held)
+                            .await?
                     {
                         certain = false;
                     }

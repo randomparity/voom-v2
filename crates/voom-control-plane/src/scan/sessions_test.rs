@@ -5370,6 +5370,34 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_unread_survivor_remains_inside_later_start_watermarks() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        verify_keyed_group(&f).await;
+        unread_full_walk(&f).await;
+        let second = unread_full_walk(&f).await;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        let entries = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(entries[0].verified_at.is_some());
+        select_entry(&f, entries[1].id).await;
+        // The first gap witnessed the surviving location. Lowering a later
+        // watermark cannot turn it into an arrival after the second gap.
+        sqlx::query("UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE id=?")
+            .bind(i64::try_from(second.0).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE inventory_entries SET verified_at=NULL, verified_session_id=NULL
+             WHERE provider_relative_locator='a.mkv'",
+        )
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
     async fn inventory_unread_survivor_cannot_lose_selected_proof_before_queueing() {
         let f = fixture().await;
         publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;

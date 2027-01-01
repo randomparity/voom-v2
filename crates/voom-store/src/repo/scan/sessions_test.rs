@@ -6710,6 +6710,25 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_projection_remembers_the_publishers_start_watermark() {
+        let mut w = Walks::new().await;
+        w.selected().await;
+        w.skip_film().await;
+        w.legacy(film(1), false).await;
+        assert!(w.proof().await.0.is_some());
+        // Retaining proof cannot excuse an impossible gap start either.
+        sqlx::query("UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE scope='full'")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        w.tx.commit().await.unwrap();
+        assert!(matches!(
+            w.repo.inventory_page(w.root, None, 1).await,
+            Err(VoomError::Database { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn inventory_projection_requires_protection_for_a_surviving_held_location() {
         let mut w = Walks::new().await;
         w.selected().await;
