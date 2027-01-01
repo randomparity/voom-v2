@@ -532,15 +532,14 @@ before selection writes a request or event. An expired scan that still
 holds the root despite a later scan on that root also stops expiry.
 Preserve the catalog for diagnosis.
 
-A relist after absence or a changed sidecar group looks up the live
-location again. A missing entry records the lookup at its first actual
-omission, after that walk's retirements. A file retired during a full walk
-was still present at the start. An unread path can explain why a file
-survived, while a readable omission can require sidecar or bundle
-protection. Even a verification of another movie can show that a held
-file arrived too late. An impossible hold or retirement also stops listing
-and selection with a database error. Preserve the scan and location history
-along with the affected entry when investigating.
+An unchanged relist can retain an earlier hold. A changed sidecar group
+repeats the lookup. The first inventory can leave a legacy file unheld
+when its size agrees. Even a verification of another movie can show that
+a held file arrived too late or would have needed more moves than the
+catalog records. Impossible active holds stop listing and selection with
+a database error. Preserve the scan and location history along with the
+entry when investigating. Checks for missing acquisitions, unread paths,
+survivor protection and retirement history follow in #1473.
 Coverage and filters follow in #1464, scheduling in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug
