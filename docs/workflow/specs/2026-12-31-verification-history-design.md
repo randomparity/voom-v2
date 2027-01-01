@@ -25,7 +25,7 @@ membership checks from #1338, including the started sighting and batch.
    path displaces the pin. Later walks cannot invalidate a past admission.
 2. Follow inventory and full walks through the last sighting in ID
    order, 32 at a time. Preserve epoch order across pages and after
-   clearance. Compare discovery, completed groups and direct evidence
+   clearance, including sources without proof. Compare discovery, completed groups and direct evidence
    with the existing transition rules. A changed group, epoch, inventory
    omission or attributed retirement breaks inheritance. Check the
    evidence used for the comparison before classifying the result.
@@ -40,7 +40,7 @@ membership checks from #1338, including the started sighting and batch.
    sighting publishes. A full batch may leave a protected replacement
    unpublished. Use a surviving pre-start version where conclusive.
    Before the witnessed index boundary a full batch need not have
-   populated inventory. Allow completion-only legacy evidence and
+   populated inventory. Allow pre-index completion-only evidence and
    verification without a request where those records predate tracking.
 
 ## Global Constraints
