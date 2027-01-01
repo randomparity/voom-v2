@@ -1482,7 +1482,7 @@ fn parse_eligibility(stored: &str) -> Result<OffsetDateTime, VoomError> {
     ))
 }
 
-fn row_to_ticket(row: &sqlx::sqlite::SqliteRow) -> Result<Ticket, VoomError> {
+pub(in crate::repo) fn row_to_ticket(row: &sqlx::sqlite::SqliteRow) -> Result<Ticket, VoomError> {
     let id: i64 = row.try_get("id").map_err(|e| map_row_err("tickets", e))?;
     let job_id: Option<i64> = row
         .try_get("job_id")

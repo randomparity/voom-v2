@@ -249,6 +249,7 @@ async fn validate_publication(
     state: (bool, Option<OffsetDateTime>),
     boundary: &mut Option<BatchPosition>,
 ) -> Result<(), VoomError> {
+    let last_pin = super::requests::check_evidence_binding(tx, last).await?;
     let (missing, verified_at) = state;
     held_location(row, verified_at)?;
     let publisher = super::optional_scan_session_id(row, "verified_session_id")?;
@@ -264,12 +265,14 @@ async fn validate_publication(
     };
     let source = publication_row(tx, row, last.storage_root_id, id).await?;
     let prior;
-    let session = if id == last.id {
-        last
+    let (session, pin) = if id == last.id {
+        (last, last_pin)
     } else {
-        prior = historical_session(&source, last)?;
-        super::requests::check_evidence_binding(tx, &prior).await?;
-        &prior
+        prior = historical_session(&source, last).map_err(|_| invalid_publication())?;
+        (
+            &prior,
+            super::requests::check_evidence_binding(tx, &prior).await?,
+        )
     };
     let batch = validate_prior_batch(&source, session)?;
     let observed = super::decode_observation_row(&source).map_err(|_| invalid_publication())?;
@@ -313,7 +316,7 @@ async fn validate_publication(
         validate_published_streams(&proof.probe_snapshot)?;
     }
     if selected {
-        validate_selected_proof(tx, session, &observed).await?;
+        validate_selected_proof(tx, session, &observed, pin.as_ref()).await?;
     }
     Ok(())
 }
@@ -327,7 +330,7 @@ async fn evidence_session(
         .fetch_one(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("verification source", e))?;
-    super::row_to_mutation_session(&row)
+    super::row_to_mutation_session(&row).map_err(|_| invalid_publication())
 }
 
 // A newer inventory can replace the live group. The original selected
@@ -336,8 +339,9 @@ async fn validate_selected_proof(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
     observed: &super::ScanObservation,
+    pin: Option<&super::VerificationPin>,
 ) -> Result<(), VoomError> {
-    let Some(pin) = SqliteScanSessionRepo::verification_pin_in_tx(tx, session).await? else {
+    let Some(pin) = pin else {
         // Before 0066 selection walked the tree. An earlier pin proves
         // this catalog already required one, even before 0067 requests.
         // A surviving assignment on the original revision also rules
@@ -454,7 +458,6 @@ async fn entry(
             "inventory sighting contradicts later history",
         ));
     }
-    super::requests::check_evidence_binding(tx, &last).await?;
     validate_publication(tx, row, &last, (missing, verified_at), boundary).await?;
     let stale = last.root_epoch != checked_u64(row, "current_epoch")?;
     let revision = super::optional_scan_session_id(row, "membership_session_id")?;

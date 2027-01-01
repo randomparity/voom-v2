@@ -5157,6 +5157,142 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_previous_dispatch_checks_state_budget_and_attempt_count() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        let first = verify_keyed_group(&f).await;
+        verify_keyed_group(&f).await;
+        let cp = &f.cp;
+        let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        select_entry(&f, page[1].id).await;
+        let ticket: i64 =
+            sqlx::query_scalar("SELECT ticket_id FROM verification_membership WHERE session_id=?")
+                .bind(i64::try_from(first.0).unwrap())
+                .fetch_one(cp.pool_for_test())
+                .await
+                .unwrap();
+        // The same released lease contradicts every one of these states.
+        for (state, attempt, budget) in [
+            ("ready", 0, 1),
+            ("succeeded", 0, 1),
+            ("succeeded", 1, 2),
+            ("leased", 1, 1),
+        ] {
+            sqlx::query("UPDATE tickets SET state=?,attempt=?,max_attempts=? WHERE id=?")
+                .bind(state)
+                .bind(attempt)
+                .bind(budget)
+                .bind(ticket)
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            reject_bad_proof(&f).await;
+        }
+        // The session may finish before its ticket settles.
+        sqlx::query(
+            "UPDATE leases SET state='held',released_at=NULL,release_reason=NULL WHERE ticket_id=?",
+        )
+        .bind(ticket)
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+        assert!(
+            cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
+                .verified_at
+                .is_some()
+        );
+        let mut tx = voom_store::test_support::begin_test_immediate_tx(cp.pool_for_test())
+            .await
+            .unwrap();
+        SqliteScanSessionRepo::inventory_selection_in_tx(&mut tx, page[0].id)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        sqlx::query("UPDATE tickets SET state='succeeded' WHERE id=?")
+            .bind(ticket)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_previous_dispatch_requires_a_unique_lease_even_before_requests() {
+        let f = fixture().await;
+        let (_, first) = upgraded_pin(&f).await;
+        verify_keyed_group(&f).await;
+        let cp = &f.cp;
+        let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        select_entry(&f, page[1].id).await;
+        let duplicate = sqlx::query(
+            "INSERT INTO leases(ticket_id,worker_id,state,acquired_at,expires_at,
+                last_heartbeat_at,ttl_seconds,release_reason,released_at,epoch)
+             SELECT ticket_id,worker_id,state,acquired_at,expires_at,
+                last_heartbeat_at,ttl_seconds,release_reason,released_at,epoch FROM leases
+             WHERE id=(SELECT lease_id FROM verification_membership WHERE session_id=?)",
+        )
+        .bind(i64::try_from(first.0).unwrap())
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+        assert_eq!(duplicate.rows_affected(), 1);
+        reject_bad_proof(&f).await;
+        sqlx::query("UPDATE verification_membership SET lease_id=? WHERE session_id=?")
+            .bind(duplicate.last_insert_rowid())
+            .bind(i64::try_from(first.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_previous_dispatch_checks_the_next_page_before_waiting() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        for _ in 0..32 {
+            verify_keyed_group(&f).await;
+        }
+        let next = verify_keyed_group(&f).await;
+        verify_keyed_group(&f).await;
+        let cp = &f.cp;
+        let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        select_entry(&f, page[1].id).await;
+        // The first 32 are valid. Only the 33rd has a broken attempt number.
+        sqlx::query("UPDATE scan_request_attempts SET attempt=2 WHERE session_id=?")
+            .bind(i64::try_from(next.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_historical_sessions_do_not_echo_malformed_timestamps() {
+        for selected in [false, true] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            let source = if selected {
+                let revision = publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+                verify_keyed_group(&f).await;
+                revision
+            } else {
+                whole_scan(&f, vec![seen("a.mkv", 'a', Some("film"))]).await;
+                cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].last_session_id
+            };
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            select_entry(&f, page[1].id).await;
+            sqlx::query("UPDATE scan_sessions SET started_at='bad-time' WHERE id=?")
+                .bind(i64::try_from(source.0).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            reject_bad_proof(&f).await;
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_pin_chronology_counts_failed_inventory_attempts() {
         let f = fixture().await;
         publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;

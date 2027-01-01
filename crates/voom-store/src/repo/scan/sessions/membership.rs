@@ -693,18 +693,11 @@ fn decode_pin(
 }
 
 // Each sighting of this movie between the inventory and admission must
-// itself be a selection of the same group. Check the prior session and
-// its own ticket and lease in the same seek, including pre-request pins.
+// itself be a selection of the same group. Page by the indexed session
+// ID so dispatch checks can use one set of keys for the entire page.
 pub(super) const PRIOR_SELECTIONS_SQL: &str =
     "SELECT s.*, p.*, g.digest, t.id AS linked_ticket, l.ticket_id AS lease_ticket,
-        (s.owner_node_id IS ?5 AND c.node_id IS ?5) AS owner_incarnation_valid,
-        EXISTS(SELECT 1 FROM inventory_groups WHERE session_id=s.id) AS has_groups,
-        t.kind, t.payload, (a.request_id IS s.request_id AND (s.request_id IS NULL
-            OR (a.ticket_id IS p.ticket_id AND r.revision_id IS p.inventory_session_id
-                AND r.scope IS 'verify' AND r.storage_root_id IS s.storage_root_id
-                AND r.idle_timeout_seconds IS s.idle_timeout_seconds
-                AND i.storage_root_id IS s.storage_root_id
-                AND i.provider_relative_locator IS p.primary_locator))) AS assigned
+        (s.owner_node_id IS ?5 AND c.node_id IS ?5) AS owner_incarnation_valid
      FROM scan_observations o
      CROSS JOIN scan_sessions s ON s.id=o.scan_session_id
      LEFT JOIN node_incarnations c ON c.incarnation_id=s.owner_incarnation_id
@@ -713,12 +706,9 @@ pub(super) const PRIOR_SELECTIONS_SQL: &str =
         AND g.primary_locator=p.primary_locator
      LEFT JOIN tickets t ON t.id=p.ticket_id
      LEFT JOIN leases l ON l.id=p.lease_id
-     LEFT JOIN scan_request_attempts a ON a.session_id=s.id
-     LEFT JOIN scan_requests r ON r.id=a.request_id
-     LEFT JOIN inventory_entries i ON i.id=r.entry_id
      WHERE o.provider_relative_locator=?1 AND o.scan_session_id>?2
        AND o.scan_session_id<?3 AND s.storage_root_id=?4
-     ORDER BY o.scan_session_id";
+     ORDER BY o.scan_session_id LIMIT 32";
 
 async fn check_prior_selections(
     tx: &mut StoreTx<'_>,
@@ -731,40 +721,49 @@ async fn check_prior_selections(
     };
     // The current pin's interval already covers every shorter prefix
     // for inventory, walk epoch and retirement. Never recurse per pin.
-    let mut rows = sqlx::query(PRIOR_SELECTIONS_SQL)
-        .bind(path.as_str())
-        .bind(i64_from_u64(
-            pin.inventory_session_id.0,
-            "verification revision",
-        )?)
-        .bind(i64_from_u64(session.id.0, "verification session")?)
-        .bind(i64_from_u64(
-            session.storage_root_id.0,
-            "verification root",
-        )?)
-        .bind(i64_from_u64(session.owner_node_id.0, "verification owner")?)
-        .fetch(tx.raw_conn());
-    while let Some(row) = std::future::poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
-        let row = row.map_err(|e| VoomError::database_context("prior verification", e))?;
-        let prior = super::row_to_mutation_session(&row).map_err(|_| invalid())?;
-        let previous = decode_pin(&row, &prior).map_err(|_| invalid())?;
-        super::inventory::validate_direct_scope(&row, &prior)?;
-        let payload =
-            serde_json::from_str(&string_column(&row, "payload")?).map_err(|_| invalid())?;
-        super::requests::check_ticket_identity(&string_column(&row, "kind")?, &payload, &prior)?;
-        if checked_u64(&row, "assigned")? != 1
-            || prior.scope != session.scope
-            || prior.root_epoch != session.root_epoch
-            || prior.started_at.is_none()
-            || prior.terminal_at.is_none()
-            || prior.observation_count != 1
-            || previous.inventory_session_id != pin.inventory_session_id
-            || previous.digest != pin.digest
-        {
-            return Err(invalid());
+    let mut after = pin.inventory_session_id;
+    loop {
+        let rows = sqlx::query(PRIOR_SELECTIONS_SQL)
+            .bind(path.as_str())
+            .bind(i64_from_u64(after.0, "prior verification cursor")?)
+            .bind(i64_from_u64(session.id.0, "verification session")?)
+            .bind(i64_from_u64(
+                session.storage_root_id.0,
+                "verification root",
+            )?)
+            .bind(i64_from_u64(session.owner_node_id.0, "verification owner")?)
+            .fetch_all(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("prior verification", e))?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut page = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let prior = super::row_to_mutation_session(row).map_err(|_| invalid())?;
+            let previous = decode_pin(row, &prior).map_err(|_| invalid())?;
+            if prior.scope != session.scope
+                || prior.root_epoch != session.root_epoch
+                || prior.started_at.is_none()
+                || prior.terminal_at.is_none()
+                || prior.observation_count != 1
+                || previous.inventory_session_id != pin.inventory_session_id
+                || previous.digest != pin.digest
+            {
+                return Err(invalid());
+            }
+            after = prior.id;
+            page.push((prior, previous));
+        }
+        super::requests::check_evidence_page(
+            tx,
+            page.iter().map(|(prior, pin)| (prior, Some(pin))),
+        )
+        .await?;
+        if rows.len() < 32 {
+            return Ok(());
         }
     }
-    Ok(())
 }
 
 fn superseded() -> VoomError {

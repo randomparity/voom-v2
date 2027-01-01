@@ -2467,6 +2467,38 @@ async fn prior_assignments_seek_the_locator_and_both_admission_bounds() {
 }
 
 #[tokio::test]
+async fn prior_assignments_probe_dispatch_by_ticket() {
+    let (pool, _tmp) = fresh_pool().await;
+    let sql = super::requests::DISPATCH_SQL;
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .bind("[1,2]")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    for key in ["SEARCH t USING INTEGER PRIMARY KEY", "leases_by_ticket"] {
+        assert!(plan.iter().any(|(_, _, _, s)| s.contains(key)), "{plan:#?}");
+    }
+    // A duplicate is sufficient evidence of ambiguity.
+    assert!(sql.contains("LIMIT 2"));
+
+    let attempts = super::requests::EVIDENCE_ATTEMPTS_SQL;
+    let plan: Vec<(i64, i64, i64, String)> =
+        sqlx::query_as(&format!("EXPLAIN QUERY PLAN {attempts}"))
+            .bind("[1,2]")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    for key in [
+        "SEARCH s USING INTEGER PRIMARY KEY",
+        "scan_sessions_by_request",
+        "SEARCH a USING INDEX",
+    ] {
+        assert!(plan.iter().any(|(_, _, _, s)| s.contains(key)), "{plan:#?}");
+    }
+    assert!(attempts.contains("LIMIT 3"));
+}
+
+#[tokio::test]
 async fn reconciliation_page_sql_is_indexed_bounded_and_set_based() {
     let (pool, _tmp) = fresh_pool().await;
     assert!(super::RECONCILIATION_PAGE_AFTER_SQL.contains("l.id > ?"));
