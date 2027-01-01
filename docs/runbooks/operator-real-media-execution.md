@@ -513,9 +513,14 @@ Listing and selection check the direct publishing batch, evidence and
 linked ticket. A full publisher linked to a request needs its single
 lease, even after release. A contradiction can produce a database error
 even after verification clears. Valid older catalogs can lack an index
-entry, pin or request. These checks read only the catalog. Historical
-assignments and eligibility at admission follow in #1468. Checking
-intervening walks, relists, location holds and retirement follows in
+entry, pin or request. These checks read only the catalog.
+A selected verification must match the inventory group eligible at
+admission. A later inventory can replace that group. Earlier sightings
+of the same movie between that inventory and admission must be valid
+repeat selections, each with one saved observation and its own ticket
+and lease. A failed inventory can displace the original group even if
+it never reached that movie. Checking walks after publication, relists,
+location holds and retirement follows in
 #1467. Coverage and filters follow in #1464, scheduling in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug
