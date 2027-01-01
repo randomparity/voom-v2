@@ -6993,6 +6993,64 @@ mod inventory {
         }
     }
 
+    async fn listing_steps(starts: usize, width: usize) -> [usize; 2] {
+        use std::sync::atomic::Ordering;
+
+        let mut w = Walks::new().await;
+        let movies = || {
+            (0..24)
+                .map(|i| observation(&format!("movie{i}.mkv")))
+                .collect()
+        };
+        let first = w.start(ScanScope::Inventory).await;
+        w.record(first, movies(), false).await.unwrap();
+        w.finish(first).await;
+        for _ in 0..starts {
+            let id = w
+                .start(ScanScope::Verify(film(1).provider_relative_locator))
+                .await;
+            w.interrupt(id).await;
+        }
+        let omitted = w.start(ScanScope::Inventory).await;
+        let others = (0..width)
+            .map(|i| observation(&format!("other{i}.mkv")))
+            .collect();
+        w.record(omitted, others, false).await.unwrap();
+        w.finish(omitted).await;
+        let last = w.start(ScanScope::Inventory).await;
+        w.record(last, movies(), false).await.unwrap();
+        w.finish(last).await;
+        // Use the actual listing reader on the same connection as the
+        // progress handler. Keep all selected batches and paths fixed.
+        let calls = w.count_steps().await;
+        let mut costs = [0; 2];
+        for (limit, cost) in [1, 24].into_iter().zip(&mut costs) {
+            let entries =
+                SqliteScanSessionRepo::inventory_page_in_tx(&mut w.tx, w.root, None, limit)
+                    .await
+                    .unwrap();
+            assert_eq!(entries.len(), usize::try_from(limit).unwrap());
+            *cost = calls.swap(0, Ordering::Relaxed);
+        }
+        costs
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_shares_verification_starts_and_omission_coverage() {
+        let [one, page] = listing_steps(1, 1).await;
+        for (source, [more, larger]) in [
+            ("verification starts", listing_steps(128, 1).await),
+            ("omitted batch", listing_steps(1, 1000).await),
+        ] {
+            // A longer shared interval should cost about the same for
+            // 24 readers as for one. Allow for callback granularity.
+            assert!(
+                more > one && larger > page && larger - page <= 2 * (more - one) + 2,
+                "{source}, thousands of steps: {one} -> {more}, {page} -> {larger}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn inventory_projection_later_start_can_witness_the_retired_occupant() {
         let mut w = Walks::new().await;

@@ -6845,6 +6845,90 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_projection_verification_excludes_an_earlier_acquisition() {
+        for changed_again in [true, false] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            let group = inventory_group("a");
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            publish_inventory(&f, &["a", "b"], vec![group.clone()]).await;
+            let b = cp.inventory_page(f.root_id, None, 2).await.unwrap()[1].id;
+            let (id, lease) = select_entry(&f, b).await;
+            cp.fail_scan_session(fail_input(&f, id, "before-arrival"))
+                .await
+                .unwrap();
+            cp.release_lease(lease.id, json!({}), cp.clock().now())
+                .await
+                .unwrap();
+            let late = seed_rooted_location(cp, f.root_id, "a.mkv").await;
+            let groups = if changed_again { vec![] } else { vec![group] };
+            publish_inventory(&f, &["a", "b"], groups).await;
+            let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            select_entry(&f, b).await;
+            if changed_again {
+                // A second group change looks up the newly arrived file.
+                cp.request_inventory_verification(page[0].id, 30)
+                    .await
+                    .unwrap();
+                assert_eq!(request_state(&f, page[0].id).await.1, "waiting");
+            } else {
+                // No new lookup. B's start still saw an empty root after
+                // the only change, so the valid empty hold must survive.
+                let changed = sqlx::query(
+                    "UPDATE inventory_entries SET withheld_location_id=?
+                     WHERE provider_relative_locator='a.mkv' AND withheld_location_id IS NULL",
+                )
+                .bind(i64::try_from(late).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+                assert_eq!(changed.rows_affected(), 1);
+                reject_bad_proof(&f).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_missing_pair_must_agree_with_accepted_coverage() {
+        for direct in [false, true] {
+            for omitted in [true, false] {
+                let f = fixture().await;
+                let cp = &f.cp;
+                publish_inventory(&f, &["a", "b"], vec![]).await;
+                let names = if omitted { ["b"] } else { ["a"] };
+                let middle = publish_inventory(&f, &names, vec![]).await;
+                if direct {
+                    // The comparison baseline can precede the direct source.
+                    whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
+                }
+                publish_inventory(&f, &["a", "b"], vec![]).await;
+                let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+                select_entry(&f, page[1].id).await;
+                if omitted {
+                    cp.request_inventory_verification(page[0].id, 30)
+                        .await
+                        .unwrap();
+                    assert_eq!(request_state(&f, page[0].id).await.1, "waiting");
+                } else {
+                    // No group or sighting survives but the batch still counts A.
+                    for sql in [
+                        "DELETE FROM inventory_groups WHERE session_id=?",
+                        "DELETE FROM scan_observations WHERE scan_session_id=?",
+                    ] {
+                        let removed = sqlx::query(sql)
+                            .bind(i64::try_from(middle.0).unwrap())
+                            .execute(cp.pool_for_test())
+                            .await
+                            .unwrap();
+                        assert_eq!(removed.rows_affected(), 1);
+                    }
+                    reject_bad_proof(&f).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_projection_keeps_other_paths_in_start_order() {
         for retired in [true, false] {
             let f = fixture().await;
