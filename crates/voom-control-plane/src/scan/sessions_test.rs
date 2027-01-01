@@ -6432,7 +6432,7 @@ mod batch_publication {
         else {
             panic!("inventory must wait for verification")
         };
-        finish_keyed_verification(&f, first, lease).await;
+        finish_keyed_verification(&f, first, lease, "a").await;
         cp.admit_waiting_scan(f.root_id, T0).await.unwrap();
         let admitted = cp.scan_request(walk.request_id).await.unwrap();
         let middle = admitted.scan_session_id.unwrap();
@@ -6787,6 +6787,100 @@ mod batch_publication {
         }
     }
 
+    async fn check_a_alone(f: &Fixture, valid: bool) {
+        let cp = &f.cp;
+        let page = cp.inventory_page(f.root_id, None, 1).await;
+        if valid {
+            let id = page.unwrap()[0].id;
+            cp.request_inventory_verification(id, 30).await.unwrap();
+            assert_eq!(request_state(f, id).await.1, "waiting");
+        } else {
+            reject_bad_proof(f).await;
+            assert!(matches!(page, Err(voom_core::VoomError::Database { .. })));
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_omission_cannot_conceal_a_lost_verification_target() {
+        for lost in [true, false] {
+            let f = fixture().await;
+            publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+            let selected = verify_keyed_group(&f).await;
+            publish_inventory(&f, &["b"], vec![]).await;
+            publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+            let entries = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            assert!(entries[0].verified_at.is_none());
+            select_entry(&f, entries[1].id).await;
+            if lost {
+                let removed = sqlx::query("DELETE FROM scan_observations WHERE scan_session_id=?")
+                    .bind(i64::try_from(selected.0).unwrap())
+                    .execute(f.cp.pool_for_test())
+                    .await
+                    .unwrap();
+                assert_eq!(removed.rows_affected(), 1);
+            }
+            check_a_alone(&f, !lost).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_omission_requires_inventory_publication() {
+        for marked in [false, true] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            publish_inventory(&f, &["a"], vec![]).await;
+            let gap = publish_inventory(&f, &["b"], vec![]).await;
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            select_entry(&f, entries[1].id).await;
+            if !marked {
+                sqlx::query("DROP TRIGGER scan_observation_batches_no_update")
+                    .execute(cp.pool_for_test())
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE scan_observation_batches SET published_at_acceptance=0 WHERE scan_session_id=?")
+                    .bind(i64::try_from(gap.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
+            }
+            check_a_alone(&f, marked).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_checks_other_verifications_even_with_one_row() {
+        for change in [
+            "UPDATE scan_observations SET provider_relative_locator='other.mkv' WHERE scan_session_id=?",
+            "UPDATE scan_observations SET modified_at='bad-time' WHERE scan_session_id=?",
+            "UPDATE scan_observations SET evidence_json=NULL WHERE scan_session_id=?",
+            "UPDATE scan_observation_batches SET published_at_acceptance=0 WHERE scan_session_id=?",
+            "",
+        ] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            let mut group = inventory_group("b");
+            group.primary.provider_object_identity =
+                keyed("b.mkv", 'a', None).provider_object_identity;
+            publish_inventory(&f, &["a", "b"], vec![group.clone()]).await;
+            let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            let (selected, lease) = select_entry(&f, page[1].id).await;
+            finish_keyed_verification(&f, selected, lease, "b").await;
+            publish_inventory(&f, &["a", "b"], vec![group]).await;
+            select_entry(&f, page[1].id).await;
+            if !change.is_empty() {
+                sqlx::query("DROP TRIGGER scan_observation_batches_no_update")
+                    .execute(cp.pool_for_test())
+                    .await
+                    .unwrap();
+                let changed = sqlx::query(change)
+                    .bind(i64::try_from(selected.0).unwrap())
+                    .execute(cp.pool_for_test())
+                    .await
+                    .unwrap();
+                assert_eq!(changed.rows_affected(), 1);
+            }
+            check_a_alone(&f, change.is_empty()).await;
+        }
+    }
+
     #[tokio::test]
     async fn inventory_projection_missing_pair_must_agree_with_accepted_coverage() {
         for direct in [false, true] {
@@ -7069,13 +7163,14 @@ mod batch_publication {
 
     async fn verify_keyed_group(f: &Fixture) -> ScanSessionId {
         let (id, lease) = select_group(f).await;
-        finish_keyed_verification(f, id, lease).await
+        finish_keyed_verification(f, id, lease, "a").await
     }
 
     async fn finish_keyed_verification(
         f: &Fixture,
         id: ScanSessionId,
         lease: Lease,
+        name: &str,
     ) -> ScanSessionId {
         let cp = &f.cp;
         cp.accept_scan_observation_batch(batch_of(
@@ -7084,8 +7179,8 @@ mod batch_publication {
             0,
             &format!("one-{id}"),
             vec![with_sidecar(
-                keyed("a.mkv", 'a', Some("film")),
-                "a.srt",
+                keyed(&format!("{name}.mkv"), 'a', Some("film")),
+                &format!("{name}.srt"),
                 '5',
             )],
         ))

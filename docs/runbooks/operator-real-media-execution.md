@@ -523,7 +523,10 @@ it never reached that movie.
 
 Listing and selection also check intervening walks through the last
 sighting, even after verification clears. A completed inventory omission
-clears proof. An unread path in a full walk can retain it. Contradictory
+clears proof. An unread path in a full walk can retain it. An intervening
+verification that accepted progress must have its one marked target,
+even when listing a different movie. Inventory omissions require
+batches published at acceptance. Contradictory
 walks, accepted batches or verification history return a database error
 before selection writes a request or event. An expired scan that still
 holds the root despite a later scan on that root also stops expiry.

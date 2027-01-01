@@ -228,7 +228,7 @@ async fn publication_row(
     id: ScanSessionId,
 ) -> Result<sqlx::sqlite::SqliteRow, VoomError> {
     let path = publication_value(string_column(row, "provider_relative_locator"))?;
-    let sql = proof_sql(&format!(
+    let sql = page_sql(&format!(
         "SELECT d.*,d.scan_session_id AS incoming_ordinal,{PROOF_SHAPE},
          l.id AS live_id,l.epoch AS live_epoch,v.size_bytes AS live_size,v.content_hash AS live_hash
          FROM scan_observations d
@@ -345,7 +345,7 @@ async fn validate_publication(
             super::requests::check_evidence_binding(tx, &prior).await?,
         )
     };
-    let batch = publication_value(validate_prior_batch(&source, session))?;
+    let batch = page.batch(tx, &source, session).await?;
     let observed = publication_value(super::decode_observation_row(&source))?;
     if let Some(proof) = &observed.evidence {
         publication_value(validate_proof_shape(&source))?;
@@ -422,7 +422,7 @@ struct PublicationPage {
     chronology: Watermarks,
     ranges: BTreeMap<ScanSessionId, ScanSessionId>,
     covered: BTreeSet<ScanSessionId>,
-    baseline_batches: CheckedBatches,
+    batches: CheckedBatches,
 }
 
 // Interrupted walks can stage groups, while legacy unbound walks cannot.
@@ -455,7 +455,7 @@ pub(super) const INHERITANCE_WALKS: &str = "SELECT s.id AS incoming_ordinal,o.*,
     CASE WHEN s.scoped_lease_id IS NOT NULL AND s.status='succeeded' THEN s.id END AS grouped_source,
     s.scoped_lease_id AS binding,l.id AS bound_lease,g.session_id AS walk_group,
     prev.id AS baseline,prev.scoped_lease_id AS prior_binding,pl.id AS prior_lease,
-    po.scan_session_id AS prior_sighting,po.batch_sequence AS prior_batch,
+    po.scan_session_id AS prior_sighting,
     g.sidecars_json AS group_members,old.session_id AS previous_group,old.sidecars_json AS previous_members
  FROM scan_sessions s LEFT JOIN scan_observations o
     ON o.scan_session_id=s.id AND o.provider_relative_locator=?2
@@ -514,7 +514,6 @@ impl<'a> Inheritance<'a> {
         if walk.scope != ScanScope::Inventory || !super::has_start_bindings(walk) {
             return Err(invalid_publication());
         }
-        validate_prior_batch(row, walk)?;
         let sighting = super::decode_observation_row(row)?;
         supports_discovery(row, &sighting, &walk.scope, false, None)?;
         if super::optional_scan_session_id(row, "walk_group")?.is_some()
@@ -552,7 +551,54 @@ impl<'a> Inheritance<'a> {
     }
 }
 
+// The shared ledger readers also decode stored values. Keep the cause
+// on query errors, but never echo a malformed timestamp or payload.
+fn ledger_error(error: VoomError) -> VoomError {
+    match &error {
+        VoomError::Database {
+            source: Some(cause),
+            ..
+        } if cause.is::<sqlx::Error>() => error,
+        _ => invalid_publication(),
+    }
+}
+
 impl PublicationPage {
+    // Rows from different path queries share a snapshot. Validate physical
+    // positions once, but check the ordinal of every individual sighting.
+    async fn batch(
+        &mut self,
+        tx: &mut StoreTx<'_>,
+        row: &sqlx::sqlite::SqliteRow,
+        walk: &ScanSession,
+    ) -> Result<super::ScanBatchOutcome, VoomError> {
+        let sequence = publication_value(checked_u64(row, "batch_sequence"))?;
+        if let Some(batch) = self.batches.0.get(&(walk.id, sequence)) {
+            if publication_value(checked_u64(row, "ordinal"))? >= batch.accepted_observation_count {
+                return Err(invalid_publication());
+            }
+            return Ok(batch.clone());
+        }
+        let positions = sqlx::query(
+            "SELECT count(*) AS actual_count,min(ordinal) AS first_ordinal,
+                    max(ordinal) AS last_ordinal,
+                    max(CASE WHEN ?3 THEN evidence_json IS NOT NULL ELSE 0 END) AS inventory_evidence
+             FROM scan_observations WHERE scan_session_id=?1 AND batch_sequence=?2",
+        )
+        .bind(i64_from_u64(walk.id.0, "inventory session")?)
+        .bind(i64_from_u64(sequence, "inventory batch")?)
+        .bind(walk.scope == ScanScope::Inventory)
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("inventory batch positions", e))?;
+        let batch = publication_value(validate_batch_positions(row, walk, &positions))?;
+        if checked_u64(&positions, "inventory_evidence")? != 0 {
+            return Err(invalid_publication());
+        }
+        publication_value(self.batches.record(batch.clone()))?;
+        Ok(batch)
+    }
+
     // Check dispatch and start integrity once for walks shared by a page.
     async fn walks(
         &mut self,
@@ -565,7 +611,12 @@ impl PublicationPage {
             .copied()
             .filter(|id| !self.checked.contains_key(id))
             .collect();
-        for (walk, start) in self.chronology.read_page(tx, last, &missing).await? {
+        for (walk, start) in self
+            .chronology
+            .read_page(tx, last, &missing)
+            .await
+            .map_err(ledger_error)?
+        {
             if walk.id != last.id {
                 super::requests::check_evidence_binding(tx, &walk).await?;
             }
@@ -573,6 +624,19 @@ impl PublicationPage {
             // could have accepted a batch, even for a different path.
             if !start.started && walk.batch_count != 0 {
                 return Err(invalid_publication());
+            }
+            // A lost target can hide the direct source itself. Check
+            // physical rows even when both parent counters say zero.
+            if matches!(walk.scope, ScanScope::Verify(_)) {
+                if walk.observation_count > 1
+                    || (walk.status == voom_core::ScanSessionStatus::Succeeded
+                        && walk.observation_count == 0)
+                {
+                    return Err(invalid_publication());
+                }
+                super::validate_completion_ledger_in_tx(tx, &walk, None)
+                    .await
+                    .map_err(ledger_error)?;
             }
             if start.started {
                 if let Some(mark) = start.mark {
@@ -658,7 +722,17 @@ impl PublicationPage {
     async fn coverage(&mut self, tx: &mut StoreTx<'_>, id: ScanSessionId) -> Result<(), VoomError> {
         if self.covered.insert(id) {
             let walk = self.checked.get(&id).ok_or_else(invalid_publication)?;
-            let summary = super::validate_completion_batches_in_tx(tx, walk).await?;
+            // Only full scans can have completion-only evidence. Avoid
+            // collecting unpublished payloads on these legacy walks.
+            if walk.scope == ScanScope::Inventory {
+                super::validate_completion_ledger_in_tx(tx, walk, None)
+                    .await
+                    .map_err(ledger_error)?;
+                return Ok(());
+            }
+            let summary = super::validate_completion_batches_in_tx(tx, walk)
+                .await
+                .map_err(ledger_error)?;
             if summary.batch_count != walk.batch_count
                 || summary.observation_count != walk.observation_count
             {
@@ -688,30 +762,36 @@ impl PublicationPage {
         if super::optional_scan_session_id(row, "prior_sighting")?.is_none() {
             return self.coverage(tx, prior).await;
         }
-        let walk = self.checked.get(&prior).ok_or_else(invalid_publication)?;
-        let path = string_column(row, "provider_relative_locator")?;
-        let sequence = checked_u64(row, "prior_batch")?;
-        // Count physical positions once per referenced batch. Each
-        // primary must still match its own observation, scope and group.
-        if !self.baseline_batches.0.contains_key(&(prior, sequence)) {
-            let sql = proof_sql(
-                "SELECT o.*,o.scan_session_id AS incoming_ordinal FROM scan_observations o
-                 WHERE o.scan_session_id=? AND o.provider_relative_locator=?",
-            );
-            let batch = sqlx::query(&sql)
-                .bind(i64_from_u64(prior.0, "inventory baseline")?)
-                .bind(&path)
-                .fetch_one(tx.raw_conn())
-                .await
-                .map_err(|e| VoomError::database_context("inventory comparison batch", e))?;
-            publication_value(self.baseline_batches.include(&batch, walk))?;
-            publication_value(timestamp_column(&batch, "accepted_at"))?;
-        }
-        let (observed, saved) = super::membership::group_sighting(tx, walk, &path, true)
-            .await?
-            .ok_or_else(invalid_publication)?;
-        if let Some(json) = saved {
-            publication_value(super::membership::decode_group(&json, &observed, false))?;
+        let walk = self
+            .checked
+            .get(&prior)
+            .ok_or_else(invalid_publication)?
+            .clone();
+        let sql = page_sql(
+            "SELECT o.*,o.scan_session_id AS incoming_ordinal FROM scan_observations o
+             WHERE o.scan_session_id=? AND o.provider_relative_locator=?",
+        );
+        let previous = sqlx::query(&sql)
+            .bind(i64_from_u64(prior.0, "inventory baseline")?)
+            .bind(string_column(row, "provider_relative_locator")?)
+            .fetch_one(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("inventory comparison batch", e))?;
+        self.batch(tx, &previous, &walk).await?;
+        let observed = publication_value(super::decode_observation_row(&previous))?;
+        publication_value(supports_discovery(
+            &previous,
+            &observed,
+            &walk.scope,
+            false,
+            None,
+        ))?;
+        if super::optional_scan_session_id(row, "previous_group")?.is_some() {
+            publication_value(super::membership::decode_group(
+                &string_column(row, "previous_members")?,
+                &observed,
+                false,
+            ))?;
         }
         Ok(())
     }
@@ -757,7 +837,7 @@ impl PublicationPage {
         self.starts(tx, last, lower_bound).await?;
         let mut after = lower_bound;
         let mut state = Inheritance::new(direct);
-        let sql = proof_sql(INHERITANCE_WALKS);
+        let sql = page_sql(INHERITANCE_WALKS);
         loop {
             let rows = sqlx::query(&sql)
                 .bind(root)
@@ -787,6 +867,7 @@ impl PublicationPage {
                 // Acceptance records discovery even on an interrupted walk.
                 // Only successful completion below can establish an omission.
                 if seen {
+                    self.batch(tx, row, &walk).await?;
                     self.check_baseline(tx, last, row, lower_bound).await?;
                     publication_value(state.sighting(row, &walk))?;
                 } else {
@@ -1102,7 +1183,7 @@ async fn entry(
     {
         return Err(VoomError::database("invalid inventory observation source"));
     }
-    publication_value(validate_prior_batch(row, &last))?;
+    page.batch(tx, row, &last).await?;
     if !publication_value(super::published_at_acceptance(row))? {
         return Err(VoomError::database(
             "inventory batch was not indexed at acceptance",
@@ -1238,13 +1319,21 @@ fn validate_prior_batch(
     row: &sqlx::sqlite::SqliteRow,
     session: &ScanSession,
 ) -> Result<super::ScanBatchOutcome, VoomError> {
+    validate_batch_positions(row, session, row)
+}
+
+fn validate_batch_positions(
+    row: &sqlx::sqlite::SqliteRow,
+    session: &ScanSession,
+    positions: &sqlx::sqlite::SqliteRow,
+) -> Result<super::ScanBatchOutcome, VoomError> {
     let sequence = checked_u64(row, "batch_sequence")?;
     let batch = super::validate_batch_link(row, session.id, sequence)?;
     let count = batch.accepted_observation_count;
     let ordinal = checked_u64(row, "ordinal")?;
-    let first = checked_u64(row, "first_ordinal")?;
-    let last = checked_u64(row, "last_ordinal")?;
-    let actual = checked_u64(row, "actual_count")?;
+    let first = checked_u64(positions, "first_ordinal")?;
+    let last = checked_u64(positions, "last_ordinal")?;
+    let actual = checked_u64(positions, "actual_count")?;
     let frontier = checked_u64(row, "frontier_sequence")?;
     let total = checked_u64(row, "frontier_total")?;
     if !super::is_lowercase_sha256(&string_column(row, "request_hash")?)
@@ -1423,20 +1512,37 @@ async fn unchanged_inventory_paths(
     Ok(paths)
 }
 
-// The projections supply only fixed SQL. Keep the batch position
-// check shared and count each referenced batch once per page.
+// Completion checks a set of sources in one statement. Inventory readers
+// share batches across several statements in PublicationPage instead.
 pub(super) fn proof_sql(projection: &str) -> String {
-    format!(
-        "WITH prior AS MATERIALIZED ({projection}
-         ), positions AS MATERIALIZED (
+    proof_projection(projection, true)
+}
+
+pub(super) fn page_sql(projection: &str) -> String {
+    proof_projection(projection, false)
+}
+
+fn proof_projection(projection: &str, aggregate: bool) -> String {
+    let (counts, columns, join) = if aggregate {
+        (
+            ", positions AS MATERIALIZED (
             SELECT k.scan_session_id, k.batch_sequence, count(*) AS actual_count,
                    min(n.ordinal) AS first_ordinal, max(n.ordinal) AS last_ordinal
             FROM (SELECT DISTINCT scan_session_id, batch_sequence FROM prior) k
             CROSS JOIN scan_observations n ON n.scan_session_id=k.scan_session_id
                 AND n.batch_sequence=k.batch_sequence
             GROUP BY k.scan_session_id, k.batch_sequence
-         )
-         SELECT p.*, s.*, pos.actual_count, pos.first_ordinal, pos.last_ordinal,
+         )",
+            "pos.actual_count, pos.first_ordinal, pos.last_ordinal,",
+            "LEFT JOIN positions pos ON pos.scan_session_id=p.scan_session_id
+             AND pos.batch_sequence=p.batch_sequence",
+        )
+    } else {
+        ("", "", "")
+    };
+    format!(
+        "WITH prior AS MATERIALIZED ({projection}){counts}
+         SELECT p.*, s.*, {columns}
                 incarnation.node_id=s.owner_node_id AS owner_incarnation_valid,
                 CASE WHEN s.scope='verify' THEN EXISTS (
                     SELECT 1 FROM scan_observations extra
@@ -1451,9 +1557,7 @@ pub(super) fn proof_sql(projection: &str) -> String {
                 frontier.previous_sequence AS frontier_previous,
                 frontier.observation_count AS frontier_count,
                 preceding.cumulative_observation_count AS before_frontier
-         FROM prior p
-         LEFT JOIN positions pos ON pos.scan_session_id=p.scan_session_id
-             AND pos.batch_sequence=p.batch_sequence
+         FROM prior p {join}
          LEFT JOIN scan_sessions s ON s.id=p.scan_session_id
          LEFT JOIN node_incarnations incarnation ON incarnation.incarnation_id=s.owner_incarnation_id
          LEFT JOIN scan_observation_batches b ON b.scan_session_id=p.scan_session_id
@@ -2024,7 +2128,10 @@ impl CheckedBatches {
     ) -> Result<(), VoomError> {
         validate_direct_scope(row, source)?;
         // Check every observation, even when its batch is already known.
-        let batch = validate_prior_batch(row, source)?;
+        self.record(validate_prior_batch(row, source)?)
+    }
+
+    fn record(&mut self, batch: super::ScanBatchOutcome) -> Result<(), VoomError> {
         let key = (batch.scan_session_id, batch.sequence);
         if self.0.contains_key(&key) {
             return Ok(());
@@ -5917,7 +6024,7 @@ impl SqliteScanSessionRepo {
         after: Option<InventoryEntryId>,
         limit: u32,
     ) -> Result<Vec<InventoryEntry>, VoomError> {
-        let sql = proof_sql(&format!(
+        let sql = page_sql(&format!(
             "{SELECT_ENTRY} WHERE i.storage_root_id = ? AND i.id > ? ORDER BY i.id LIMIT ?"
         ));
         let rows = sqlx::query(&sql)
@@ -5949,7 +6056,7 @@ impl SqliteScanSessionRepo {
                 "inventory entry {id} not found. Run scan --root <id> --inventory-only and inventory list --root <id>"
             ))
         };
-        let sql = proof_sql(&format!("{SELECT_ENTRY} WHERE i.id = ?"));
+        let sql = page_sql(&format!("{SELECT_ENTRY} WHERE i.id = ?"));
         let row = sqlx::query(&sql)
             .bind(i64::try_from(id.0).map_err(|_| not_found())?)
             .fetch_optional(tx.raw_conn())

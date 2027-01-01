@@ -6977,7 +6977,7 @@ mod inventory {
         w.selected().await;
         w.skip_film().await;
         w.legacy(film(1), false).await;
-        let sql = super::super::inventory::proof_sql(super::super::inventory::INHERITANCE_WALKS);
+        let sql = super::super::inventory::page_sql(super::super::inventory::INHERITANCE_WALKS);
         let plan: Vec<(i64, i64, i64, String)> =
             sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .bind(i64::try_from(w.root.0).unwrap())
@@ -7203,6 +7203,39 @@ mod inventory {
             *cost = calls.swap(0, Ordering::Relaxed);
         }
         costs
+    }
+
+    async fn sighting_work(middle: ScanScope, width: usize, latest: bool) -> [usize; 2] {
+        let mut w = Walks::new().await;
+        for (i, scope) in [ScanScope::Inventory, middle, ScanScope::Inventory]
+            .into_iter()
+            .enumerate()
+        {
+            let id = w.start(scope).await;
+            let mut files = movies();
+            if i == 1 + usize::from(latest) {
+                files.extend((24..width).map(|n| observation(&format!("zz{n}.mkv"))));
+            }
+            w.record(id, files, false).await.unwrap();
+            w.finish(id).await;
+        }
+        listing_costs(&mut w).await
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_shares_physical_sighting_positions() {
+        for (walk, latest) in [
+            (ScanScope::Inventory, false),
+            (ScanScope::Inventory, true),
+            (ScanScope::Full, false),
+        ] {
+            let [base, page] = sighting_work(walk.clone(), 24, latest).await;
+            let [wide, shared] = sighting_work(walk.clone(), 1000, latest).await;
+            assert!(
+                wide > base && shared > page && shared - page <= 2 * (wide - base) + 2,
+                "{walk:?} latest {latest}, thousands of steps: {base} -> {wide}, {page} -> {shared}"
+            );
+        }
     }
 
     #[tokio::test]
