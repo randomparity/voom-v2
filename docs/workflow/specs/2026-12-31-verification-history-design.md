@@ -22,7 +22,8 @@ membership checks from #1338, including the started sighting and batch.
    Validate named objects, locator and size before comparing sidecars.
    For selected scans use the revision eligible at admission. A newer
    inventory attempt, intervening full sighting or retirement at this
-   path displaces the pin. Later walks cannot invalidate a past admission.
+   path displaces the pin. Intervening full walks must share the pinned
+   epoch. Later walks cannot invalidate a past admission.
 2. Follow inventory and full walks through the last sighting in ID
    order, 32 at a time. Preserve epoch order across pages and after
    clearance, including sources without proof. Compare discovery, completed groups and direct evidence
@@ -34,8 +35,20 @@ membership checks from #1338, including the started sighting and batch.
    location and relisting would hold a surviving occupant. For an unmoved
    survivor inside the start watermark, missing or different holds rule
    out that omission. With a matching hold check explicit sidecar and
-   viable primary protection. A later or moved occupant alone cannot
-   establish where it was at that start.
+   viable primary protection. Check retirement against a successful
+   full walk, its watermark, timestamp and count. A named sidecar
+   cannot be a retirement of that same walk. Share the paged sidecar
+   lookup across both checks.
+
+   A later or moved occupant alone cannot establish where it was
+   at a gap. Keep any possible omission pending through the first
+   following sighting, including across walk pages. A relist after
+   absence takes the then-live location. If an unmoved occupant is
+   already witnessed at relist, its hold must agree. An earlier viable
+   interval still explains cleared proof even if another interval
+   cannot. An unread path alone never clears proof. Reuse completion's
+   ordering rule for a hold and its primary protection check. This
+   adds constant state per locator to the existing forward walk.
 4. Distinguish required publication from possible publication. A selected
    sighting publishes. A full batch may leave a protected replacement
    unpublished. Use a surviving pre-start version where conclusive.
