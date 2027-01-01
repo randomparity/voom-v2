@@ -6889,6 +6889,54 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_projection_exact_start_dates_return_before_undated_retirement() {
+        for (returns, moves) in [(false, 0), (true, 2), (true, 1), (true, 0)] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            let away = create_root(cp, f.node_id, "away").await;
+            publish_inventory(&f, &["a", "b", "c"], vec![]).await;
+            let (walk, lease) = start_reinventory(&f).await;
+            let file = seed_rooted_location(cp, f.root_id, "a.mkv").await;
+            finish_inventory(
+                &f,
+                walk,
+                lease,
+                &["a", "b", "c"],
+                vec![inventory_group("a")],
+            )
+            .await;
+            let page = cp.inventory_page(f.root_id, None, 3).await.unwrap();
+            if returns {
+                move_between_roots(&f, file, away).await;
+            }
+            let (id, lease) = select_entry(&f, page[1].id).await;
+            cp.fail_scan_session(fail_input(&f, id, "before-retirement"))
+                .await
+                .unwrap();
+            cp.release_lease(lease.id, json!({}), cp.clock().now())
+                .await
+                .unwrap();
+            if returns {
+                move_between_roots(&f, file, f.root_id).await;
+                select_entry(&f, page[2].id).await;
+            }
+            sqlx::query("UPDATE file_locations SET retired_at=observed_at,epoch=? WHERE id=?")
+                .bind(moves + 1)
+                .bind(i64::try_from(file).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            if !returns {
+                // B witnessed the file. It may have retired before C's empty start.
+                select_entry(&f, page[2].id).await;
+            }
+            // In the reverse order C's exact mark proves A returned
+            // after B's empty start. Retirement costs its own increment.
+            check_a_alone(&f, None, !returns || moves == 2).await;
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_projection_departure_closes_only_new_local_lookups() {
         for changed in [false, true] {
             let f = fixture().await;

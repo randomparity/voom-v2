@@ -600,11 +600,17 @@ impl Lookup {
         id: ScanSessionId,
         mark: Option<FileLocationId>,
         high: Option<FileLocationId>,
+        last_exact: Option<ScanSessionId>,
     ) {
         if self.held <= mark || self.acquire_before.is_some_and(|end| end < id) {
             return;
         }
-        if self.local_end && self.acquired.is_some_and(|cost| self.moves < cost + 2) {
+        // Even an undated retirement has to follow the last start
+        // that named this file. An earlier witness permits retirement
+        // before this exclusion without any return.
+        if (self.local_end || Some(id) < last_exact)
+            && self.acquired.is_some_and(|cost| self.moves < cost + 2)
+        {
             self.acquired = None;
         }
         if self.held <= high {
@@ -649,6 +655,7 @@ impl<'a> Inheritance<'a> {
     fn starts<'b>(
         &mut self,
         starts: impl Iterator<Item = (&'b ScanSessionId, &'b Start)>,
+        last_exact: Option<ScanSessionId>,
         witnesses: Option<&BTreeMap<ScanSessionId, (FileLocationId, u64)>>,
     ) -> Result<Option<(FileLocationId, u64)>, VoomError> {
         use std::ops::Bound::{Excluded, Unbounded};
@@ -658,7 +665,7 @@ impl<'a> Inheritance<'a> {
         let mut occupant = None;
         for (&id, start) in starts {
             self.high = self.high.max(start.mark);
-            lookup.start(id, start.mark, self.high);
+            lookup.start(id, start.mark, self.high, last_exact);
             let witness = witnesses.and_then(|files| {
                 files
                     .range((Excluded(id), Unbounded))
@@ -1083,6 +1090,10 @@ impl PublicationPage {
             last.clone()
         };
         self.starts(tx, &endpoint, lower_bound).await?;
+        let last_exact = lookup
+            .as_ref()
+            .and_then(|l| l.held)
+            .and_then(|file| self.chronology.last_start.get(&file).copied());
         let mut after = lower_bound;
         let mut state = Inheritance::new(direct, lookup);
         let sql = page_sql(INHERITANCE_WALKS);
@@ -1112,6 +1123,7 @@ impl PublicationPage {
                 publication_value(validate_walk_groups(row))?;
                 let occupant = state.starts(
                     self.chronology.local.range((Excluded(after), Included(id))),
+                    last_exact,
                     self.witnesses.get(&path),
                 )?;
                 after = id;
@@ -1143,6 +1155,7 @@ impl PublicationPage {
             self.chronology
                 .local
                 .range((Excluded(after), Included(endpoint.id))),
+            last_exact,
             self.witnesses.get(&path),
         )?;
         self.finish_inheritance(row, &state, prior_starts)
