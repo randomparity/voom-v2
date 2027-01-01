@@ -530,8 +530,17 @@ batches published at acceptance. Contradictory
 walks, accepted batches or verification history return a database error
 before selection writes a request or event. An expired scan that still
 holds the root despite a later scan on that root also stops expiry.
-Preserve the catalog for diagnosis. Checks of location holds, survivor
-protection and retirement history follow in #1471.
+Preserve the catalog for diagnosis.
+
+A relist after absence or a changed sidecar group looks up the live
+location again. A missing entry records the lookup at its first actual
+omission, after that walk's retirements. A file retired during a full walk
+was still present at the start. An unread path can explain why a file
+survived, while a readable omission can require sidecar or bundle
+protection. Even a verification of another movie can show that a held
+file arrived too late. An impossible hold or retirement also stops listing
+and selection with a database error. Preserve the scan and location history
+along with the affected entry when investigating.
 Coverage and filters follow in #1464, scheduling in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug
