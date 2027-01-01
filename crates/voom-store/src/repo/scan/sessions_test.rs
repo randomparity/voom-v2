@@ -2451,6 +2451,12 @@ async fn prior_assignments_seek_the_locator_and_both_admission_bounds() {
     .fetch_all(&pool)
     .await
     .unwrap();
+    for key in [
+        "SEARCH mark USING INTEGER PRIMARY KEY",
+        "file_locations_by_retired_scan_session",
+    ] {
+        assert!(plan.iter().any(|(_, _, _, s)| s.contains(key)), "{plan:#?}");
+    }
     // Neither older histories nor unrelated movies should grow this stream.
     assert!(
         plan.iter().any(|(_, _, _, step)| {

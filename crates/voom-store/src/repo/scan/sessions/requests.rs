@@ -597,8 +597,9 @@ pub(super) const FIRST_ATTEMPTS_SQL: &str = "SELECT s.*, p.*, g.digest,
         EXISTS(SELECT 1 FROM inventory_groups WHERE session_id=s.id) AS has_groups,
         EXISTS(SELECT 1 FROM scan_observation_batches b WHERE b.scan_session_id=s.id)
         OR EXISTS(SELECT 1 FROM scan_observations d WHERE d.scan_session_id=s.id)
-        OR EXISTS(SELECT 1 FROM file_locations f WHERE f.retired_by_scan_session_id=s.id)
-            AS has_effects,
+            AS has_ledger,
+        EXISTS(SELECT 1 FROM file_locations f WHERE f.retired_by_scan_session_id=s.id)
+            AS has_retirements,
         mark.storage_root_id AS watermark_root
     FROM json_each(?) k
     CROSS JOIN scan_request_attempts a ON a.request_id=k.value AND a.attempt=1
@@ -669,6 +670,7 @@ fn validate_predecessor(
 ) -> Result<(), VoomError> {
     let first = super::row_to_mutation_session(row)?;
     super::inventory::validate_direct_scope(row, &first)?;
+    super::inventory::validate_prior_locations(row, &first)?;
     let pin =
         SqliteScanSessionRepo::decode_verification_pin(Some(row), &first)?.ok_or_else(invalid)?;
     let ticket = row_to_ticket(dispatch)?;
@@ -681,9 +683,7 @@ fn validate_predecessor(
         || first.id <= retry.pin.inventory_session_id
         || first.id >= retry.session.id
         || first.observation_count != 0
-        || checked_u64(row, "has_effects")? != 0
-        || (first.location_high_watermark_id.is_some()
-            && StorageRootId(checked_u64(row, "watermark_root")?) != first.storage_root_id)
+        || checked_u64(row, "has_ledger")? != 0
         || pin.inventory_session_id != retry.pin.inventory_session_id
         || pin.digest != retry.pin.digest
         || ticket.id.0 == 0

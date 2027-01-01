@@ -494,6 +494,9 @@ pub(super) fn prior_selections_sql() -> String {
     format!(
         "SELECT d.*, {PROOF_SHAPE}, p.*, g.digest, src.*,
             c.node_id=src.owner_node_id AS owner_incarnation_valid,
+            mark.storage_root_id AS watermark_root,
+            EXISTS(SELECT 1 FROM file_locations f WHERE f.retired_by_scan_session_id=src.id)
+                AS has_retirements,
             b.request_hash, b.accepted_at, b.published_at_acceptance,
             b.previous_sequence, b.observation_count AS batch_observation_count,
             b.cumulative_observation_count, NULL AS predecessor_sequence,
@@ -506,6 +509,7 @@ pub(super) fn prior_selections_sql() -> String {
          FROM scan_observations d
          CROSS JOIN scan_sessions src ON src.id=d.scan_session_id
          LEFT JOIN node_incarnations c ON c.incarnation_id=src.owner_incarnation_id
+         LEFT JOIN file_locations mark ON mark.id=src.location_high_watermark_id
          LEFT JOIN scan_observation_batches b ON b.scan_session_id=src.id AND b.sequence=0
          LEFT JOIN verification_membership p ON p.session_id=src.id
          LEFT JOIN verification_groups g ON g.inventory_session_id=p.inventory_session_id
@@ -516,6 +520,22 @@ pub(super) fn prior_selections_sql() -> String {
            AND d.scan_session_id<?3 AND src.storage_root_id=?4
          ORDER BY d.scan_session_id LIMIT 32",
     )
+}
+
+// Both published and interrupted verifications can have a start
+// watermark. Neither can retire a location, even on another path.
+pub(super) fn validate_prior_locations(
+    row: &sqlx::sqlite::SqliteRow,
+    session: &ScanSession,
+) -> Result<(), VoomError> {
+    if checked_u64(row, "has_retirements")? != 0
+        || (session.location_high_watermark_id.is_some()
+            && super::optional_u64_column(row, "watermark_root")?.map(StorageRootId)
+                != Some(session.storage_root_id))
+    {
+        return Err(invalid_publication());
+    }
+    Ok(())
 }
 
 // One admission interval already covers the shorter prefix for each repeat.
@@ -546,6 +566,7 @@ async fn check_prior_selections(
         let mut page = Vec::with_capacity(rows.len());
         for row in &rows {
             let prior = publication_value(historical_session(row, session))?;
+            publication_value(validate_prior_locations(row, &prior))?;
             let previous = publication_value(SqliteScanSessionRepo::decode_verification_pin(
                 Some(row),
                 &prior,

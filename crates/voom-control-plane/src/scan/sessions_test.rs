@@ -5653,6 +5653,93 @@ mod batch_publication {
         reject_bad_proof(&f).await;
     }
 
+    async fn prior_selection_with_location(
+        f: &Fixture,
+    ) -> (ScanSessionId, voom_core::ScanRequestId, u64) {
+        let cp = &f.cp;
+        publish_inventory(f, &["a", "b"], vec![keyed_group()]).await;
+        let mark = seed_rooted_location(cp, f.root_id, "other.mkv").await;
+        let first = verify_keyed_group(f).await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let request =
+            voom_core::ScanRequestId(u64::try_from(request_state(f, entry).await.0).unwrap());
+        verify_keyed_group(f).await;
+        let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(page[0].verified_at.is_some());
+        select_entry(f, page[1].id).await;
+        assert_eq!(
+            cp.scan_request(request).await.unwrap().scan_session_id,
+            Some(first)
+        );
+        (first, request, mark)
+    }
+
+    #[tokio::test]
+    async fn inventory_repeat_cannot_retire_an_unrelated_location() {
+        let f = fixture().await;
+        let (first, request, location) = prior_selection_with_location(&f).await;
+        // The target itself was never retired. A verification has no
+        // authority to reconcile any other movie either.
+        sqlx::query(
+            "UPDATE file_locations SET retired_at=observed_at,
+            retired_by_scan_session_id=?,epoch=epoch+1 WHERE id=?",
+        )
+        .bind(i64::try_from(first.0).unwrap())
+        .bind(i64::try_from(location).unwrap())
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        assert!(matches!(
+            f.cp.scan_request(request).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_repeat_requires_a_same_root_start_location() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let (first, request, original) = prior_selection_with_location(&f).await;
+        let root = create_root(cp, f.node_id, "foreign-mark").await;
+        let foreign = seed_rooted_location(cp, root, "other.mkv").await;
+        // The numeric watermark alone could establish a matching occupant
+        // even though the location belongs to another root or does not exist.
+        for mark in [foreign, foreign + 1, original] {
+            let mut writer = cp.pool_for_test().acquire().await.unwrap();
+            writer.close_on_drop();
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *writer)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE scan_sessions SET location_high_watermark_id=? WHERE id=?")
+                .bind(i64::try_from(mark).unwrap())
+                .bind(i64::try_from(first.0).unwrap())
+                .execute(&mut *writer)
+                .await
+                .unwrap();
+            writer.close().await.unwrap();
+            let history = cp.scan_request(request).await;
+            if mark == original {
+                assert_eq!(history.unwrap().scan_session_id, Some(first));
+                let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+                assert!(page[0].verified_at.is_some());
+                assert!(matches!(
+                    cp.request_inventory_verification(page[0].id, 30)
+                        .await
+                        .unwrap(),
+                    ScanRunOutcome::Queued(_)
+                ));
+            } else {
+                assert!(matches!(
+                    history,
+                    Err(voom_core::VoomError::Database { .. })
+                ));
+                reject_bad_proof(&f).await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn inventory_repeat_checks_the_preexisting_location_at_each_start() {
         let f = fixture().await;
