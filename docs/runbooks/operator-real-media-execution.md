@@ -510,11 +510,12 @@ the database and inspect scan history. Do not edit timestamps or
 session references by hand.
 
 Listing and selection check the direct publishing batch, evidence and
-the group eligible when verification was admitted. A contradiction in
-that source can produce the same database error even after verification
-clears. Valid older catalogs can lack an index entry, pin or request.
-These checks read only the catalog. Checking whether intervening walks,
-relists and location holds explain retained or cleared proof follows in
+linked ticket. A full publisher linked to a request needs its single
+lease, even after release. A contradiction can produce a database error
+even after verification clears. Valid older catalogs can lack an index
+entry, pin or request. These checks read only the catalog. Historical
+assignments and eligibility at admission follow in #1468. Checking
+intervening walks, relists, location holds and retirement follows in
 #1467. Coverage and filters follow in #1464, scheduling in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug

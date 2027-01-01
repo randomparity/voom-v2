@@ -2438,67 +2438,6 @@ async fn verification_selection_uses_both_keys_even_for_a_miss() {
 }
 
 #[tokio::test]
-async fn prior_assignments_seek_the_locator_and_both_admission_bounds() {
-    let (pool, _tmp) = fresh_pool().await;
-    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
-        "EXPLAIN QUERY PLAN {}",
-        super::membership::PRIOR_SELECTIONS_SQL
-    ))
-    .bind("a.mkv")
-    .bind(1_i64)
-    .bind(5_i64)
-    .bind(1_i64)
-    .bind(1_i64)
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    // Neither older histories nor unrelated movies should grow this stream.
-    assert!(
-        plan.iter().any(|(_, _, _, step)| {
-            step.contains("scan_observations_by_locator")
-                && step.contains("provider_relative_locator=?")
-                && step.contains("scan_session_id>?")
-                && step.contains("scan_session_id<?")
-        }) && plan
-            .iter()
-            .all(|(_, _, _, step)| !step.contains("SCAN ") && !step.contains("TEMP B-TREE")),
-        "{plan:#?}"
-    );
-}
-
-#[tokio::test]
-async fn prior_assignments_probe_dispatch_by_ticket() {
-    let (pool, _tmp) = fresh_pool().await;
-    let sql = super::requests::DISPATCH_SQL;
-    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
-        .bind("[1,2]")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    for key in ["SEARCH t USING INTEGER PRIMARY KEY", "leases_by_ticket"] {
-        assert!(plan.iter().any(|(_, _, _, s)| s.contains(key)), "{plan:#?}");
-    }
-    // A duplicate is sufficient evidence of ambiguity.
-    assert!(sql.contains("LIMIT 2"));
-
-    let attempts = super::requests::EVIDENCE_ATTEMPTS_SQL;
-    let plan: Vec<(i64, i64, i64, String)> =
-        sqlx::query_as(&format!("EXPLAIN QUERY PLAN {attempts}"))
-            .bind("[1,2]")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-    for key in [
-        "SEARCH s USING INTEGER PRIMARY KEY",
-        "scan_sessions_by_request",
-        "SEARCH a USING INDEX",
-    ] {
-        assert!(plan.iter().any(|(_, _, _, s)| s.contains(key)), "{plan:#?}");
-    }
-    assert!(attempts.contains("LIMIT 3"));
-}
-
-#[tokio::test]
 async fn reconciliation_page_sql_is_indexed_bounded_and_set_based() {
     let (pool, _tmp) = fresh_pool().await;
     assert!(super::RECONCILIATION_PAGE_AFTER_SQL.contains("l.id > ?"));
@@ -6767,6 +6706,118 @@ mod inventory {
             w.repo.inventory_page(w.root, None, 1).await,
             Err(VoomError::Database { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_legacy_selection_ignores_later_catalog_width() {
+        async fn work(count: usize) -> usize {
+            let (pool, db) = fresh_pool().await;
+            remove_batch_update_guard(&pool).await;
+            let mut w = Walks::from_database(pool, db).await;
+            let first = w.start(ScanScope::Full).await;
+            w.repo
+                .accepted_batch_in_tx(&mut w.tx, batch(first, 0, 'a', vec![full(1)]))
+                .await
+                .unwrap();
+            w.finish(first).await;
+            sqlx::query("UPDATE scan_observation_batches SET published_at_acceptance=0")
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            let listing = w.start(ScanScope::Inventory).await;
+            w.record(listing, vec![film(1)], false).await.unwrap();
+            // Keep the queried batch fixed, regardless of the rest of the page.
+            let files: Vec<_> = (0..count)
+                .map(|n| observation(&format!("{n}.mkv")))
+                .collect();
+            for chunk in files.chunks(1000) {
+                w.record(listing, chunk.to_vec(), false).await.unwrap();
+            }
+            w.finish(listing).await;
+            let calls = w.count_steps().await;
+            let (entry, _) = SqliteScanSessionRepo::inventory_selection_in_tx(
+                &mut w.tx,
+                voom_core::InventoryEntryId(1),
+            )
+            .await
+            .unwrap();
+            assert_eq!(entry.verified_at, None);
+            calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        let small = work(128).await;
+        let large = work(2048).await;
+        assert!(large <= small + 2, "thousands of steps: {small} -> {large}");
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_dates_a_legacy_batch_within_one_walk() {
+        for earlier in [true, false] {
+            let (pool, db) = fresh_pool().await;
+            remove_batch_update_guard(&pool).await;
+            let mut w = Walks::from_database(pool, db).await;
+            let walk = w.start(ScanScope::Full).await;
+            let mut other = full(1);
+            other.provider_relative_locator = observation("other.mkv").provider_relative_locator;
+            let sequence = u64::from(earlier);
+            if earlier {
+                w.record(walk, vec![other.clone()], false).await.unwrap();
+            }
+            w.repo
+                .accepted_batch_in_tx(&mut w.tx, batch(walk, sequence, 'a', vec![full(1)]))
+                .await
+                .unwrap();
+            if !earlier {
+                w.record(walk, vec![other], false).await.unwrap();
+            }
+            w.finish(walk).await;
+            let listing = w.start(ScanScope::Inventory).await;
+            w.record(listing, vec![film(1)], false).await.unwrap();
+            sqlx::query(
+                "UPDATE scan_observation_batches SET published_at_acceptance=0
+                         WHERE scan_session_id=? AND sequence=?",
+            )
+            .bind(i64::try_from(walk.0).unwrap())
+            .bind(i64::try_from(sequence).unwrap())
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            // Indexing the sibling in a later batch proves nothing about this one.
+            let selected = SqliteScanSessionRepo::inventory_selection_in_tx(
+                &mut w.tx,
+                voom_core::InventoryEntryId(2),
+            )
+            .await;
+            if earlier {
+                assert!(matches!(selected, Err(VoomError::Database { .. })));
+            } else {
+                assert_eq!(selected.unwrap().0.verified_at, None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_preserves_ticket_query_errors() {
+        let mut w = Walks::new().await;
+        let walk = w.grouped(vec![film(1)]).await;
+        w.revision(walk).await;
+        sqlx::query("ALTER TABLE tickets RENAME TO unavailable_tickets")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let err = SqliteScanSessionRepo::inventory_selection_in_tx(
+            &mut w.tx,
+            voom_core::InventoryEntryId(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            &err,
+            VoomError::Database {
+                source: Some(_),
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("no such table: tickets"), "{err}");
     }
 
     #[tokio::test]

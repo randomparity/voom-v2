@@ -240,6 +240,56 @@ async fn publication_row(
         .map_err(|e| VoomError::database_context("inventory publication", e))
 }
 
+// Extend a page's proven pre-index prefix, never sorting the root.
+// A scoped session could only be created after the schema upgrade.
+// For a full walk, only this root's surviving entries can date a batch.
+// Include the previous endpoint session when advancing to a new walk,
+// since a later batch of that session may have been indexed.
+async fn check_legacy_prefix(
+    tx: &mut StoreTx<'_>,
+    root: StorageRootId,
+    position: BatchPosition,
+    through: &mut Option<BatchPosition>,
+) -> Result<(), VoomError> {
+    if through.is_some_and(|end| position <= end) {
+        return Ok(());
+    }
+    let start = through
+        .map(|(id, _)| i64_from_u64(id.0, "legacy walk"))
+        .transpose()?
+        .unwrap_or(i64::MIN);
+    let first = through
+        .filter(|(id, _)| *id == position.0)
+        .map_or(0, |(_, batch)| batch + 1);
+    let indexed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM scan_sessions s WHERE s.id>=?4 AND s.id<?2
+            AND (s.scope IN ('inventory','verify') OR (s.storage_root_id=?1 AND (
+                EXISTS(SELECT 1 FROM inventory_entries WHERE last_session_id=s.id)
+                OR EXISTS(SELECT 1 FROM inventory_entries WHERE verified_session_id=s.id)
+            )))
+         ) OR EXISTS(
+            SELECT 1 FROM scan_observations o CROSS JOIN inventory_entries i
+            ON i.storage_root_id=?1 AND i.provider_relative_locator=o.provider_relative_locator
+            WHERE o.scan_session_id=?2 AND o.batch_sequence BETWEEN ?5 AND ?3
+              AND (i.last_session_id=?2 OR i.verified_session_id=?2)
+         )",
+    )
+    .bind(i64_from_u64(root.0, "legacy root")?)
+    .bind(i64_from_u64(position.0.0, "legacy walk")?)
+    .bind(i64_from_u64(position.1, "legacy batch")?)
+    .bind(start)
+    .bind(i64_from_u64(first, "legacy first batch")?)
+    .fetch_one(tx.raw_conn())
+    .await
+    .map_err(|e| VoomError::database_context("legacy inventory witnesses", e))?;
+    if indexed {
+        return Err(invalid_publication());
+    }
+    *through = Some(position);
+    Ok(())
+}
+
 // Check the original direct source even if a later inventory has
 // cleared verification. Retention across walks is a separate question.
 async fn validate_publication(
@@ -248,8 +298,8 @@ async fn validate_publication(
     last: &ScanSession,
     state: (bool, Option<OffsetDateTime>),
     boundary: &mut Option<BatchPosition>,
-) -> Result<(), VoomError> {
-    let last_pin = super::requests::check_evidence_binding(tx, last).await?;
+) -> Result<Option<super::ScanObservation>, VoomError> {
+    super::requests::check_evidence_binding(tx, last).await?;
     let (missing, verified_at) = state;
     held_location(row, verified_at)?;
     let publisher = super::optional_scan_session_id(row, "verified_session_id")?;
@@ -261,18 +311,16 @@ async fn validate_publication(
         return Err(invalid_publication());
     }
     let Some(id) = direct else {
-        return Ok(());
+        return Ok(None);
     };
     let source = publication_row(tx, row, last.storage_root_id, id).await?;
     let prior;
-    let (session, pin) = if id == last.id {
-        (last, last_pin)
+    let session = if id == last.id {
+        last
     } else {
         prior = historical_session(&source, last).map_err(|_| invalid_publication())?;
-        (
-            &prior,
-            super::requests::check_evidence_binding(tx, &prior).await?,
-        )
+        super::requests::check_evidence_binding(tx, &prior).await?;
+        &prior
     };
     let batch = validate_prior_batch(&source, session)?;
     let observed = super::decode_observation_row(&source).map_err(|_| invalid_publication())?;
@@ -281,23 +329,20 @@ async fn validate_publication(
         validate_sidecar_metadata(proof).map_err(|_| invalid_publication())?;
     }
     let selected = matches!(session.scope, ScanScope::Verify(_));
-    // A completion-only full batch may predate the index. Read the
-    // earliest witnessed boundary once per page, only on that path.
+    // Completion-only full batches predate both indexing and requests.
     if !super::published_at_acceptance(&source)? {
         if selected || publisher.is_some() || id == last.id {
             return Err(invalid_publication());
         }
-        if boundary.is_none() {
-            *boundary = Some(indexed_from(tx, last.storage_root_id).await?);
-        }
-        if boundary.is_some_and(|start| (id, batch.sequence) >= start) {
+        if super::optional_u64_column(&source, "request_id")?.is_some() {
             return Err(invalid_publication());
         }
+        check_legacy_prefix(tx, last.storage_root_id, (id, batch.sequence), boundary).await?;
         timestamp_column(&source, "accepted_at").map_err(|_| invalid_publication())?;
         if let Some(proof) = &observed.evidence {
             validate_evidence_metadata(proof).map_err(|_| invalid_publication())?;
         }
-        return Ok(());
+        return Ok(None);
     }
     let current = id == last.id && !missing;
     let agrees = supports_discovery(&source, &observed, &session.scope, current, verified_at)
@@ -315,10 +360,8 @@ async fn validate_publication(
         let proof = observed.evidence.as_ref().ok_or_else(invalid_publication)?;
         validate_published_streams(&proof.probe_snapshot)?;
     }
-    if selected {
-        validate_selected_proof(tx, session, &observed, pin.as_ref()).await?;
-    }
-    Ok(())
+    // Only a usable current assignment needs discovery to agree here.
+    Ok((selected && current && agrees).then_some(observed))
 }
 
 async fn evidence_session(
@@ -333,64 +376,6 @@ async fn evidence_session(
     super::row_to_mutation_session(&row).map_err(|_| invalid_publication())
 }
 
-// A newer inventory can replace the live group. The original selected
-// proof still has to describe its pinned historical group.
-async fn validate_selected_proof(
-    tx: &mut StoreTx<'_>,
-    session: &ScanSession,
-    observed: &super::ScanObservation,
-    pin: Option<&super::VerificationPin>,
-) -> Result<(), VoomError> {
-    let Some(pin) = pin else {
-        // Before 0066 selection walked the tree. An earlier pin proves
-        // this catalog already required one, even before 0067 requests.
-        // A surviving assignment on the original revision also rules
-        // out the old format. A tree walk made that revision ineligible.
-        let previous = sqlx::query(
-            "SELECT EXISTS(SELECT 1 FROM verification_membership WHERE session_id<?1)
-             OR EXISTS(SELECT 1 FROM verification_groups WHERE primary_locator=?2
-                AND inventory_session_id=(SELECT max(id) FROM scan_sessions
-                    WHERE storage_root_id=?3 AND scope='inventory' AND id<?1)) AS pinned",
-        )
-        .bind(i64_from_u64(session.id.0, "verification session")?)
-        .bind(observed.provider_relative_locator.as_str())
-        .bind(i64_from_u64(
-            session.storage_root_id.0,
-            "verification root",
-        )?)
-        .fetch_one(tx.raw_conn())
-        .await
-        .map_err(|e| VoomError::database_context("historical verification format", e))?;
-        return if checked_u64(&previous, "pinned")? != 0 {
-            Err(invalid_publication())
-        } else {
-            Ok(())
-        };
-    };
-    let revision = evidence_session(tx, pin.inventory_session_id).await?;
-    if revision.id >= session.id
-        || revision.storage_root_id != session.storage_root_id
-        || revision.owner_node_id != session.owner_node_id
-        || revision.root_epoch != session.root_epoch
-        || revision.scope != ScanScope::Inventory
-        || revision.status != voom_core::ScanSessionStatus::Succeeded
-    {
-        return Err(invalid_publication());
-    }
-    let pinned = super::membership::HistoricalRevision::read_in_tx(
-        tx,
-        revision,
-        &observed.provider_relative_locator,
-    )
-    .await?
-    .ok_or_else(invalid_publication)?;
-    if !super::membership::matches_inventory(observed, &pinned.group) || pinned.digest != pin.digest
-    {
-        return Err(invalid_publication());
-    }
-    Ok(())
-}
-
 // Selection can queue without admission. Validate the usable group
 // and any previous assignment before the caller can commit a request.
 async fn check_current_group(
@@ -398,6 +383,7 @@ async fn check_current_group(
     last: &ScanSession,
     id: ScanSessionId,
     locator: &ProviderRelativeLocator,
+    selected: Option<&super::ScanObservation>,
 ) -> Result<(), VoomError> {
     let pinned;
     let inventory = if id == last.id {
@@ -417,6 +403,9 @@ async fn check_current_group(
     let group = super::membership::historical_group_in_tx(tx, inventory, locator).await?;
     let digest = super::group_digest(id, &group)?;
     super::membership::already_assigned(tx, id, locator, &digest).await?;
+    if id != last.id && !selected.is_some_and(|o| super::membership::matches_inventory(o, &group)) {
+        return Err(invalid_publication());
+    }
     Ok(())
 }
 
@@ -427,7 +416,7 @@ async fn entry(
 ) -> Result<InventoryEntry, VoomError> {
     // A pending walk can be a waiting key, but only a started session
     // with an accepted batch can supply the current sighting.
-    let last = super::row_to_mutation_session(row)?;
+    let last = super::row_to_mutation_session(row).map_err(|_| invalid_publication())?;
     let root = StorageRootId(checked_u64(row, "entry_root")?);
     let last_session_id = ScanSessionId(checked_u64(row, "last_session_id")?);
     if last.storage_root_id != root
@@ -445,7 +434,7 @@ async fn entry(
     if last.scope == ScanScope::Inventory && checked_u64(row, "has_evidence")? != 0 {
         return Err(invalid_publication());
     }
-    let (missing, verified_at) = entry_state(row)?;
+    let (missing, verified_at) = entry_state(row).map_err(|_| invalid_publication())?;
     let completed = super::optional_scan_session_id(row, "completed_inventory")?;
     // Inventory completion proves absence. A full walk may leave a path
     // unread, so require an attributed retirement to infer absence there.
@@ -458,7 +447,7 @@ async fn entry(
             "inventory sighting contradicts later history",
         ));
     }
-    validate_publication(tx, row, &last, (missing, verified_at), boundary).await?;
+    let selected = validate_publication(tx, row, &last, (missing, verified_at), boundary).await?;
     let stale = last.root_epoch != checked_u64(row, "current_epoch")?;
     let revision = super::optional_scan_session_id(row, "membership_session_id")?;
     let latest = super::optional_scan_session_id(row, "latest_inventory")?;
@@ -501,7 +490,7 @@ async fn entry(
     let membership_session_id =
         revision.filter(|id| !stale && !missing && Some(*id) == latest && Some(*id) == source);
     if let Some(id) = membership_session_id {
-        check_current_group(tx, &last, id, &locator).await?;
+        check_current_group(tx, &last, id, &locator, selected.as_ref()).await?;
     }
     let verified_at = verified_at.map(iso8601).transpose()?;
     Ok(InventoryEntry {

@@ -17,7 +17,15 @@ impl SqliteScanSessionRepo {
         tx: &mut StoreTx<'_>,
         session: &ScanSession,
     ) -> Result<Option<LeaseId>, VoomError> {
-        inventory_binding(tx, session).await
+        let binding = sqlx::query(
+            "SELECT s.scoped_lease_id, l.id AS lease_id FROM scan_sessions s
+             LEFT JOIN leases l ON l.id=s.scoped_lease_id WHERE s.id=?",
+        )
+        .bind(i64_from_u64(session.id.0, "inventory session")?)
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("inventory binding", e))?;
+        binding_id(&binding, &session.scope)
     }
 
     /// Bind once, in the transaction that starts the authorized inventory.
@@ -74,21 +82,6 @@ impl SqliteScanSessionRepo {
             .await
             .map_err(|e| VoomError::database_context("commit inventory group page", e))
     }
-}
-
-async fn inventory_binding(
-    tx: &mut StoreTx<'_>,
-    session: &ScanSession,
-) -> Result<Option<LeaseId>, VoomError> {
-    let binding = sqlx::query(
-        "SELECT s.scoped_lease_id, l.id AS lease_id FROM scan_sessions s
-             LEFT JOIN leases l ON l.id=s.scoped_lease_id WHERE s.id=?",
-    )
-    .bind(i64_from_u64(session.id.0, "inventory session")?)
-    .fetch_one(tx.raw_conn())
-    .await
-    .map_err(|e| VoomError::database_context("inventory binding", e))?;
-    binding_id(&binding, &session.scope)
 }
 
 fn binding_id(
@@ -175,9 +168,7 @@ async fn group_sighting(
     if !staged && optional_scan_session_id(&row, "scan_session_id")?.is_none() {
         return Ok(None);
     }
-    // Timestamp and evidence decoding errors can quote stored values.
-    let observed = super::decode_observation_row(&row)
-        .map_err(|_| VoomError::database("invalid inventory group sighting"))?;
+    let observed = super::decode_observation_row(&row)?;
     let sequence = checked_u64(&row, "batch_sequence")?;
     let batch = super::validate_batch_link(&row, session.id, sequence)?;
     if sequence >= session.batch_count
@@ -658,114 +649,6 @@ pub struct VerificationPin {
     pub digest: [u8; 32],
 }
 
-fn decode_pin(
-    row: &sqlx::sqlite::SqliteRow,
-    session: &ScanSession,
-) -> Result<VerificationPin, VoomError> {
-    let primary = string_column(row, "primary_locator")?;
-    if !matches!(&session.scope, ScanScope::Verify(path) if path.as_str() == primary) {
-        return Err(VoomError::database(
-            "verification binding contradicts scan scope",
-        ));
-    }
-    let ticket_id = TicketId(checked_u64(row, "ticket_id")?);
-    let lease_id = optional_u64_column(row, "lease_id")?.map(LeaseId);
-    let digest: Vec<u8> = row
-        .try_get("digest")
-        .map_err(|e| VoomError::database_context("verification digest", e))?;
-    if optional_u64_column(row, "linked_ticket")?.map(TicketId) != Some(ticket_id)
-        || optional_u64_column(row, "lease_ticket")?.map(TicketId) != lease_id.map(|_| ticket_id)
-        || lease_id.is_some() != session.started_at.is_some()
-    {
-        return Err(VoomError::database(
-            "invalid verification ticket or lease link",
-        ));
-    }
-    let inventory_session_id = ScanSessionId(checked_u64(row, "inventory_session_id")?);
-    Ok(VerificationPin {
-        inventory_session_id,
-        ticket_id,
-        lease_id,
-        digest: digest
-            .try_into()
-            .map_err(|_| VoomError::database("invalid verification digest"))?,
-    })
-}
-
-// Each sighting of this movie between the inventory and admission must
-// itself be a selection of the same group. Page by the indexed session
-// ID so dispatch checks can use one set of keys for the entire page.
-pub(super) const PRIOR_SELECTIONS_SQL: &str =
-    "SELECT s.*, p.*, g.digest, t.id AS linked_ticket, l.ticket_id AS lease_ticket,
-        (s.owner_node_id IS ?5 AND c.node_id IS ?5) AS owner_incarnation_valid
-     FROM scan_observations o
-     CROSS JOIN scan_sessions s ON s.id=o.scan_session_id
-     LEFT JOIN node_incarnations c ON c.incarnation_id=s.owner_incarnation_id
-     LEFT JOIN verification_membership p ON p.session_id=s.id
-     LEFT JOIN verification_groups g ON g.inventory_session_id=p.inventory_session_id
-        AND g.primary_locator=p.primary_locator
-     LEFT JOIN tickets t ON t.id=p.ticket_id
-     LEFT JOIN leases l ON l.id=p.lease_id
-     WHERE o.provider_relative_locator=?1 AND o.scan_session_id>?2
-       AND o.scan_session_id<?3 AND s.storage_root_id=?4
-     ORDER BY o.scan_session_id LIMIT 32";
-
-async fn check_prior_selections(
-    tx: &mut StoreTx<'_>,
-    session: &ScanSession,
-    pin: &VerificationPin,
-) -> Result<(), VoomError> {
-    let invalid = || VoomError::database("invalid prior verification assignment");
-    let ScanScope::Verify(path) = &session.scope else {
-        return Err(invalid());
-    };
-    // The current pin's interval already covers every shorter prefix
-    // for inventory, walk epoch and retirement. Never recurse per pin.
-    let mut after = pin.inventory_session_id;
-    loop {
-        let rows = sqlx::query(PRIOR_SELECTIONS_SQL)
-            .bind(path.as_str())
-            .bind(i64_from_u64(after.0, "prior verification cursor")?)
-            .bind(i64_from_u64(session.id.0, "verification session")?)
-            .bind(i64_from_u64(
-                session.storage_root_id.0,
-                "verification root",
-            )?)
-            .bind(i64_from_u64(session.owner_node_id.0, "verification owner")?)
-            .fetch_all(tx.raw_conn())
-            .await
-            .map_err(|e| VoomError::database_context("prior verification", e))?;
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let mut page = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let prior = super::row_to_mutation_session(row).map_err(|_| invalid())?;
-            let previous = decode_pin(row, &prior).map_err(|_| invalid())?;
-            if prior.scope != session.scope
-                || prior.root_epoch != session.root_epoch
-                || prior.started_at.is_none()
-                || prior.terminal_at.is_none()
-                || prior.observation_count != 1
-                || previous.inventory_session_id != pin.inventory_session_id
-                || previous.digest != pin.digest
-            {
-                return Err(invalid());
-            }
-            after = prior.id;
-            page.push((prior, previous));
-        }
-        super::requests::check_evidence_page(
-            tx,
-            page.iter().map(|(prior, pin)| (prior, Some(pin))),
-        )
-        .await?;
-        if rows.len() < 32 {
-            return Ok(());
-        }
-    }
-}
-
 fn superseded() -> VoomError {
     VoomError::Conflict("verification requires a current completed inventory. Run scan --root <id> --inventory-only and inventory list --root <id>".to_owned())
 }
@@ -811,34 +694,6 @@ pub fn group_digest(
     let encoded = serde_json::to_vec(&(revision, group))
         .map_err(|e| VoomError::database_context("encode verification membership", e))?;
     Ok(*blake3::hash(&encoded).as_bytes())
-}
-
-/// Original revision shared by linked request attempts and retained proof.
-/// The lease may have finished. Its binding must still exist.
-pub(super) struct HistoricalRevision {
-    pub(super) source: ScanSession,
-    pub(super) group: InventoryGroup,
-    pub(super) digest: [u8; 32],
-}
-
-impl HistoricalRevision {
-    pub(super) async fn read_in_tx(
-        tx: &mut StoreTx<'_>,
-        source: ScanSession,
-        path: &ProviderRelativeLocator,
-    ) -> Result<Option<Self>, VoomError> {
-        if inventory_binding(tx, &source).await?.is_none() {
-            return Ok(None);
-        }
-        super::requests::check_evidence_binding(tx, &source).await?;
-        let group = historical_group_in_tx(tx, &source, path).await?;
-        let digest = group_digest(source.id, &group)?;
-        Ok(Some(Self {
-            source,
-            group,
-            digest,
-        }))
-    }
 }
 
 // Historical reads check the selected sighting on its original revision.
@@ -997,53 +852,53 @@ impl SqliteScanSessionRepo {
         Ok(())
     }
 
-    /// Check eligibility at admission, independent of later walks or lease liveness.
-    /// Even a failed inventory displaces the prior revision. A full walk
-    /// only disqualifies this path on a sighting or attributed retirement.
-    /// Repeated verification can reuse the same pinned group.
+    /// Read historical linkage independently of eligibility and lease liveness.
     pub async fn verification_pin_in_tx(
         tx: &mut StoreTx<'_>,
         session: &ScanSession,
     ) -> Result<Option<VerificationPin>, VoomError> {
         let row = sqlx::query(
-            "SELECT p.*, g.digest, t.id AS linked_ticket, l.ticket_id AS lease_ticket,
-                (SELECT max(id) FROM scan_sessions
-                 WHERE storage_root_id=?2 AND scope='inventory' AND id<p.session_id) AS latest_inventory,
-                EXISTS(SELECT 1 FROM scan_sessions walk
-                    WHERE walk.storage_root_id=?2 AND walk.scope IN ('inventory','full')
-                      AND walk.id>=p.inventory_session_id AND walk.id<p.session_id
-                      AND walk.root_epoch IS NOT ?3) AS changed_epoch,
-                EXISTS(SELECT 1 FROM file_locations f
-                    WHERE f.storage_root_id=?2 AND f.provider_relative_locator=p.primary_locator
-                      AND f.retired_by_scan_session_id>p.inventory_session_id
-                      AND f.retired_by_scan_session_id<p.session_id) AS retired
+            "SELECT p.*, g.digest, t.id AS linked_ticket, l.ticket_id AS lease_ticket
             FROM verification_membership p LEFT JOIN verification_groups g
               ON g.inventory_session_id=p.inventory_session_id AND g.primary_locator=p.primary_locator
             LEFT JOIN tickets t ON t.id=p.ticket_id
-            LEFT JOIN leases l ON l.id=p.lease_id WHERE p.session_id=?1",
+            LEFT JOIN leases l ON l.id=p.lease_id WHERE p.session_id=?",
         )
         .bind(i64_from_u64(session.id.0, "verification session")?)
-        .bind(i64_from_u64(session.storage_root_id.0, "verification root")?)
-        .bind(i64_from_u64(session.root_epoch, "verification root epoch")?)
         .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("read verification pin", e))?;
         let Some(row) = row else {
             return Ok(None);
         };
-        let pin = decode_pin(&row, session)?;
-        // Admission and revision require the same epoch. Monotonicity
-        // forces even unrelated intervening walks to share it.
-        if optional_scan_session_id(&row, "latest_inventory")? != Some(pin.inventory_session_id)
-            || checked_u64(&row, "changed_epoch")? != 0
-            || checked_u64(&row, "retired")? != 0
-        {
+        let primary = string_column(&row, "primary_locator")?;
+        if !matches!(&session.scope, ScanScope::Verify(path) if path.as_str() == primary) {
             return Err(VoomError::database(
-                "superseded verification revision at admission",
+                "verification binding contradicts scan scope",
             ));
         }
-        check_prior_selections(tx, session, &pin).await?;
-        Ok(Some(pin))
+        let ticket_id = TicketId(checked_u64(&row, "ticket_id")?);
+        let lease_id = optional_u64_column(&row, "lease_id")?.map(LeaseId);
+        let digest: Vec<u8> = row
+            .try_get("digest")
+            .map_err(|e| VoomError::database_context("verification digest", e))?;
+        if checked_u64(&row, "linked_ticket")? != ticket_id.0
+            || optional_u64_column(&row, "lease_ticket")?.map(TicketId)
+                != lease_id.map(|_| ticket_id)
+            || lease_id.is_some() != session.started_at.is_some()
+        {
+            return Err(VoomError::database(
+                "invalid verification ticket or lease link",
+            ));
+        }
+        Ok(Some(VerificationPin {
+            inventory_session_id: ScanSessionId(checked_u64(&row, "inventory_session_id")?),
+            ticket_id,
+            lease_id,
+            digest: digest
+                .try_into()
+                .map_err(|_| VoomError::database("invalid verification digest"))?,
+        }))
     }
 
     pub async fn bind_verification_lease_in_tx(
