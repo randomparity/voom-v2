@@ -54,12 +54,40 @@ envelopes. No schema change. Metadata alone cannot authorize operations.
   across the listing page. Retain the merged batch and index caches.
   No full completion replay or media access.
 
+## Acquisition bounds and retirement evidence
+
+A hold is feasible if one of its allowed lookups could have acquired it.
+Keep its local acquisition window separate from address occupancy. Deduct
+retirement from the location epoch before counting moves. Local session
+ordering cannot date foreign scans, which can overlap local ones.
+
+- At a start below the held ID, a file required on this root through
+  that start cannot have been acquired earlier. With a prior allocation
+  mark covering that ID and no spare move for arrival, continuous local
+  presence would make that start impossible. A rename within the root
+  leaves the file on it. A departure and return require two moves.
+- For a final foreign address and one available move, a lower local
+  mark after proven allocation dates departure at or before that start.
+  Keep earlier lookups, close the window for new ones. This also applies
+  to undated local retirement when the file had to start on this root.
+  Before proven allocation, allow an arrival during a walk. With enough
+  moves, allow a later return when the evidence permits it.
+- For both an original retiree and a held file at its destination,
+  check the actual root, locator and retiring scan together. Exactly
+  one retired location must match. Validate its identity, epoch, time,
+  watermark, count and successful full completion. Exclude observed
+  and named sidecar paths there, including addresses with no inventory
+  entry. Reuse page evidence and a bounded index seek. Preserve the
+  current retiree at all starts through its retiring walk.
+
 ## Success
 
 Both consumers reject the five #1471 contradictions before classification.
 Use a busy root to check unchanged request and event counts. Preserve real
 unread paths, viable earlier holds, legacy equal sizes, moves, replacements
 and later arrivals. Check indexed seeks and page work as the evidence grows.
+Reject a post-departure reacquisition and a duplicate destination retiree.
+Keep an unchanged relist with a prior hold, late arrivals and viable returns.
 Run the generated membership scenario and document operator impact.
 
 ## Failure model

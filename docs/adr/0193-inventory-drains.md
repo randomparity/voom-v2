@@ -37,6 +37,9 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > A full walk's retiree is present through its start and gone at omission
 > lookup. A surviving file can require protection to explain a readable
 > omission. Keep earlier feasible acquisitions across unchanged sightings.
+> A single departure after proven allocation can close the window for new
+> local lookups. At either the original or moved address, require a unique
+> retirement for the root, locator and walk, including sidecar protection.
 >
 > **Consult only current locations.** verified: the retirement and relist
 > cases in #1471 depend on the previous occupant and its retirement order.
