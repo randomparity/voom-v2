@@ -5099,9 +5099,13 @@ mod batch_publication {
         reject_bad_proof(&f).await;
     }
 
-    #[tokio::test]
-    async fn inventory_pin_chronology_distinguishes_an_unrelated_full_sighting() {
+    async fn pin_after_unrelated_walk() -> (Fixture, ScanSessionId) {
         let f = fixture().await;
+        sqlx::query("UPDATE library_roots SET root_epoch=2 WHERE id=?")
+            .bind(i64::try_from(f.root_id.0).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
         publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
         let gap = find(&f, vec![seen("other.mkv", 'a', None)]).await;
         f.cp.fail_scan_session(fail_input(&f, gap, "partial"))
@@ -5112,6 +5116,25 @@ mod batch_publication {
         let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
         assert!(page[0].verified_at.is_some());
         select_entry(&f, page[1].id).await;
+        (f, gap)
+    }
+
+    #[tokio::test]
+    async fn inventory_pin_chronology_checks_epochs_before_admission() {
+        let (f, gap) = pin_after_unrelated_walk().await;
+        // The pinned revision and selection agree on epoch 2. A full
+        // walk at epoch 1 in between would require a backwards change.
+        sqlx::query("UPDATE scan_sessions SET root_epoch=1 WHERE id=?")
+            .bind(i64::try_from(gap.0).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_pin_chronology_distinguishes_an_unrelated_full_sighting() {
+        let (f, gap) = pin_after_unrelated_walk().await;
         // A full sighting of a would have displaced its selectable group.
         sqlx::query("UPDATE scan_observations SET provider_relative_locator='a.mkv' WHERE scan_session_id=?")
             .bind(i64::try_from(gap.0).unwrap()).execute(f.cp.pool_for_test()).await.unwrap();

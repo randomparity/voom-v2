@@ -899,6 +899,10 @@ impl SqliteScanSessionRepo {
             "SELECT p.*, g.digest, t.id AS linked_ticket, l.ticket_id AS lease_ticket,
                 (SELECT max(id) FROM scan_sessions
                  WHERE storage_root_id=?2 AND scope='inventory' AND id<p.session_id) AS latest_inventory,
+                EXISTS(SELECT 1 FROM scan_sessions walk
+                    WHERE walk.storage_root_id=?2 AND walk.scope IN ('inventory','full')
+                      AND walk.id>=p.inventory_session_id AND walk.id<p.session_id
+                      AND walk.root_epoch IS NOT ?3) AS changed_epoch,
                 EXISTS(SELECT 1 FROM scan_observations o
                     CROSS JOIN scan_sessions s ON s.id=o.scan_session_id
                     LEFT JOIN verification_membership prior ON prior.session_id=s.id
@@ -918,6 +922,7 @@ impl SqliteScanSessionRepo {
         )
         .bind(i64_from_u64(session.id.0, "verification session")?)
         .bind(i64_from_u64(session.storage_root_id.0, "verification root")?)
+        .bind(i64_from_u64(session.root_epoch, "verification root epoch")?)
         .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("read verification pin", e))?;
@@ -945,7 +950,10 @@ impl SqliteScanSessionRepo {
             ));
         }
         let inventory_session_id = ScanSessionId(checked_u64(&row, "inventory_session_id")?);
+        // Admission and revision require the same epoch. Monotonicity
+        // forces even unrelated intervening walks to share it.
         if optional_scan_session_id(&row, "latest_inventory")? != Some(inventory_session_id)
+            || checked_u64(&row, "changed_epoch")? != 0
             || checked_u64(&row, "displaced")? != 0
             || checked_u64(&row, "retired")? != 0
         {
