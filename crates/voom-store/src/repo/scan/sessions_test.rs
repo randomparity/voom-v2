@@ -6755,15 +6755,15 @@ mod inventory {
             .await
             .unwrap();
             assert_eq!(changed.rows_affected(), 1);
-            assert!(matches!(
-                SqliteScanSessionRepo::inventory_selection_in_tx(&mut tx, page[0].id).await,
-                Err(VoomError::Database { .. })
-            ));
+            let selected = SqliteScanSessionRepo::inventory_selection_in_tx(&mut tx, page[0].id)
+                .await
+                .unwrap_err();
             tx.commit().await.unwrap();
-            assert!(matches!(
-                w.repo.inventory_page(w.root, None, 1).await,
-                Err(VoomError::Database { .. })
-            ));
+            let listed = w.repo.inventory_page(w.root, None, 1).await.unwrap_err();
+            for error in [selected, listed] {
+                assert!(matches!(error, VoomError::Database { .. }));
+                assert!(!error.to_string().contains("bad-time"));
+            }
         }
     }
 

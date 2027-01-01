@@ -4878,12 +4878,13 @@ mod batch_publication {
         .await
         .unwrap();
         let id = voom_core::InventoryEntryId(u64::try_from(entry).unwrap());
-        assert!(matches!(
-            cp.request_inventory_verification(id, 30).await,
-            Err(voom_core::VoomError::Database { .. })
-        ));
+        let error = cp.request_inventory_verification(id, 30).await.unwrap_err();
+        assert!(matches!(error, voom_core::VoomError::Database { .. }));
+        assert!(!error.to_string().contains("bad-time"));
         assert_eq!(events, total_event_count(cp).await);
-        assert!(matches!(page, Err(voom_core::VoomError::Database { .. })));
+        let error = page.unwrap_err();
+        assert!(matches!(error, voom_core::VoomError::Database { .. }));
+        assert!(!error.to_string().contains("bad-time"));
         let after: i64 = sqlx::query_scalar("SELECT count(*) FROM scan_requests")
             .fetch_one(cp.pool_for_test())
             .await
@@ -5403,6 +5404,48 @@ mod batch_publication {
             .unwrap();
         cp.release_lease(lease.id, json!({}), T0).await.unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_checks_legacy_acceptance_before_queueing() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let source = running_session(&f, 30).await.id;
+        accept_legacy_batch(
+            &f,
+            batch_of(
+                &f,
+                source,
+                0,
+                "legacy",
+                vec![seen("a.mkv", 'a', Some("film"))],
+            ),
+        )
+        .await;
+        cp.complete_scan_session(complete_input(&f, source, "legacy-done", Some(0), 1))
+            .await
+            .unwrap();
+        let revision = publish_inventory(&f, &["a", "b"], vec![]).await;
+        let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert_eq!(page[0].membership_session_id, Some(revision));
+        assert!(page[0].verified_at.is_none());
+        select_entry(&f, page[1].id).await;
+
+        // An unmarked batch did not set verified_at, but acceptance
+        // still recorded a timestamp, even before indexing.
+        sqlx::query("DROP TRIGGER scan_observation_batches_no_update")
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let damaged = sqlx::query(
+            "UPDATE scan_observation_batches SET accepted_at='bad-time' WHERE scan_session_id=?",
+        )
+        .bind(i64::try_from(source.0).unwrap())
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+        assert_eq!(damaged.rows_affected(), 1);
+        reject_bad_proof(&f).await;
     }
 
     #[tokio::test]

@@ -267,13 +267,15 @@ async fn validate_publication(
         if boundary.is_some_and(|start| (id, batch.sequence) >= start) {
             return Err(invalid_publication());
         }
+        timestamp_column(&source, "accepted_at").map_err(|_| invalid_publication())?;
         if let Some(proof) = &observed.evidence {
-            validate_evidence_metadata(proof)?;
+            validate_evidence_metadata(proof).map_err(|_| invalid_publication())?;
         }
         return Ok(());
     }
     let current = id == last.id && !missing;
-    let agrees = supports_discovery(&source, &observed, &session.scope, current, verified_at)?;
+    let agrees = supports_discovery(&source, &observed, &session.scope, current, verified_at)
+        .map_err(|_| invalid_publication())?;
     let publication = established_publication(&source, session, &observed)?;
     if publication == Some(false) && (selected || publisher.is_some())
         || current && publication == Some(true) && publisher.is_none()
