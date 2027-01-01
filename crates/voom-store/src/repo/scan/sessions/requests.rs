@@ -587,6 +587,123 @@ async fn check_prior_walks(
     Ok(())
 }
 
+// The only predecessor allowed by 0067 is attempt one. It has no
+// sighting, but its terminal outcome must have authorized the retry.
+pub(super) const FIRST_ATTEMPTS_SQL: &str = "SELECT s.*, p.*, g.digest,
+        a.ticket_id AS attempt_ticket, a.failed_by_routing,
+        t.id AS linked_ticket, l.ticket_id AS lease_ticket,
+        CASE WHEN s.owner_incarnation_id IS NULL OR c.node_id=s.owner_node_id
+             THEN 1 ELSE 0 END AS owner_incarnation_valid,
+        EXISTS(SELECT 1 FROM inventory_groups WHERE session_id=s.id) AS has_groups,
+        EXISTS(SELECT 1 FROM scan_observation_batches b WHERE b.scan_session_id=s.id)
+        OR EXISTS(SELECT 1 FROM scan_observations d WHERE d.scan_session_id=s.id)
+        OR EXISTS(SELECT 1 FROM file_locations f WHERE f.retired_by_scan_session_id=s.id)
+            AS has_effects,
+        mark.storage_root_id AS watermark_root
+    FROM json_each(?) k
+    CROSS JOIN scan_request_attempts a ON a.request_id=k.value AND a.attempt=1
+    CROSS JOIN scan_sessions s ON s.id=a.session_id
+    LEFT JOIN node_incarnations c ON c.incarnation_id=s.owner_incarnation_id
+    LEFT JOIN file_locations mark ON mark.id=s.location_high_watermark_id
+    LEFT JOIN verification_membership p ON p.session_id=s.id
+    LEFT JOIN verification_groups g ON g.inventory_session_id=p.inventory_session_id
+        AND g.primary_locator=p.primary_locator
+    LEFT JOIN tickets t ON t.id=p.ticket_id
+    LEFT JOIN leases l ON l.id=p.lease_id
+    ORDER BY k.key";
+
+async fn dispatch_rows(tx: &mut StoreTx<'_>, keys: &[i64]) -> Result<Vec<SqliteRow>, VoomError> {
+    let rows = sqlx::query(DISPATCH_SQL)
+        .bind(super::serialize_json(&keys, "prior verification tickets")?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(database)?;
+    // The left join always returns a row per key. A duplicate lease
+    // increases that count even when another ticket has no lease.
+    if rows.len() != keys.len() {
+        return Err(invalid());
+    }
+    Ok(rows)
+}
+
+struct PriorRetry<'a> {
+    request: ScanRequest,
+    session: &'a ScanSession,
+    pin: &'a super::VerificationPin,
+}
+
+async fn check_predecessors(
+    tx: &mut StoreTx<'_>,
+    retries: &[PriorRetry<'_>],
+) -> Result<(), VoomError> {
+    if retries.is_empty() {
+        return Ok(());
+    }
+    let ids = retries
+        .iter()
+        .map(|retry| i64_from_u64(retry.request.request_id.0, "prior request"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let attempts = sqlx::query(FIRST_ATTEMPTS_SQL)
+        .bind(super::serialize_json(&ids, "prior requests")?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(database)?;
+    if attempts.len() != retries.len() {
+        return Err(invalid());
+    }
+    let tickets = attempts
+        .iter()
+        .map(|row| i64_from_u64(checked_u64(row, "attempt_ticket")?, "first ticket"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let dispatches = dispatch_rows(tx, &tickets).await?;
+    for ((retry, row), dispatch) in retries.iter().zip(&attempts).zip(&dispatches) {
+        publication_value(validate_predecessor(retry, row, dispatch))?;
+    }
+    Ok(())
+}
+
+fn validate_predecessor(
+    retry: &PriorRetry<'_>,
+    row: &SqliteRow,
+    dispatch: &SqliteRow,
+) -> Result<(), VoomError> {
+    let first = super::row_to_mutation_session(row)?;
+    super::inventory::validate_direct_scope(row, &first)?;
+    let pin =
+        SqliteScanSessionRepo::decode_verification_pin(Some(row), &first)?.ok_or_else(invalid)?;
+    let ticket = row_to_ticket(dispatch)?;
+    if ScanRequestId(checked_u64(row, "request_id")?) != retry.request.request_id
+        || first.storage_root_id != retry.request.storage_root_id
+        || first.scope != retry.request.scope
+        || first.idle_timeout_seconds != retry.request.idle_timeout_seconds
+        || first.owner_node_id != retry.session.owner_node_id
+        || first.root_epoch != retry.session.root_epoch
+        || first.id <= retry.pin.inventory_session_id
+        || first.id >= retry.session.id
+        || first.observation_count != 0
+        || checked_u64(row, "has_effects")? != 0
+        || (first.location_high_watermark_id.is_some()
+            && StorageRootId(checked_u64(row, "watermark_root")?) != first.storage_root_id)
+        || pin.inventory_session_id != retry.pin.inventory_session_id
+        || pin.digest != retry.pin.digest
+        || ticket.id.0 == 0
+        || ticket.id != pin.ticket_id
+        || ticket.id != TicketId(checked_u64(row, "attempt_ticket")?)
+    {
+        return Err(invalid());
+    }
+    check_ticket(&ticket, &first)?;
+    // A first attempt can expire before dispatch. Match the ordinary
+    // request reader even when no lease was acquired.
+    let leases = if optional_u64_column(dispatch, "dispatch_lease")?.is_some() {
+        std::slice::from_ref(dispatch)
+    } else {
+        &[]
+    };
+    SqliteScanSessionRepo::check_scan_lease(leases, &ticket, pin.lease_id, false)?;
+    validate_outcome(&retry.request, &first, &ticket, row, false)
+}
+
 pub(super) async fn check_prior_dispatches(
     tx: &mut StoreTx<'_>,
     page: &[(ScanSession, super::VerificationPin)],
@@ -597,14 +714,8 @@ pub(super) async fn check_prior_dispatches(
         .iter()
         .map(|(_, pin)| i64_from_u64(pin.ticket_id.0, "prior verification ticket"))
         .collect::<Result<Vec<_>, _>>()?;
-    let rows = sqlx::query(DISPATCH_SQL)
-        .bind(super::serialize_json(&keys, "prior verification tickets")?)
-        .fetch_all(tx.raw_conn())
-        .await
-        .map_err(database)?;
-    if rows.len() != page.len() {
-        return Err(invalid());
-    }
+    let rows = dispatch_rows(tx, &keys).await?;
+    let mut retries = Vec::new();
     let mut waits = Vec::new();
     for (((session, pin), attempt), row) in page.iter().zip(&attempts).zip(&rows) {
         let binding =
@@ -626,6 +737,13 @@ pub(super) async fn check_prior_dispatches(
             // an empty first attempt can be retried, so a sighting is final.
             let number = checked_u32(attempt, "attempt")?;
             let total = checked_u32(attempt, "attempts")?;
+            if number == 2 {
+                retries.push(PriorRetry {
+                    request: request.clone(),
+                    session,
+                    pin,
+                });
+            }
             request.attempts = number.checked_sub(1).ok_or_else(invalid)?;
             publication_value(validate_outcome(
                 &request,
@@ -640,6 +758,7 @@ pub(super) async fn check_prior_dispatches(
             }
         }
     }
+    check_predecessors(tx, &retries).await?;
     check_prior_walks(tx, &waits).await
 }
 

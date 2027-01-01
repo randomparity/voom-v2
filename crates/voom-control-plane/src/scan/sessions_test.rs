@@ -5582,10 +5582,75 @@ mod batch_publication {
         assert_eq!(page[0].last_session_id, repeat);
         assert!(page[0].verified_at.is_some());
         select_entry(&f, page[1].id).await;
+        // The first ticket failed in routing. The same text from the
+        // owner is a refusal and cannot authorize this second attempt.
+        let parent = voom_core::ScanRequestId(u64::try_from(request).unwrap());
+        for (from, to) in [(1_i64, 0_i64), (0, 1)] {
+            let changed = sqlx::query(
+                "UPDATE scan_request_attempts SET failed_by_routing=?
+                 WHERE session_id=? AND attempt=1 AND failed_by_routing=?",
+            )
+            .bind(to)
+            .bind(i64::try_from(interrupted.0).unwrap())
+            .bind(from)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            if to == 0 {
+                assert!(matches!(
+                    cp.scan_request(parent).await,
+                    Err(voom_core::VoomError::Database { .. })
+                ));
+                reject_bad_proof(&f).await;
+            }
+        }
+        assert_eq!(cp.scan_request(parent).await.unwrap().attempts, 2);
+        assert!(
+            cp.inventory_page(f.root_id, None, 2).await.unwrap()[0]
+                .verified_at
+                .is_some()
+        );
         assert!(matches!(
             cp.request_inventory_verification(entry, 30).await.unwrap(),
             ScanRunOutcome::Queued(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn inventory_repeat_prior_retry_can_expire_before_dispatch() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        let entry = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let ScanRunOutcome::Requested(first) =
+            cp.request_inventory_verification(entry, 30).await.unwrap()
+        else {
+            panic!("expected immediate admission")
+        };
+        f.clock.advance(Duration::seconds(31));
+        cp.remote_recover(cp.clock().now()).await.unwrap();
+        let second = verify_keyed_group(&f).await;
+        let request = first.request_id.unwrap();
+        let history = cp.scan_request(request).await.unwrap();
+        assert_eq!(history.attempts, 2);
+        assert_eq!(history.scan_session_id, Some(second));
+        verify_keyed_group(&f).await;
+        let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(page[0].verified_at.is_some());
+        select_entry(&f, page[1].id).await;
+        // The missing lease is legitimate. The original pin is required
+        // even for an attempt that never reached its owner.
+        sqlx::query("DELETE FROM verification_membership WHERE session_id=?")
+            .bind(i64::try_from(first.scan_session_id.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert!(matches!(
+            cp.scan_request(request).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        reject_bad_proof(&f).await;
     }
 
     #[tokio::test]

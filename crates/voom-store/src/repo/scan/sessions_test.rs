@@ -2511,6 +2511,26 @@ async fn prior_assignments_probe_dispatch_by_ticket() {
 }
 
 #[tokio::test]
+async fn prior_assignments_seek_the_retry_predecessor_and_empty_ledger() {
+    let (pool, _tmp) = fresh_pool().await;
+    let first = super::requests::FIRST_ATTEMPTS_SQL;
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!("EXPLAIN QUERY PLAN {first}"))
+        .bind("[1,2]")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    for key in [
+        "request_id=? AND attempt=?",
+        "SEARCH s USING INTEGER PRIMARY KEY",
+        "SEARCH b USING",
+        "SEARCH d USING",
+        "file_locations_by_retired_scan_session",
+    ] {
+        assert!(plan.iter().any(|(_, _, _, s)| s.contains(key)), "{plan:#?}");
+    }
+}
+
+#[tokio::test]
 async fn prior_assignments_check_scoped_walk_and_retirement_indexes() {
     let (pool, _tmp) = fresh_pool().await;
     let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
