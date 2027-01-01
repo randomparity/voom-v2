@@ -536,10 +536,13 @@ An unchanged relist can retain an earlier hold. A changed sidecar group
 repeats the lookup. The first inventory can leave a legacy file unheld
 when its size agrees. Even a verification of another movie can show that
 a held file arrived too late or would have needed more moves than the
-catalog records. Impossible active holds stop listing and selection with
-a database error. Preserve the scan and location history along with the
-entry when investigating. Checks for missing acquisitions, unread paths,
-survivor protection and retirement history follow in #1473.
+catalog records. Listing and selection check each active entry separately.
+A contradiction in that entry's lookup or movement history returns a
+database error. These checks cannot establish whether one location could
+have served several entries at the same completion. Preserve the scan
+and location history along with the affected entries when investigating.
+Checks for missing acquisitions, unread paths, survivor protection and
+retirement history follow in #1473.
 Coverage and filters follow in #1464, scheduling in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug

@@ -117,6 +117,8 @@ const SELECT_ENTRY: &str =
     h.epoch AS held_epoch,h.retired_at AS held_retired,h.retired_by_scan_session_id AS held_retirement,
     hv.size_bytes AS held_size,
     live.id AS live_id,live.epoch AS live_epoch,lv.size_bytes AS live_size,
+    live.legacy_kind IS NULL AND live.legacy_locator IS NULL
+        AND live.retired_by_scan_session_id IS NULL AS live_complete,
     (SELECT d.scan_session_id FROM scan_observations d CROSS JOIN scan_sessions publisher ON publisher.id=d.scan_session_id
       WHERE d.provider_relative_locator=i.provider_relative_locator AND d.scan_session_id<=i.last_session_id
         AND publisher.storage_root_id=i.storage_root_id AND publisher.scope IN ('full','verify')
@@ -136,7 +138,9 @@ const SELECT_ENTRY: &str =
     o.evidence_json IS NOT NULL AS has_evidence,
     o.provider_relative_locator, o.size_bytes, o.modified_at, r.root_epoch AS current_epoch
     FROM inventory_entries i
-    LEFT JOIN file_locations h ON h.id=i.withheld_location_id AND h.address_state='rooted'
+    LEFT JOIN file_locations h ON h.id=i.withheld_location_id
+        AND h.address_state='rooted' AND h.provider_relative_locator IS NOT NULL
+        AND h.legacy_kind IS NULL AND h.legacy_locator IS NULL
     LEFT JOIN library_roots hr ON hr.id=h.storage_root_id
     LEFT JOIN file_versions hv ON hv.id=h.file_version_id
     LEFT JOIN file_locations live ON live.storage_root_id=i.storage_root_id
@@ -527,10 +531,16 @@ impl Lookup {
         held: Option<FileLocationId>,
     ) -> Result<Self, VoomError> {
         let live = match super::optional_file_location_id(row, "live_id")? {
-            Some(id) if checked_u64(row, "live_epoch")? == 0 => {
-                Some((id, required_version_size(row, "live_size")?))
+            Some(id) => {
+                // Filtering incomplete addresses out of the join would
+                // make damage indistinguishable from an empty lookup.
+                if checked_u64(row, "live_complete")? != 1 {
+                    return Err(invalid_publication());
+                }
+                let size = required_version_size(row, "live_size")?;
+                (checked_u64(row, "live_epoch")? == 0).then_some((id, size))
             }
-            _ => None,
+            None => None,
         };
         let mut acquire_before = None;
         let mut moves = 0;

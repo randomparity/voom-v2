@@ -6888,6 +6888,65 @@ mod batch_publication {
             .unwrap();
     }
 
+    async fn reject_incomplete_address(held: bool, damage: &'static str) {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let old = running_session(&f, 30).await.id;
+        cp.complete_scan_session(complete_input(&f, old, "before-inventory", None, 0))
+            .await
+            .unwrap();
+        // A higher location supplies every inventory and verification
+        // watermark. Only the lookup itself can check A's address.
+        let file = seed_rooted_location(cp, f.root_id, "a.mkv").await;
+        seed_rooted_location(cp, f.root_id, "higher.mkv").await;
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        if held {
+            publish_inventory(&f, &["a", "b"], vec![inventory_group("a")]).await;
+            // The new group held A before it moved. The original
+            // path no longer has a live row to supply the same check.
+            let away = create_root(cp, f.node_id, "away").await;
+            move_between_roots(&f, file, away).await;
+        }
+        let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        select_entry(&f, page[1].id).await;
+        let affected = with_check_constraints_disabled(cp.pool_for_test(), move |conn| {
+            Box::pin(async move {
+                sqlx::query(damage)
+                    .bind(i64::try_from(file).unwrap())
+                    .execute(conn)
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(affected.rows_affected(), 1);
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_validates_moved_held_addresses_below_the_watermark() {
+        for damage in [
+            "UPDATE file_locations SET legacy_kind='historical' WHERE id=?",
+            "UPDATE file_locations SET legacy_locator='legacy' WHERE id=?",
+        ] {
+            reject_incomplete_address(true, damage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_validates_unheld_live_addresses_below_the_watermark() {
+        // Equal size legitimately leaves A unheld. A malformed live row
+        // must still be diagnosed before considering that exception.
+        for damage in [
+            "UPDATE file_locations SET legacy_kind='historical' WHERE id=?",
+            "UPDATE file_locations SET legacy_locator='legacy',epoch=1 WHERE id=?",
+            "UPDATE file_locations SET retired_by_scan_session_id=(
+                SELECT min(id) FROM scan_sessions WHERE scope='full') WHERE id=?",
+        ] {
+            reject_incomplete_address(false, damage).await;
+        }
+    }
+
     #[tokio::test]
     async fn inventory_projection_exact_start_dates_return_before_undated_retirement() {
         for (returns, moves) in [(false, 0), (true, 2), (true, 1), (true, 0)] {
