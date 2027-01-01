@@ -35,13 +35,20 @@ The pair alone cannot certify the publication or authorize operations.
 
 ## Current entry
 
-Use one read snapshot per page or selection. Check the last session,
-locator and root. Reject a superseded pointer, definite omission or
+Use one read snapshot per page or selection. Before classification,
+require a current observation with matching locator, root, started
+session and accepted batch position. Apply this in every scope,
+including missing, stale and provisional cases. Check only the
+session supplying the sighting here. A different walk that has not
+yet observed the movie may still be an unstarted waiting key.
+Reuse the batch checks per referenced batch within each page.
+Reject a superseded pointer, definite omission or
 attributed retirement inconsistent with current presence. A full
 walk may leave a path unread. Derive expected membership from the
 latest successful inventory. Only a bound completion that saw the
 primary supplies a group. A newer unbound completion clears the earlier
-link. Check the sighting, group and link even for a singleton. Keep the latest attempt separate. A newer
+link. Check the sighting, group and link even for a singleton.
+Keep the latest attempt separate. A newer
 interrupted walk may prevent selection. Preserve unbound entries,
 missing state and legitimate stale epochs.
 
@@ -62,7 +69,10 @@ contradictions before business classification or a new request.
 
 Prove migration and paired writes, preserve unbound and stale entries,
 and reject corrupt current groups, assignments, owner and ticket
-links in listing and selection. Under contention check unchanged
+links in listing and selection. Reject unstarted and out-of-progress
+sightings, false presence after a full retirement and loss of a
+selected file key match or both publisher fields. Preserve valid
+provisional waiting. Under contention check unchanged
 requests and events on error. Require existing envelopes and isolated
 membership acceptance. No new CLI command or media read.
 
