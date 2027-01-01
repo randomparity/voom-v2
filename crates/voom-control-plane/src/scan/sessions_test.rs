@@ -5198,6 +5198,124 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_current_sighting_requires_a_started_full_source() {
+        let f = fixture().await;
+        find(&f, vec![seen("a.mkv", 'a', Some("film"))]).await;
+        // Even matching counters cannot make an unstarted walk a witness.
+        sqlx::query(
+            "UPDATE scan_sessions SET status='requested', owner_incarnation_id=NULL,
+             started_at=NULL, location_high_watermark_id=NULL",
+        )
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_current_sighting_requires_progress_even_during_a_full_walk() {
+        let f = fixture().await;
+        find(&f, vec![seen("a.mkv", 'a', Some("film"))]).await;
+        sqlx::query("UPDATE scan_sessions SET next_sequence=0,batch_count=0,observation_count=0")
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_current_sighting_cannot_come_from_a_completion_only_batch() {
+        let f = fixture().await;
+        find(&f, vec![seen("a.mkv", 'a', Some("film"))]).await;
+        sqlx::query("DROP TRIGGER scan_observation_batches_no_update")
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE scan_observation_batches SET published_at_acceptance=0")
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_current_sighting_checks_the_ordinal_before_inventory_completion() {
+        let f = fixture().await;
+        let (walk, _) = start_reinventory(&f).await;
+        f.cp.accept_scan_observation_batch(batch_of(
+            &f,
+            walk,
+            0,
+            "seen",
+            vec![seen("a.mkv", 'a', None)],
+        ))
+        .await
+        .unwrap();
+        sqlx::query("UPDATE scan_observations SET ordinal=7")
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_current_sighting_allows_a_different_unstarted_waiting_walk() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a"], vec![]).await;
+        let walk = f.cp.request_scan_session(f.root_id, 30).await.unwrap();
+        let id = f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        let ScanRunOutcome::Queued(wait) =
+            f.cp.request_inventory_verification(id, 30).await.unwrap()
+        else {
+            panic!("waiting for the requested full walk")
+        };
+        assert_eq!(wait.waiting_for_session_id, Some(walk.id));
+    }
+
+    #[tokio::test]
+    async fn inventory_current_sighting_respects_attributed_full_retirement() {
+        let f = fixture().await;
+        whole_scan(&f, vec![seen("a.mkv", 'a', Some("film"))]).await;
+        assert_eq!(
+            whole_scan(&f, vec![seen("b.mkv", 'b', Some("other"))]).await,
+            1
+        );
+        assert!(f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].missing);
+        sqlx::query(
+            "UPDATE inventory_entries SET missing=0 WHERE provider_relative_locator='a.mkv'",
+        )
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_current_sighting_checks_selected_position_key_and_publisher() {
+        for damage in [
+            "UPDATE scan_observations SET ordinal=7 WHERE scan_session_id=?",
+            "UPDATE scan_observations SET evidence_json=json_set(evidence_json,'$.file_key.ino',3)
+             WHERE scan_session_id=?",
+            "UPDATE inventory_entries SET verified_at=NULL,verified_session_id=NULL
+             WHERE last_session_id=?",
+        ] {
+            let f = fixture().await;
+            publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+            let selected = verify_keyed_group(&f).await;
+            let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            assert!(page[0].verified_at.is_some());
+            select_entry(&f, page[1].id).await;
+            let change = sqlx::query(damage)
+                .bind(i64::try_from(selected.0).unwrap())
+                .execute(f.cp.pool_for_test())
+                .await
+                .unwrap();
+            assert_eq!(change.rows_affected(), 1);
+            reject_bad_proof(&f).await;
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_current_selection_compares_the_verified_primary_before_queueing() {
         let f = fixture().await;
         publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;

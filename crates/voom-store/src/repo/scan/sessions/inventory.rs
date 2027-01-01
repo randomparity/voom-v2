@@ -110,7 +110,8 @@ pub(super) async fn finish_in_tx(
 }
 
 const SELECT_ENTRY: &str =
-    "SELECT i.id, i.storage_root_id, i.last_session_id, i.verified_at, i.missing, i.membership_session_id,
+    "SELECT i.id AS incoming_ordinal, i.storage_root_id AS entry_root,
+    i.last_session_id, i.verified_at, i.missing, i.membership_session_id,
     i.verified_session_id,i.withheld_location_id,
     (SELECT max(id) FROM scan_sessions WHERE storage_root_id=i.storage_root_id AND scope='inventory') AS latest_inventory,
     EXISTS(SELECT 1 FROM scan_observations later CROSS JOIN scan_sessions newer ON newer.id=later.scan_session_id
@@ -119,13 +120,13 @@ const SELECT_ENTRY: &str =
     EXISTS(SELECT 1 FROM file_locations retired
       WHERE retired.storage_root_id=i.storage_root_id AND retired.provider_relative_locator=i.provider_relative_locator
         AND retired.retired_by_scan_session_id>i.last_session_id) AS later_retirement,
-    source.id AS completed_inventory, source.scoped_lease_id, inventory_lease.id AS inventory_lease,
+    source.id AS completed_inventory, source.scoped_lease_id AS completed_lease,
+    inventory_lease.id AS inventory_lease,
     primary_file.scan_session_id AS expected_revision, g.session_id AS grouped_revision,
     v.inventory_session_id AS verified_revision,
-    l.id AS verification_lease, s.scope, s.target_locator,
-    o.provider_relative_locator, o.size_bytes, o.modified_at, s.storage_root_id AS observed_root,
-    s.root_epoch AS observed_epoch, r.root_epoch AS current_epoch
-    FROM inventory_entries i LEFT JOIN scan_sessions s ON s.id = i.last_session_id
+    l.id AS verification_lease, o.scan_session_id, o.batch_sequence, o.ordinal,
+    o.provider_relative_locator, o.size_bytes, o.modified_at, r.root_epoch AS current_epoch
+    FROM inventory_entries i
     LEFT JOIN library_roots r ON r.id = i.storage_root_id
     LEFT JOIN scan_sessions source ON source.id=(
         SELECT max(id) FROM scan_sessions WHERE storage_root_id=i.storage_root_id
@@ -178,24 +179,23 @@ async fn check_current_verification(
     session: &ScanSession,
     group: &voom_core::InventoryGroup,
     verified_at: Option<OffsetDateTime>,
+    source: &sqlx::sqlite::SqliteRow,
 ) -> Result<(), VoomError> {
-    let sql = proof_sql(
-        "SELECT d.*, d.scan_session_id AS incoming_ordinal,
+    let row = sqlx::query(
+        "SELECT d.*,
             json_type(d.evidence_json) IS NOT 'object' OR EXISTS (
                 SELECT 1 FROM json_each(d.evidence_json,'$.sidecars') s WHERE s.type <> 'object'
             ) AS invalid_proof_shape
          FROM scan_observations d WHERE d.scan_session_id=? AND d.provider_relative_locator=?",
-    );
-    let row = sqlx::query(&sql)
-        .bind(i64_from_u64(session.id.0, "current verification")?)
-        .bind(group.primary.provider_relative_locator.as_str())
-        .fetch_one(tx.raw_conn())
-        .await
-        .map_err(|e| VoomError::database_context("current verification", e))?;
-    validate_prior_batch(&row, session)?;
+    )
+    .bind(i64_from_u64(session.id.0, "current verification")?)
+    .bind(group.primary.provider_relative_locator.as_str())
+    .fetch_one(tx.raw_conn())
+    .await
+    .map_err(|e| VoomError::database_context("current verification", e))?;
     let observed = super::decode_observation_row(&row)
         .map_err(|_| VoomError::database("invalid current verification"))?;
-    if !supports_discovery(&row, &observed, &session.scope, true, verified_at)?
+    if !supports_discovery(source, &observed, &session.scope, true, verified_at)?
         || checked_u64(&row, "invalid_proof_shape")? != 0
         || !super::membership::matches_inventory(&observed, group)
     {
@@ -214,6 +214,7 @@ async fn check_current_group(
     id: ScanSessionId,
     locator: &ProviderRelativeLocator,
     verified_at: Option<OffsetDateTime>,
+    source: &sqlx::sqlite::SqliteRow,
 ) -> Result<(), VoomError> {
     let pinned;
     let inventory = if id == last.id {
@@ -234,7 +235,7 @@ async fn check_current_group(
     let digest = super::group_digest(id, &group)?;
     super::membership::already_assigned(tx, id, locator, &digest).await?;
     if id != last.id {
-        check_current_verification(tx, last, &group, verified_at).await?;
+        check_current_verification(tx, last, &group, verified_at, source).await?;
     }
     Ok(())
 }
@@ -243,14 +244,24 @@ async fn entry(
     tx: &mut StoreTx<'_>,
     row: &sqlx::sqlite::SqliteRow,
 ) -> Result<InventoryEntry, VoomError> {
-    let root = StorageRootId(checked_u64(row, "storage_root_id")?);
-    if root.0 != checked_u64(row, "observed_root")? {
+    // A pending walk can be a waiting key, but only a started session
+    // with an accepted batch can supply the current sighting.
+    let last = super::row_to_mutation_session(row)?;
+    let root = StorageRootId(checked_u64(row, "entry_root")?);
+    let last_session_id = ScanSessionId(checked_u64(row, "last_session_id")?);
+    if last.storage_root_id != root
+        || last.id != last_session_id
+        || !super::has_start_bindings(&last)
+    {
+        return Err(VoomError::database("invalid inventory observation source"));
+    }
+    validate_prior_batch(row, &last)?;
+    if !super::published_at_acceptance(row)? {
         return Err(VoomError::database(
-            "inventory observation belongs to another root",
+            "inventory batch was not indexed at acceptance",
         ));
     }
     let (missing, verified_at) = entry_state(row)?;
-    let last_session_id = ScanSessionId(checked_u64(row, "last_session_id")?);
     let completed = super::optional_scan_session_id(row, "completed_inventory")?;
     // Inventory completion proves absence. A full walk may leave a path
     // unread, so require an attributed retirement to infer absence there.
@@ -263,7 +274,6 @@ async fn entry(
             "inventory sighting contradicts later history",
         ));
     }
-    let last = evidence_session(tx, last_session_id).await?;
     super::requests::check_evidence_binding(tx, &last).await?;
     held_location(row, verified_at)?;
     let publisher = super::optional_scan_session_id(row, "verified_session_id")?;
@@ -278,8 +288,7 @@ async fn entry(
     {
         return Err(VoomError::database("invalid inventory publisher reference"));
     }
-    let epoch = checked_u64(row, "observed_epoch")?;
-    let stale = epoch != checked_u64(row, "current_epoch")?;
+    let stale = last.root_epoch != checked_u64(row, "current_epoch")?;
     let revision = super::optional_scan_session_id(row, "membership_session_id")?;
     let latest = super::optional_scan_session_id(row, "latest_inventory")?;
     let locator = ProviderRelativeLocator::parse_database(
@@ -293,7 +302,7 @@ async fn entry(
     if revision != grouped
         || grouped != expected
         || revision.is_some_and(|id| id > last_session_id)
-        || super::optional_u64_column(row, "scoped_lease_id")?
+        || super::optional_u64_column(row, "completed_lease")?
             != super::optional_u64_column(row, "inventory_lease")?
     {
         return Err(VoomError::database("invalid inventory revision reference"));
@@ -302,10 +311,10 @@ async fn entry(
     // followed a full sighting, so it cannot vouch for an earlier group.
     let verified = super::optional_scan_session_id(row, "verified_revision")?;
     let lease = super::optional_u64_column(row, "verification_lease")?;
-    let source = match (decode_scope(row)?, verified) {
+    let source = match (&last.scope, verified) {
         (ScanScope::Inventory, None) => Some(last_session_id),
         (ScanScope::Full, None) => None,
-        (ScanScope::Verify(target), pin) if target == locator => {
+        (ScanScope::Verify(target), pin) if target == &locator => {
             if pin.is_some() != lease.is_some()
                 || pin.is_some_and(|id| id >= last_session_id)
                 || pin.zip(revision).is_some_and(|(a, b)| a != b)
@@ -321,12 +330,12 @@ async fn entry(
     let membership_session_id =
         revision.filter(|id| !stale && !missing && Some(*id) == latest && Some(*id) == source);
     if let Some(id) = membership_session_id {
-        check_current_group(tx, &last, id, &locator, verified_at).await?;
+        check_current_group(tx, &last, id, &locator, verified_at, row).await?;
     }
     let verified_at = verified_at.map(iso8601).transpose()?;
     Ok(InventoryEntry {
         membership_session_id,
-        id: InventoryEntryId(checked_u64(row, "id")?),
+        id: InventoryEntryId(checked_u64(row, "incoming_ordinal")?),
         storage_root_id: root,
         provider_relative_locator: locator,
         size_bytes: checked_u64(row, "size_bytes")?,
@@ -5052,18 +5061,19 @@ impl SqliteScanSessionRepo {
     ) -> Result<Vec<InventoryEntry>, VoomError> {
         let mut tx =
             super::begin_read_only(&super::StorePool::wrap(&self.pool), "list inventory").await?;
-        let rows = sqlx::query(&format!(
+        let sql = proof_sql(&format!(
             "{SELECT_ENTRY} WHERE i.storage_root_id = ? AND i.id > ? ORDER BY i.id LIMIT ?"
-        ))
-        .bind(i64_from_u64(root.0, "inventory root")?)
-        .bind(i64_from_u64(
-            after.map_or(0, |id| id.0),
-            "inventory cursor",
-        )?)
-        .bind(i64::from(limit))
-        .fetch_all(tx.raw_conn())
-        .await
-        .map_err(|e| VoomError::database_context("list inventory", e))?;
+        ));
+        let rows = sqlx::query(&sql)
+            .bind(i64_from_u64(root.0, "inventory root")?)
+            .bind(i64_from_u64(
+                after.map_or(0, |id| id.0),
+                "inventory cursor",
+            )?)
+            .bind(i64::from(limit))
+            .fetch_all(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("list inventory", e))?;
         let mut entries = Vec::with_capacity(rows.len());
         for row in &rows {
             entries.push(entry(&mut tx, row).await?);
@@ -5085,7 +5095,8 @@ impl SqliteScanSessionRepo {
                 "inventory entry {id} not found. Run scan --root <id> --inventory-only and inventory list --root <id>"
             ))
         };
-        let row = sqlx::query(&format!("{SELECT_ENTRY} WHERE i.id = ?"))
+        let sql = proof_sql(&format!("{SELECT_ENTRY} WHERE i.id = ?"));
+        let row = sqlx::query(&sql)
             .bind(i64::try_from(id.0).map_err(|_| not_found())?)
             .fetch_optional(tx.raw_conn())
             .await
