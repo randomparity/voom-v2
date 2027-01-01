@@ -17,15 +17,7 @@ impl SqliteScanSessionRepo {
         tx: &mut StoreTx<'_>,
         session: &ScanSession,
     ) -> Result<Option<LeaseId>, VoomError> {
-        let binding = sqlx::query(
-            "SELECT s.scoped_lease_id, l.id AS lease_id FROM scan_sessions s
-             LEFT JOIN leases l ON l.id=s.scoped_lease_id WHERE s.id=?",
-        )
-        .bind(i64_from_u64(session.id.0, "inventory session")?)
-        .fetch_one(tx.raw_conn())
-        .await
-        .map_err(|e| VoomError::database_context("inventory binding", e))?;
-        binding_id(&binding, &session.scope)
+        inventory_binding(tx, session).await
     }
 
     /// Bind once, in the transaction that starts the authorized inventory.
@@ -82,6 +74,21 @@ impl SqliteScanSessionRepo {
             .await
             .map_err(|e| VoomError::database_context("commit inventory group page", e))
     }
+}
+
+async fn inventory_binding(
+    tx: &mut StoreTx<'_>,
+    session: &ScanSession,
+) -> Result<Option<LeaseId>, VoomError> {
+    let binding = sqlx::query(
+        "SELECT s.scoped_lease_id, l.id AS lease_id FROM scan_sessions s
+             LEFT JOIN leases l ON l.id=s.scoped_lease_id WHERE s.id=?",
+    )
+    .bind(i64_from_u64(session.id.0, "inventory session")?)
+    .fetch_one(tx.raw_conn())
+    .await
+    .map_err(|e| VoomError::database_context("inventory binding", e))?;
+    binding_id(&binding, &session.scope)
 }
 
 fn binding_id(
@@ -696,6 +703,34 @@ pub fn group_digest(
     Ok(*blake3::hash(&encoded).as_bytes())
 }
 
+/// Original revision shared by linked request attempts and retained proof.
+/// The lease may have finished. Its binding must still exist.
+pub(super) struct HistoricalRevision {
+    pub(super) source: ScanSession,
+    pub(super) group: InventoryGroup,
+    pub(super) digest: [u8; 32],
+}
+
+impl HistoricalRevision {
+    pub(super) async fn read_in_tx(
+        tx: &mut StoreTx<'_>,
+        source: ScanSession,
+        path: &ProviderRelativeLocator,
+    ) -> Result<Option<Self>, VoomError> {
+        if inventory_binding(tx, &source).await?.is_none() {
+            return Ok(None);
+        }
+        super::requests::check_evidence_binding(tx, &source).await?;
+        let group = historical_group_in_tx(tx, &source, path).await?;
+        let digest = group_digest(source.id, &group)?;
+        Ok(Some(Self {
+            source,
+            group,
+            digest,
+        }))
+    }
+}
+
 // Historical reads check the selected sighting on its original revision.
 // A newer inventory can change current eligibility without changing this group.
 pub(super) async fn historical_group_in_tx(
@@ -852,19 +887,37 @@ impl SqliteScanSessionRepo {
         Ok(())
     }
 
-    /// Read historical linkage independently of eligibility and lease liveness.
+    /// Check eligibility at admission, independent of later walks or lease liveness.
+    /// Even a failed inventory displaces the prior revision. A full walk
+    /// only disqualifies this path on a sighting or attributed retirement.
+    /// Repeated verification can reuse the same pinned group.
     pub async fn verification_pin_in_tx(
         tx: &mut StoreTx<'_>,
         session: &ScanSession,
     ) -> Result<Option<VerificationPin>, VoomError> {
         let row = sqlx::query(
-            "SELECT p.*, g.digest, t.id AS linked_ticket, l.ticket_id AS lease_ticket
+            "SELECT p.*, g.digest, t.id AS linked_ticket, l.ticket_id AS lease_ticket,
+                (SELECT max(id) FROM scan_sessions
+                 WHERE storage_root_id=?2 AND scope='inventory' AND id<p.session_id) AS latest_inventory,
+                EXISTS(SELECT 1 FROM scan_observations o
+                    CROSS JOIN scan_sessions s ON s.id=o.scan_session_id
+                    LEFT JOIN verification_membership prior ON prior.session_id=s.id
+                    WHERE o.provider_relative_locator=p.primary_locator
+                      AND o.scan_session_id>p.inventory_session_id AND o.scan_session_id<p.session_id
+                      AND s.storage_root_id=?2 AND (s.scope='full' OR
+                        (s.scope='verify' AND prior.inventory_session_id IS NOT p.inventory_session_id))
+                ) AS displaced,
+                EXISTS(SELECT 1 FROM file_locations f
+                    WHERE f.storage_root_id=?2 AND f.provider_relative_locator=p.primary_locator
+                      AND f.retired_by_scan_session_id>p.inventory_session_id
+                      AND f.retired_by_scan_session_id<p.session_id) AS retired
             FROM verification_membership p LEFT JOIN verification_groups g
               ON g.inventory_session_id=p.inventory_session_id AND g.primary_locator=p.primary_locator
             LEFT JOIN tickets t ON t.id=p.ticket_id
-            LEFT JOIN leases l ON l.id=p.lease_id WHERE p.session_id=?",
+            LEFT JOIN leases l ON l.id=p.lease_id WHERE p.session_id=?1",
         )
         .bind(i64_from_u64(session.id.0, "verification session")?)
+        .bind(i64_from_u64(session.storage_root_id.0, "verification root")?)
         .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("read verification pin", e))?;
@@ -891,8 +944,17 @@ impl SqliteScanSessionRepo {
                 "invalid verification ticket or lease link",
             ));
         }
+        let inventory_session_id = ScanSessionId(checked_u64(&row, "inventory_session_id")?);
+        if optional_scan_session_id(&row, "latest_inventory")? != Some(inventory_session_id)
+            || checked_u64(&row, "displaced")? != 0
+            || checked_u64(&row, "retired")? != 0
+        {
+            return Err(VoomError::database(
+                "superseded verification revision at admission",
+            ));
+        }
         Ok(Some(VerificationPin {
-            inventory_session_id: ScanSessionId(checked_u64(&row, "inventory_session_id")?),
+            inventory_session_id,
             ticket_id,
             lease_id,
             digest: digest

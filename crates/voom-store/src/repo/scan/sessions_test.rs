@@ -3111,6 +3111,7 @@ thread_local! {
     pub(super) static INDEX_TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static INDEX_DEFERRALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OMISSION_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static HOLD_PAGES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     static SIDECAR_PAGES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     pub(super) static ASSIGNMENT_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
@@ -6635,6 +6636,175 @@ mod inventory {
              WHERE provider_relative_locator='film.mkv'",
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_rejects_a_completion_only_batch_after_indexing() {
+        let (pool, db) = fresh_pool().await;
+        remove_batch_update_guard(&pool).await;
+        let mut w = Walks::from_database(pool, db).await;
+        w.legacy(film(1), false).await;
+        w.legacy(full(1), true).await;
+        w.legacy(film(1), false).await;
+        sqlx::raw_sql(
+            "UPDATE scan_observation_batches SET published_at_acceptance=0 WHERE scan_session_id=2;
+             UPDATE inventory_entries SET verified_at=NULL, verified_session_id=NULL",
+        )
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        w.tx.commit().await.unwrap();
+        assert!(matches!(
+            w.repo.inventory_page(w.root, None, 1).await,
+            Err(VoomError::Database { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_requires_protection_for_a_surviving_held_location() {
+        let mut w = Walks::new().await;
+        w.selected().await;
+        w.skip_film().await;
+        w.legacy(film(1), false).await;
+        // A matching hold needs an omission, but without another primary
+        // or explicit protection it would have retired this location.
+        sqlx::query("UPDATE inventory_entries SET withheld_location_id=?,verified_at=NULL,verified_session_id=NULL")
+            .bind(w.location).execute(w.tx.raw_conn()).await.unwrap();
+        w.tx.commit().await.unwrap();
+        assert!(matches!(
+            w.repo.inventory_page(w.root, None, 1).await,
+            Err(VoomError::Database { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_accepts_an_omission_before_arrival_or_after_a_move() {
+        for moved in [true, false] {
+            let mut w = Walks::new().await;
+            w.selected().await;
+            if moved {
+                w.move_film("other.mkv").await;
+            } else {
+                w.retire(w.location).await;
+            }
+            let gap = w.start(ScanScope::Full).await;
+            if moved {
+                w.record(gap, vec![observation("other.mkv")], false)
+                    .await
+                    .unwrap();
+            }
+            w.finish(gap).await;
+            if moved {
+                w.move_film("film.mkv").await;
+            } else {
+                w.alias("film.mkv").await;
+            }
+            w.legacy(film(1), false).await;
+            w.tx.commit().await.unwrap();
+            let page = w.repo.inventory_page(w.root, None, 1).await.unwrap();
+            assert!(!page[0].missing && page[0].verified_at.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_shares_paged_protection_for_matching_holds() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let limit = usize::try_from(super::super::COMPLETION_LEDGER_PAGE_SIZE).unwrap();
+        w.tx.commit().await.unwrap();
+        let primary = seed_rooted_location(&pool, w.root, "primary.mkv").await;
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        w.add_bundle(Some(primary)).await;
+        let mut listings = vec![film(1)];
+        for n in 0..limit {
+            let name = format!("alias-{n}.mkv");
+            w.alias(&name).await;
+            listings.push(observation(&name));
+        }
+        // Two independently verified aliases need a viable primary. The
+        // third uses explicit sidecar evidence from the same full walk.
+        for listing in &listings[..3] {
+            let mut proof = listing.clone();
+            proof.evidence = full(1).evidence;
+            let verify = w
+                .start(ScanScope::Verify(proof.provider_relative_locator.clone()))
+                .await;
+            w.record(verify, vec![proof], true).await.unwrap();
+            w.finish(verify).await;
+        }
+        let gap = w.start(ScanScope::Full).await;
+        w.record(
+            gap,
+            vec![
+                observation("primary.mkv"),
+                with_sidecars("other.mkv", &["alias-1.mkv".to_owned()]),
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+        w.finish(gap).await;
+        let current = w.start(ScanScope::Inventory).await;
+        // Force the other active holds by changing the size.
+        for item in &mut listings[3..] {
+            item.size_bytes = 2;
+        }
+        w.record(current, listings, false).await.unwrap();
+        w.finish(current).await;
+        w.tx.commit().await.unwrap();
+        SIDECAR_PAGES.set((0, 0));
+        HOLD_PAGES.set((0, 0));
+        let page = w.repo.inventory_page(w.root, None, 3).await.unwrap();
+        assert!(page.iter().all(|e| !e.missing && e.verified_at.is_none()));
+        assert_eq!(
+            SIDECAR_PAGES.get(),
+            (1, 1),
+            "read matched payload once per page"
+        );
+        assert_eq!(
+            HOLD_PAGES.get(),
+            (limit + 1, limit),
+            "one bounded primary index build"
+        );
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_preserves_pre_index_full_sightings() {
+        for marked in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            remove_batch_update_guard(&pool).await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let first = w.start(ScanScope::Full).await;
+            // Both acceptance formats predate the first indexed sighting.
+            w.repo
+                .accepted_batch_in_tx(&mut w.tx, batch(first, 0, 'a', vec![full(1)]))
+                .await
+                .unwrap();
+            w.finish(first).await;
+            if !marked {
+                sqlx::query("UPDATE scan_observation_batches SET published_at_acceptance=0")
+                    .execute(w.tx.raw_conn())
+                    .await
+                    .unwrap();
+            }
+            w.legacy(film(1), false).await;
+            let id: i64 = sqlx::query_scalar("SELECT id FROM inventory_entries")
+                .fetch_one(w.tx.raw_conn())
+                .await
+                .unwrap();
+            let (entry, rev) = SqliteScanSessionRepo::inventory_selection_in_tx(
+                &mut w.tx,
+                voom_core::InventoryEntryId(u64::try_from(id).unwrap()),
+            )
+            .await
+            .unwrap();
+            assert_eq!((entry.verified_at, rev), (None, None));
+            w.tx.commit().await.unwrap();
+            let page = w.repo.inventory_page(w.root, None, 1).await.unwrap();
+            assert_eq!(page[0].verified_at, None);
+        }
     }
 
     #[tokio::test]
