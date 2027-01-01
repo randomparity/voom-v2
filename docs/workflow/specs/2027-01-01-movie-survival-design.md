@@ -59,6 +59,8 @@ Check the actual root and locator of a held file even after a rename or
 transfer, including destinations with no inventory row. Require a unique
 retiree there for the attributed successful full scan, matching time,
 count and watermark, with no observation or named sidecar protection.
+Even a moved retiree cannot share its destination at retirement with an
+immobile live or later retired file already allocated at that start.
 Keep foreign starts separate from the local ordering. Do not infer a
 retirement scan from an undated legacy end.
 
