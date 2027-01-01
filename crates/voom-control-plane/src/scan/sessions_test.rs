@@ -6845,6 +6845,57 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_gap_another_verification_can_witness_a_retired_primary() {
+        for witnessed in [false, true] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            seed_rooted_location(cp, f.root_id, "a.mkv").await;
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            publish_inventory(&f, &["a", "b"], vec![inventory_group("a")]).await;
+            let b = cp.inventory_page(f.root_id, None, 2).await.unwrap()[1].id;
+            if witnessed {
+                let (id, lease) = select_entry(&f, b).await;
+                cp.fail_scan_session(fail_input(&f, id, "other"))
+                    .await
+                    .unwrap();
+                cp.release_lease(lease.id, json!({}), cp.clock().now())
+                    .await
+                    .unwrap();
+            }
+            sqlx::query(
+                "UPDATE file_locations SET retired_at=observed_at, epoch=epoch+1
+                 WHERE provider_relative_locator='a.mkv'",
+            )
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+            publish_inventory(&f, &["a", "b"], vec![inventory_group("a")]).await;
+            let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            select_entry(&f, b).await;
+            let changed = sqlx::query(
+                "UPDATE inventory_entries SET withheld_location_id=NULL
+                 WHERE provider_relative_locator='a.mkv' AND withheld_location_id IS NOT NULL",
+            )
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            if witnessed {
+                // B's start proves A remained live through the changed group.
+                reject_bad_proof(&f).await;
+            } else {
+                // Without B's start the retirement could predate the lookup.
+                cp.inventory_page(f.root_id, None, 2).await.unwrap();
+                cp.request_inventory_verification(page[0].id, 30)
+                    .await
+                    .unwrap();
+                let (_, state, _) = request_state(&f, page[0].id).await;
+                assert_eq!(state, "waiting");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_gap_changed_group_requires_the_surviving_primary() {
         for selected in [true, false] {
             let f = fixture().await;

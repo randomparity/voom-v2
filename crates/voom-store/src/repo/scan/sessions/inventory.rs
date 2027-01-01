@@ -771,9 +771,12 @@ impl PublicationPage {
     // An unattributed retirement can erase the only evidence of an
     // occupant except for a later start on its ID. Gather these before
     // testing earlier lookups, including those on another walk page.
+    // Verification starts witness locations too. Seek by session ID
+    // like Starts::load since the walk index excludes verification.
     async fn read_witnesses(
+        &mut self,
         tx: &mut StoreTx<'_>,
-        root: i64,
+        last: &ScanSession,
         path: &str,
         mut after: i64,
         latest: i64,
@@ -782,26 +785,29 @@ impl PublicationPage {
         while after < latest {
             let rows = sqlx::query(
                 "SELECT s.id AS scan,w.id,v.size_bytes
-                 FROM scan_sessions s CROSS JOIN file_locations w ON w.id=s.location_high_watermark_id
+                 FROM scan_sessions s NOT INDEXED CROSS JOIN file_locations w ON w.id=s.location_high_watermark_id
                  LEFT JOIN file_versions v ON v.id=w.file_version_id
-                 WHERE s.storage_root_id=? AND s.scope IN ('inventory','full')
+                 WHERE s.storage_root_id=?
                    AND s.id>? AND s.id<=? AND w.retired_at IS NOT NULL AND w.epoch=1
                    AND w.provider_relative_locator=? AND w.retired_by_scan_session_id IS NULL
                  ORDER BY s.id LIMIT 32",
             )
-            .bind(root)
+            .bind(i64_from_u64(last.storage_root_id.0, "inventory witness root")?)
             .bind(after)
             .bind(latest)
             .bind(path)
             .fetch_all(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("inventory retired witnesses", e))?;
+            let mut ids = Vec::with_capacity(rows.len());
             for row in &rows {
                 let scan = ScanSessionId(checked_u64(row, "scan")?);
+                ids.push(scan);
                 after = i64_from_u64(scan.0, "inventory witness")?;
                 let file = FileLocationId(checked_u64(row, "id")?);
                 witnesses.insert(scan, (file, required_version_size(row, "size_bytes")?));
             }
+            self.walks(tx, last, &ids).await?;
             if rows.len() < 32 {
                 break;
             }
@@ -837,7 +843,7 @@ impl PublicationPage {
             .await
             .map_err(|e| VoomError::database_context("first inventory sighting", e))?
         };
-        let witnesses = Self::read_witnesses(tx, root, &path, first, latest).await?;
+        let witnesses = self.read_witnesses(tx, last, &path, first, latest).await?;
         let mut state = Inheritance::new(direct);
         let sql = proof_sql(INHERITANCE_WALKS);
         loop {
