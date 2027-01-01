@@ -6946,6 +6946,48 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_projection_lower_start_dates_an_unattributed_retirement() {
+        for changed in [false, true] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            let file = seed_rooted_location(cp, f.root_id, "a.mkv").await;
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            let group = inventory_group("a");
+            publish_inventory(&f, &["a", "b"], vec![group.clone()]).await;
+            // The root had A at the first start and is now empty. Its
+            // only epoch change was retirement, so A could not have moved.
+            sqlx::query("UPDATE file_locations SET retired_at=observed_at, epoch=1 WHERE id=?")
+                .bind(i64::try_from(file).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            let groups = if changed { vec![] } else { vec![group] };
+            publish_inventory(&f, &["a", "b"], groups).await;
+            let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            select_entry(&f, page[1].id).await;
+            if changed {
+                // The changed group repeated the lookup after retirement.
+                let damage = sqlx::query(
+                    "UPDATE inventory_entries SET withheld_location_id=?
+                     WHERE provider_relative_locator='a.mkv' AND withheld_location_id IS NULL",
+                )
+                .bind(i64::try_from(file).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+                assert_eq!(damage.rows_affected(), 1);
+                reject_bad_proof(&f).await;
+            } else {
+                // An unchanged relist can retain the earlier acquisition.
+                cp.request_inventory_verification(page[0].id, 30)
+                    .await
+                    .unwrap();
+                assert_eq!(request_state(&f, page[0].id).await.1, "waiting");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_gap_changed_group_requires_the_surviving_primary() {
         for selected in [true, false] {
             let f = fixture().await;

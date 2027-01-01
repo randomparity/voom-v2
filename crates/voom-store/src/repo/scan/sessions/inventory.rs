@@ -545,6 +545,7 @@ struct Lookup {
     held: Option<FileLocationId>,
     held_size: Option<u64>,
     retirement: Option<ScanSessionId>,
+    undated_immobile: bool,
 }
 
 impl Lookup {
@@ -560,6 +561,7 @@ impl Lookup {
             _ => None,
         };
         let mut retirement = None;
+        let mut undated_immobile = false;
         let mut held_size = None;
         if held.is_some() {
             let root =
@@ -570,12 +572,12 @@ impl Lookup {
             let retired = optional_timestamp_column(row, "held_retired")?.is_some();
             let moved = !here || path != string_column(row, "provider_relative_locator")?;
             let end = super::optional_scan_session_id(row, "held_retirement")?;
-            if checked_u64(row, "held_epoch")? < u64::from(retired) + u64::from(moved)
-                || end.is_some() && !retired
-            {
+            let epoch = checked_u64(row, "held_epoch")?;
+            if epoch < u64::from(retired) + u64::from(moved) || end.is_some() && !retired {
                 return Err(invalid_publication());
             }
             retirement = end.filter(|_| here);
+            undated_immobile = retired && end.is_none() && epoch == 1;
             held_size = Some(required_version_size(row, "held_size")?);
         }
         Ok(Self {
@@ -583,6 +585,7 @@ impl Lookup {
             held,
             held_size,
             retirement,
+            undated_immobile,
         })
     }
 
@@ -660,7 +663,7 @@ impl<'a> Inheritance<'a> {
     fn walk_start<'b>(
         &mut self,
         row: &sqlx::sqlite::SqliteRow,
-        lookup: &Lookup,
+        lookup: &mut Lookup,
         starts: impl Iterator<Item = (&'b ScanSessionId, &'b Start)>,
         witnesses: Option<&BTreeMap<ScanSessionId, (FileLocationId, u64)>>,
     ) -> Result<Option<(FileLocationId, u64)>, VoomError> {
@@ -687,7 +690,7 @@ impl<'a> Inheritance<'a> {
     // can exclude an earlier hold even without a subsequent sighting.
     fn starts<'b>(
         &mut self,
-        lookup: &Lookup,
+        lookup: &mut Lookup,
         retiree: Option<(FileLocationId, u64)>,
         starts: impl Iterator<Item = (&'b ScanSessionId, &'b Start)>,
         witnesses: Option<&BTreeMap<ScanSessionId, (FileLocationId, u64)>>,
@@ -696,6 +699,12 @@ impl<'a> Inheritance<'a> {
         let mut occupant = None;
         for (&id, start) in starts {
             self.high = self.high.max(start.mark);
+            // An allocated file that never moved but vanished from the
+            // live maximum retired by this start. Only new acquisitions
+            // are excluded, even when no scan recorded the retirement.
+            if lookup.undated_immobile && lookup.held <= self.high && lookup.held > start.mark {
+                lookup.retirement.get_or_insert(id);
+            }
             let witness = witnesses.and_then(|files| {
                 files
                     .range((Excluded(id), Unbounded))
@@ -1131,7 +1140,7 @@ impl PublicationPage {
         tx: &mut StoreTx<'_>,
         row: &sqlx::sqlite::SqliteRow,
         last: &ScanSession,
-        lookup: Lookup,
+        mut lookup: Lookup,
         direct: Option<DirectSource<'_>>,
     ) -> Result<(), VoomError> {
         use std::ops::Bound::{Excluded, Included};
@@ -1174,7 +1183,7 @@ impl PublicationPage {
                     .clone();
                 let occupant = state.walk_start(
                     row,
-                    &lookup,
+                    &mut lookup,
                     self.chronology.local.range((Excluded(after), Included(id))),
                     self.witnesses.get(&path),
                 )?;
@@ -1224,7 +1233,7 @@ impl PublicationPage {
             }
         }
         state.starts(
-            &lookup,
+            &mut lookup,
             None,
             self.chronology
                 .local
