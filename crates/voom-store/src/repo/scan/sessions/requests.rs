@@ -516,6 +516,12 @@ pub(super) async fn check_evidence_binding(
         return Err(invalid());
     }
     let lease = optional_u64_column(&row, "scoped_lease_id")?.map(LeaseId);
+    if session.scope == ScanScope::Inventory
+        && lease.is_none()
+        && checked_u64(&row, "has_groups")? != 0
+    {
+        return Err(VoomError::database("unbound inventory has groups"));
+    }
     let (attempt, revision) = if let Some(id) = id {
         let request = decode_request(&row)?;
         let attempts = checked_u32(&row, "attempts")?;

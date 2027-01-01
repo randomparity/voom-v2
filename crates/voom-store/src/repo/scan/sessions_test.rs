@@ -6639,6 +6639,55 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_projection_checks_unbound_sightings_without_a_publisher() {
+        for grouping in [true, false] {
+            let mut w = Walks::new().await;
+            let walk = w.start(ScanScope::Inventory).await;
+            w.record(walk, vec![film(1), observation("other.mkv")], false)
+                .await
+                .unwrap();
+            w.finish(walk).await;
+            let id: i64 = sqlx::query_scalar(
+                "SELECT id FROM inventory_entries WHERE provider_relative_locator='film.mkv'",
+            )
+            .fetch_one(w.tx.raw_conn())
+            .await
+            .unwrap();
+            let entry = voom_core::InventoryEntryId(u64::try_from(id).unwrap());
+            let (listed, rev) = SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, entry)
+                .await
+                .unwrap();
+            assert_eq!((listed.verified_at, rev), (None, None));
+            // Pre-group catalogs supply neither verification evidence nor
+            // staged groups, even on a sibling path outside the page.
+            if grouping {
+                sqlx::query("INSERT INTO inventory_groups VALUES(?,'other.mkv','[]')")
+                    .bind(i64::try_from(walk.0).unwrap())
+                    .execute(w.tx.raw_conn())
+                    .await
+                    .unwrap();
+            } else {
+                sqlx::query(
+                    "UPDATE scan_observations SET evidence_json=? WHERE provider_relative_locator='film.mkv'",
+                )
+                .bind(serde_json::to_string(&full(1).evidence).unwrap())
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            }
+            assert!(matches!(
+                SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, entry).await,
+                Err(VoomError::Database { .. })
+            ));
+            w.tx.commit().await.unwrap();
+            assert!(matches!(
+                w.repo.inventory_page(w.root, None, 1).await,
+                Err(VoomError::Database { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_projection_rejects_a_completion_only_batch_after_indexing() {
         let (pool, db) = fresh_pool().await;
         remove_batch_update_guard(&pool).await;

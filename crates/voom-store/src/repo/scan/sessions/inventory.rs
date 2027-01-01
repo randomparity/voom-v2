@@ -129,6 +129,7 @@ const SELECT_ENTRY: &str =
     primary_file.scan_session_id AS expected_revision, g.session_id AS grouped_revision,
     v.inventory_session_id AS verified_revision,
     l.id AS verification_lease, o.scan_session_id, o.batch_sequence, o.ordinal,
+    o.evidence_json IS NOT NULL AS has_evidence,
     o.provider_relative_locator, o.size_bytes, o.modified_at, r.root_epoch AS current_epoch
     FROM inventory_entries i
     LEFT JOIN library_roots r ON r.id = i.storage_root_id
@@ -601,6 +602,9 @@ async fn entry(
         return Err(VoomError::database(
             "inventory batch was not indexed at acceptance",
         ));
+    }
+    if last.scope == ScanScope::Inventory && checked_u64(row, "has_evidence")? != 0 {
+        return Err(invalid_publication());
     }
     let (missing, verified_at) = entry_state(row)?;
     let completed = super::optional_scan_session_id(row, "completed_inventory")?;

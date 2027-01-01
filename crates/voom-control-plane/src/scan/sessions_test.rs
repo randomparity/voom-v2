@@ -5603,6 +5603,23 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_projection_rejects_evidence_before_waiting_for_an_inventory() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a"], vec![]).await;
+        start_reinventory(&f).await;
+        let entries = f.cp.inventory_page(f.root_id, None, 1).await.unwrap();
+        assert!(entries[0].membership_session_id.is_none());
+        // No full or selected observation exists at this path. Even while
+        // the next walk displaces the group, discovery cannot supply proof.
+        sqlx::query("UPDATE scan_observations SET evidence_json=?")
+            .bind(serde_json::to_string(&seen("a.mkv", 'a', Some("film")).evidence).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
     async fn inventory_projection_rejects_grouping_on_a_direct_publisher() {
         for selected in [false, true] {
             let f = fixture().await;
