@@ -508,19 +508,50 @@ struct DirectSource<'a> {
     agrees: bool,
 }
 
+// Minimum movement to reach the next local visit. An exact start
+// witnesses presence on the root, even if the path was different.
+struct VisitBound {
+    file: FileLocationId,
+    moves: u64,
+    arrival: u64,
+    witnessed: bool,
+}
+
+impl VisitBound {
+    fn new(file: FileLocationId, moves: u64) -> Self {
+        Self {
+            file,
+            moves,
+            arrival: 0,
+            witnessed: false,
+        }
+    }
+
+    fn observe(&mut self, mark: Option<FileLocationId>, high: Option<FileLocationId>) {
+        if mark == Some(self.file) {
+            self.witnessed = true;
+        } else if mark < Some(self.file) && Some(self.file) <= high {
+            // Consecutive exclusions can all belong to one absence.
+            if self.witnessed {
+                self.arrival += 2;
+                self.witnessed = false;
+            } else {
+                self.arrival = self.arrival.max(1);
+            }
+        }
+    }
+}
+
 struct Lookup {
-    live: Option<(FileLocationId, u64)>,
-    held: Option<FileLocationId>,
+    live: Option<(VisitBound, u64)>,
+    held: Option<VisitBound>,
     held_size: Option<u64>,
     // Upper bound for a fresh local lookup. Reaching this bound
     // leaves the validity of an earlier acquisition unchanged.
     acquire_before: Option<ScanSessionId>,
-    moves: u64,
     moved: bool,
     local_end: bool,
-    // Minimum moves needed to reach a fresh lookup, and the
-    // cheapest surviving explanation for the inherited hold.
-    arrival: u64,
+    // Cheapest surviving explanation for the inherited hold.
     acquired: Option<u64>,
 }
 
@@ -538,16 +569,15 @@ impl Lookup {
                     return Err(invalid_publication());
                 }
                 let size = required_version_size(row, "live_size")?;
-                (checked_u64(row, "live_epoch")? == 0).then_some((id, size))
+                Some((VisitBound::new(id, checked_u64(row, "live_epoch")?), size))
             }
             None => None,
         };
         let mut acquire_before = None;
-        let mut moves = 0;
         let mut moved = false;
         let mut local_end = false;
         let mut held_size = None;
-        if held.is_some() {
+        let held = if let Some(file) = held {
             let root =
                 super::optional_u64_column(row, "held_root")?.ok_or_else(invalid_publication)?;
             let path = string_column(row, "held_locator")?;
@@ -563,19 +593,19 @@ impl Lookup {
             // A foreign retirement can overlap a local scan. Only a
             // local end directly dates the last possible acquisition.
             acquire_before = end.filter(|_| here);
-            moves = epoch - u64::from(retired);
             local_end = here && (!retired || end.is_some());
             held_size = Some(required_version_size(row, "held_size")?);
-        }
+            Some(VisitBound::new(file, epoch - u64::from(retired)))
+        } else {
+            None
+        };
         Ok(Self {
             live,
             held,
             held_size,
             acquire_before,
-            moves,
             moved,
             local_end,
-            arrival: 0,
             acquired: None,
         })
     }
@@ -589,16 +619,45 @@ impl Lookup {
         first: Option<u64>,
     ) -> bool {
         if self.acquire_before.is_some_and(|end| end <= walk.id)
-            || self.moves < self.arrival + u64::from(self.moved)
+            || self
+                .held
+                .as_ref()
+                .is_some_and(|held| held.moves < held.arrival + u64::from(self.moved))
             || (first.is_some() && first == self.held_size)
         {
             return false;
         }
         occupant.is_none_or(|(id, size)| {
-            self.held == Some(id)
-                || Some(id) > walk.location_high_watermark_id.max(self.held)
+            let held = self.held.as_ref().map(|bound| bound.file);
+            held == Some(id)
+                || Some(id) > walk.location_high_watermark_id.max(held)
                 || self.held.is_none() && first == Some(size)
         })
+    }
+
+    fn observe(&mut self, mark: Option<FileLocationId>, high: Option<FileLocationId>) {
+        if let Some(held) = &mut self.held {
+            held.observe(mark, high);
+        }
+        if let Some((live, _)) = &mut self.live {
+            live.observe(mark, high);
+        }
+    }
+
+    fn occupant(&self) -> Result<Option<(FileLocationId, u64)>, VoomError> {
+        let Some((live, size)) = &self.live else {
+            return Ok(None);
+        };
+        // A live file must get here eventually. Only a dated arrival
+        // using the last move rules out a later rename. With no moves
+        // at all, fits() still has to check when allocation was proven.
+        if live.moves < live.arrival {
+            return Err(invalid_publication());
+        }
+        Ok(
+            (live.moves == 0 || live.witnessed && live.moves == live.arrival)
+                .then_some((live.file, *size)),
+        )
     }
 
     // An excluding start can charge both sides of a lookup. An
@@ -612,19 +671,20 @@ impl Lookup {
         high: Option<FileLocationId>,
         last_exact: Option<ScanSessionId>,
     ) {
-        if self.held <= mark || self.acquire_before.is_some_and(|end| end < id) {
+        self.observe(mark, high);
+        let Some(held) = &self.held else {
+            return;
+        };
+        if Some(held.file) <= mark || self.acquire_before.is_some_and(|end| end < id) {
             return;
         }
         // Even an undated retirement has to follow the last start
         // that named this file. An earlier witness permits retirement
         // before this exclusion without any return.
         if (self.local_end || Some(id) < last_exact)
-            && self.acquired.is_some_and(|cost| self.moves < cost + 2)
+            && self.acquired.is_some_and(|cost| held.moves < cost + 2)
         {
             self.acquired = None;
-        }
-        if self.held <= high {
-            self.arrival = 1;
         }
     }
 }
@@ -640,10 +700,13 @@ struct Inheritance<'a> {
 }
 
 impl<'a> Inheritance<'a> {
-    fn new(direct: Option<DirectSource<'a>>, lookup: Option<Lookup>) -> Self {
+    fn new(direct: Option<DirectSource<'a>>, mut lookup: Option<Lookup>) -> Self {
         let high = direct
             .as_ref()
             .and_then(|d| d.session.location_high_watermark_id);
+        if let Some(lookup) = &mut lookup {
+            lookup.observe(high, high);
+        }
         let epoch = direct.as_ref().map_or(0, |d| d.session.root_epoch);
         let proof = direct
             .as_ref()
@@ -682,10 +745,11 @@ impl<'a> Inheritance<'a> {
                     .next()
                     .map(|(_, file)| *file)
             });
-            if witness.is_some() && lookup.live.is_some_and(|(file, _)| Some(file) <= self.high) {
+            let live = lookup.occupant()?;
+            if witness.is_some() && live.is_some_and(|(file, _)| Some(file) <= self.high) {
                 return Err(invalid_publication());
             }
-            occupant = witness.or(lookup.live);
+            occupant = witness.or(live);
             if let Some((file, _)) = occupant
                 && Some(file) > start.mark
                 && Some(file) <= self.high
@@ -755,7 +819,7 @@ impl<'a> Inheritance<'a> {
                 && (fresh && lookup.fits(walk, occupant, None)
                     || !changed && legacy && lookup.fits(walk, occupant, Some(sighting.size_bytes)))
             {
-                lookup.acquired = Some(lookup.arrival);
+                lookup.acquired = Some(lookup.held.as_ref().map_or(0, |bound| bound.arrival));
             }
         }
         self.proof &= matches;
@@ -1102,8 +1166,8 @@ impl PublicationPage {
         self.starts(tx, &endpoint, lower_bound).await?;
         let last_exact = lookup
             .as_ref()
-            .and_then(|l| l.held)
-            .and_then(|file| self.chronology.last_start.get(&file).copied());
+            .and_then(|l| l.held.as_ref())
+            .and_then(|held| self.chronology.last_start.get(&held.file).copied());
         let mut after = lower_bound;
         let mut state = Inheritance::new(direct, lookup);
         let sql = page_sql(INHERITANCE_WALKS);

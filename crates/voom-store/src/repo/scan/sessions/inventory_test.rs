@@ -1014,3 +1014,97 @@ fn inventory_hold_assignment_shares_permuted_trips() {
         assert!(ASSIGNMENT_GROUPS.get() <= 2 * (usize::try_from(budget).unwrap() + 1) + 1);
     }
 }
+
+// Enumerate positions at three starts and a lookup, ending at today's
+// path. None means no history, Some(true) permits an empty lookup.
+fn possible_empty_lookup(marks: [Option<FileLocationId>; 3], moves: usize) -> Option<bool> {
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum Position {
+        Unallocated,
+        Away,
+        OtherPath,
+        Here,
+    }
+    use Position::{Away, Here, OtherPath, Unallocated};
+
+    let mut possible = None;
+    for sequence in 0..256 {
+        let [a, b, c, lookup] = [1, 4, 16, 64]
+            .map(|stride| [Unallocated, Away, OtherPath, Here][sequence / stride % 4]);
+        if !marks
+            .into_iter()
+            .zip([a, b, c])
+            .all(|(mark, position)| match mark {
+                None => matches!(position, Unallocated | Away),
+                Some(FileLocationId(1)) => matches!(position, OtherPath | Here),
+                Some(_) => position != Unallocated,
+            })
+        {
+            continue;
+        }
+        let positions = [a, b, c, lookup, Here];
+        if positions
+            .windows(2)
+            .any(|p| p[0] != Unallocated && p[1] == Unallocated)
+        {
+            continue;
+        }
+        let cost = positions
+            .windows(2)
+            .filter(|p| p[0] != Unallocated && p[0] != p[1])
+            .count();
+        if cost <= moves {
+            if lookup != Here {
+                return Some(true);
+            }
+            possible = Some(false);
+        }
+    }
+    possible
+}
+
+#[tokio::test]
+async fn inventory_projection_live_address_matches_possible_positions() {
+    use super::super::tests::{fresh_pool, insert_requested_session};
+
+    let (pool, _tmp) = fresh_pool().await;
+    let id = insert_requested_session(&pool).await;
+    let mut walk = SqliteScanSessionRepo::new(pool.clone().into())
+        .get(ScanSessionId(u64::try_from(id).unwrap()))
+        .await
+        .unwrap()
+        .unwrap();
+    for moves in 0..=3 {
+        let row = sqlx::query("SELECT 1 live_id, 1 live_complete, 1 live_size, ? live_epoch")
+            .bind(i64::try_from(moves).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        for history in 0..27 {
+            let marks = [1, 3, 9].map(|stride| {
+                [None, Some(FileLocationId(1)), Some(FileLocationId(2))][history / stride % 3]
+            });
+            let starts = marks.map(|mark| Start {
+                started: true,
+                epoch: 1,
+                mark,
+                retired: false,
+                retirement: None,
+                full_completion: None,
+            });
+            walk.location_high_watermark_id = marks[2];
+            let lookup = Lookup::read(&row, &walk, None).unwrap();
+            let mut state = Inheritance::new(None, Some(lookup));
+            let ids = [ScanSessionId(1), ScanSessionId(2), ScanSessionId(3)];
+            let actual = state
+                .starts(ids.iter().zip(&starts), None, None)
+                .ok()
+                .map(|file| state.lookup.unwrap().fits(&walk, file, None));
+            assert_eq!(
+                actual,
+                possible_empty_lookup(marks, moves),
+                "{marks:?} with {moves} moves"
+            );
+        }
+    }
+}

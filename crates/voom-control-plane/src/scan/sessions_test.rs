@@ -7044,6 +7044,95 @@ mod batch_publication {
         }
     }
 
+    async fn before_required_arrival(path: &str) -> (Fixture, u64, StorageRootId) {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let other = create_root(cp, f.node_id, "away").await;
+        let file = seed_rooted_location(cp, other, path).await;
+        seed_rooted_location(cp, f.root_id, "higher.mkv").await;
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        sqlx::query(
+            "UPDATE file_locations SET retired_at=observed_at,epoch=1
+                     WHERE provider_relative_locator='higher.mkv'",
+        )
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+        // The file already existed and the next start excludes it.
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        (f, file, other)
+    }
+
+    async fn reject_wrong_arrival_hold(other_hold: bool) {
+        let (f, file, away) = before_required_arrival("a.mkv").await;
+        let cp = &f.cp;
+        move_between_roots(&f, file, f.root_id).await;
+        // The exact start dates the only move before the group lookup.
+        publish_inventory(&f, &["a", "b"], vec![inventory_group("a")]).await;
+        let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        select_entry(&f, page[1].id).await;
+        let other = if other_hold {
+            // The newer ID could have arrived during the lookup and
+            // left before B started, except that A was already taken.
+            let id = seed_rooted_location(cp, away, "c.mkv").await;
+            let id = i64::try_from(id).unwrap();
+            sqlx::query("UPDATE file_locations SET epoch=1 WHERE id=?")
+                .bind(id)
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            Some(id)
+        } else {
+            None
+        };
+        let update = sqlx::query(
+            "UPDATE inventory_entries SET withheld_location_id=?
+             WHERE provider_relative_locator='a.mkv' AND withheld_location_id=?",
+        )
+        .bind(other)
+        .bind(i64::try_from(file).unwrap())
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+        assert_eq!(update.rows_affected(), 1);
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_required_arrival_disallows_an_empty_hold() {
+        reject_wrong_arrival_hold(false).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_required_arrival_disallows_a_different_hold() {
+        reject_wrong_arrival_hold(true).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_required_arrival_allows_a_spare_rename_or_earlier_lookup() {
+        for rename in [true, false] {
+            let (f, file, _) =
+                before_required_arrival(if rename { "c.mkv" } else { "a.mkv" }).await;
+            let cp = &f.cp;
+            let group = inventory_group("a");
+            if !rename {
+                // This empty lookup can survive an unchanged relist.
+                publish_inventory(&f, &["a", "b"], vec![group.clone()]).await;
+            }
+            move_between_roots(&f, file, f.root_id).await;
+            publish_inventory(&f, &["a", "b"], vec![group]).await;
+            let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            select_entry(&f, page[1].id).await;
+            if rename {
+                // Both exact starts saw C. The extra move brings it to A.
+                sqlx::query(
+                    "UPDATE file_locations SET provider_relative_locator='a.mkv',epoch=epoch+1 WHERE id=?",
+                ).bind(i64::try_from(file).unwrap()).execute(cp.pool_for_test()).await.unwrap();
+            }
+            check_a_alone(&f, None, true).await;
+        }
+    }
+
     #[tokio::test]
     async fn inventory_projection_arrival_during_the_walk_can_precede_departure() {
         for (prior_allocation, returns, damage) in [

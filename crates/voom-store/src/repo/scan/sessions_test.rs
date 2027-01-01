@@ -12,7 +12,7 @@ use crate::test_support::{
     T0, fresh_initialized_pool_at, seed_test_storage_root, with_check_constraints_disabled,
 };
 
-async fn fresh_pool() -> (sqlx::SqlitePool, voom_test_support::TempDatabase) {
+pub(super) async fn fresh_pool() -> (sqlx::SqlitePool, voom_test_support::TempDatabase) {
     let tmp = voom_test_support::TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
     (pool, tmp)
@@ -166,7 +166,7 @@ async fn scan_session_capacity_typed_read_rejects_coherent_over_cap_counters() {
     );
 }
 
-async fn insert_requested_session(pool: &sqlx::SqlitePool) -> i64 {
+pub(super) async fn insert_requested_session(pool: &sqlx::SqlitePool) -> i64 {
     sqlx::query(
         "INSERT INTO scan_sessions (\
              storage_root_id, root_epoch, owner_node_id, status, idle_timeout_seconds, \
