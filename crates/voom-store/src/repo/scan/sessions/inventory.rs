@@ -374,7 +374,7 @@ async fn validate_publication(
         validate_published_streams(&proof.probe_snapshot)?;
     }
     if selected {
-        validate_selected_proof(tx, session, &observed, pin.as_ref()).await?;
+        validate_selected_proof(tx, session, &observed, pin.as_ref(), &source).await?;
     }
     Ok(())
 }
@@ -398,6 +398,7 @@ async fn validate_selected_proof(
     session: &ScanSession,
     observed: &super::ScanObservation,
     pin: Option<&super::VerificationPin>,
+    live: &sqlx::sqlite::SqliteRow,
 ) -> Result<(), VoomError> {
     let Some(pin) = pin else {
         // Before 0066 selection walked the tree. An earlier pin proves
@@ -454,21 +455,24 @@ async fn validate_selected_proof(
         .bind(i64_from_u64(session.id.0, "verification session")?)
         .bind(i64_from_u64(session.root_epoch, "verification epoch")?)
         .bind(locator.as_str())
+        .bind(i64_from_u64(session.owner_node_id.0, "verification owner")?)
         .fetch_one(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("verification admission", e))?;
     if displaced != 0 {
         return Err(invalid_publication());
     }
-    check_prior_selections(tx, session, pin, &group).await
+    check_prior_selections(tx, session, pin, &group, live).await
 }
 
 // An interrupted inventory still changes the latest selection key.
-// A full walk can leave the path unread. Check its epoch and retirement.
+// A full walk can leave the path unread, but must have released the
+// root under the same owner and epoch, without retiring this movie.
 pub(super) const ADMISSION_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM scan_sessions w NOT INDEXED
         WHERE w.storage_root_id=?1 AND w.id>?2 AND w.id<?3
-          AND (w.scope='inventory' OR w.root_epoch IS NOT ?4))
+          AND (w.scope='inventory' OR w.root_epoch IS NOT ?4 OR w.owner_node_id IS NOT ?6
+               OR w.status IN ('requested','running') OR w.terminal_at IS NULL))
      OR EXISTS(SELECT 1 FROM verification_membership v
         LEFT JOIN scan_sessions s ON s.id=v.session_id
         WHERE v.inventory_session_id=?2 AND v.primary_locator=?5
@@ -517,6 +521,7 @@ async fn check_prior_selections(
     session: &ScanSession,
     pin: &super::VerificationPin,
     group: &voom_core::InventoryGroup,
+    live: &sqlx::sqlite::SqliteRow,
 ) -> Result<(), VoomError> {
     let mut after = pin.inventory_session_id;
     let sql = prior_selections_sql();
@@ -572,6 +577,14 @@ async fn check_prior_selections(
                 None,
             ))? || !super::membership::matches_inventory(&observed, group)
             {
+                return Err(invalid_publication());
+            }
+            // Every accepted selection published. The live location is
+            // shared, but only each start's own watermark can establish it.
+            let proof = observed.evidence.as_ref().ok_or_else(invalid_publication)?;
+            publication_value(validate_sidecar_metadata(proof))?;
+            validate_published_streams(&proof.probe_snapshot)?;
+            if publication_value(established_publication(live, &prior, &observed))? == Some(false) {
                 return Err(invalid_publication());
             }
             after = prior.id;

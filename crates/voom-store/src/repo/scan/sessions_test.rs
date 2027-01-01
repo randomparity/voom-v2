@@ -2510,6 +2510,7 @@ async fn prior_assignments_check_scoped_walk_and_retirement_indexes() {
     .bind(5_i64)
     .bind(1_i64)
     .bind("a.mkv")
+    .bind(1_i64)
     .fetch_all(&pool)
     .await
     .unwrap();

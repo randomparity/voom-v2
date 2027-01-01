@@ -5357,6 +5357,8 @@ mod batch_publication {
     #[tokio::test]
     async fn inventory_repeat_checks_the_previous_selection_before_a_repeat() {
         for damage in [
+            "UPDATE scan_observations SET evidence_json=json_set(evidence_json,
+                 '$.probe_snapshot',json('{\"streams\":[0]}')) WHERE scan_session_id=?",
             "UPDATE verification_membership SET primary_locator='b.mkv' WHERE session_id=?",
             "UPDATE verification_membership SET lease_id=NULL WHERE session_id=?",
             "UPDATE scan_sessions SET target_locator='b.mkv' WHERE id=?",
@@ -5394,6 +5396,29 @@ mod batch_publication {
             assert_eq!(changed.rows_affected(), 1);
             reject_bad_proof(&f).await;
         }
+    }
+
+    #[tokio::test]
+    async fn inventory_repeat_checks_the_preexisting_location_at_each_start() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        verify_keyed_group(&f).await;
+        let second = verify_keyed_group(&f).await;
+        verify_keyed_group(&f).await;
+        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        select_entry(&f, page[1].id).await;
+        // The first publication established the unmoved live location
+        // before the second verification started.
+        sqlx::query(
+            "UPDATE scan_observations SET evidence_json=json_set(evidence_json,
+             '$.content_hash',?) WHERE scan_session_id=?",
+        )
+        .bind(format!("blake3:{}", "b".repeat(64)))
+        .bind(i64::try_from(second.0).unwrap())
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        reject_bad_proof(&f).await;
     }
 
     #[tokio::test]
@@ -5556,6 +5581,36 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_assignment_requires_the_previous_root_holder_to_have_ended() {
+        for status in ["running", "requested"] {
+            let f = fixture().await;
+            publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+            let gap = running_session(&f, 30).await.id;
+            f.cp.fail_scan_session(fail_input(&f, gap, "interrupted"))
+                .await
+                .unwrap();
+            verify_keyed_group(&f).await;
+            let page = f.cp.inventory_page(f.root_id, None, 1).await.unwrap();
+            assert!(page[0].verified_at.is_some());
+            // This is the only holder now, but it predates the selection
+            // and could never have yielded the root to it.
+            sqlx::query(
+                "UPDATE scan_sessions SET status=?1,terminal_at=NULL,terminal_reason=NULL,
+                    progress_deadline_at='2030-01-01T00:00:00Z',
+                    started_at=CASE WHEN ?1='running' THEN started_at END,
+                    owner_incarnation_id=CASE WHEN ?1='running' THEN owner_incarnation_id END,
+                    location_high_watermark_id=NULL WHERE id=?2",
+            )
+            .bind(status)
+            .bind(i64::try_from(gap.0).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+            reject_bad_proof(&f).await;
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_assignment_counts_failed_inventory_attempts() {
         let f = fixture().await;
         publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
@@ -5595,6 +5650,13 @@ mod batch_publication {
         assert!(page[0].verified_at.is_some());
         select_entry(&f, page[1].id).await;
         (f, gap)
+    }
+
+    #[tokio::test]
+    async fn inventory_assignment_checks_the_owner_between_revision_and_start() {
+        let (f, gap) = pin_after_unrelated_walk().await;
+        redirect_owner(&f, gap).await;
+        reject_bad_proof(&f).await;
     }
 
     #[tokio::test]
