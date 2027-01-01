@@ -203,6 +203,18 @@ struct PublicationPage {
 }
 
 impl PublicationPage {
+    async fn named_sidecar(
+        &mut self,
+        tx: &mut StoreTx<'_>,
+        walk: &ScanSession,
+        entry: InventoryEntryId,
+    ) -> Result<bool, VoomError> {
+        if self.checked_sidecars.insert(walk.id) {
+            History::read_sidecars(tx, walk.storage_root_id, [walk.id], &mut self.sidecars).await?;
+        }
+        Ok(self.sidecars.contains(&(walk.id, entry)))
+    }
+
     async fn check_retirement(
         &mut self,
         tx: &mut StoreTx<'_>,
@@ -259,10 +271,7 @@ impl PublicationPage {
         if held != Some(id) {
             return Ok(false);
         }
-        if self.checked_sidecars.insert(walk.id) {
-            History::read_sidecars(tx, walk.storage_root_id, [walk.id], &mut self.sidecars).await?;
-        }
-        if self.sidecars.contains(&(walk.id, entry)) {
+        if self.named_sidecar(tx, walk, entry).await? {
             return Ok(true);
         }
         // The shared primary lookup also dates later active holds and
@@ -346,11 +355,12 @@ async fn validate_publication(
     let publication = established_publication(&source, session, &observed)?;
     let mut required = selected || publication == Some(true);
     let mut possible = publication != Some(false) && observed.evidence.is_some();
-    if id != last.id && !selected && publisher.is_none() && (required || !processed) {
+    let mut indexed = true;
+    if id != last.id && !selected && publisher.is_none() {
         if page.boundary.is_none() {
             page.boundary = Some(indexed_from(tx, last.storage_root_id).await?);
         }
-        let indexed = page
+        indexed = page
             .boundary
             .is_some_and(|start| (id, batch.sequence) >= start);
         required &= indexed;
@@ -394,8 +404,14 @@ async fn validate_publication(
             _ => None,
         };
         let entry = InventoryEntryId(checked_u64(row, "incoming_ordinal")?);
+        let interval = SightingInterval {
+            live,
+            held,
+            indexed,
+            gap: Gap::None,
+        };
         let (unchanged, certain) =
-            check_inheritance(tx, session, last, &observed, page, entry, (live, held)).await?;
+            check_inheritance(tx, session, last, &observed, page, entry, interval).await?;
         possible &= unchanged;
         required &= unchanged && certain;
     }
@@ -504,6 +520,40 @@ const INHERITANCE_WALKS: &str = "SELECT s.id AS incoming_ordinal,o.*,
  WHERE s.storage_root_id=?1 AND s.scope IN ('inventory','full')
     AND s.id>?3 AND s.id<=?4 ORDER BY s.id LIMIT 32";
 
+// An unmoved occupant with an earlier allocation must be held if the
+// writer looked up this address after the allocation was witnessed.
+fn allows_hold(
+    occupant: FileLocationId,
+    mark: Option<FileLocationId>,
+    held: Option<FileLocationId>,
+) -> bool {
+    Some(occupant) == held || Some(occupant) > mark.max(held)
+}
+
+struct SightingInterval {
+    live: Option<FileLocationId>,
+    held: Option<FileLocationId>,
+    indexed: bool,
+    gap: Gap,
+}
+
+impl SightingInterval {
+    // Relisting a missing entry acquires the then-live location. A
+    // pre-index full batch may have left no entry to mark missing.
+    fn relist_allows_omission(&mut self, walk: &ScanSession) -> Result<bool, VoomError> {
+        let fits = self
+            .live
+            .is_none_or(|id| allows_hold(id, walk.location_high_watermark_id, self.held));
+        if self.gap == Gap::Definite && self.indexed && !fits {
+            return Err(invalid_publication());
+        }
+        let possible = self.gap == Gap::Possible && fits;
+        self.indexed = true;
+        self.gap = Gap::None;
+        Ok(possible)
+    }
+}
+
 // Follow this locator only, skipping the intervening selected verification
 // queue. Any completed inventory omission breaks continuity. A full gap
 // could have left the path unread unless it actually retired this address.
@@ -514,12 +564,13 @@ async fn check_inheritance(
     direct: &super::ScanObservation,
     page: &mut PublicationPage,
     entry: InventoryEntryId,
-    (live, held): (Option<FileLocationId>, Option<FileLocationId>),
+    mut interval: SightingInterval,
 ) -> Result<(bool, bool), VoomError> {
     let latest = last.id;
     let mut epoch = source.root_epoch;
     // A later start may lose its highest location to retirement, but
     // its watermark must still cover a witnessed, unmoved survivor.
+    let live = interval.live;
     let covered =
         |walk: &ScanSession| live.filter(|&id| Some(id) <= walk.location_high_watermark_id);
     let mut survivor = covered(source);
@@ -569,29 +620,33 @@ async fn check_inheritance(
             }
             unchanged &= epoch == source.root_epoch;
             if checked_u64(&row, "retired")? != 0 {
-                if seen {
+                if seen || survivor.is_some() || page.named_sidecar(tx, inherited, entry).await? {
                     return Err(invalid_publication());
                 }
                 page.check_retirement(tx, inherited, &direct.provider_relative_locator)
                     .await?;
+                interval.gap = Gap::Definite;
                 unchanged = false;
                 continue;
             }
             if !seen {
                 if inherited.status == voom_core::ScanSessionStatus::Succeeded {
                     if inherited.scope == ScanScope::Inventory {
+                        interval.gap = Gap::Definite;
                         unchanged = false;
                     } else if unchanged
                         && certain
+                        && interval.gap == Gap::None
                         && page
-                            .could_omit(tx, inherited, entry, survivor, held)
+                            .could_omit(tx, inherited, entry, survivor, interval.held)
                             .await?
                     {
-                        certain = false;
+                        interval.gap = Gap::Possible;
                     }
                 }
                 continue;
             }
+            certain &= !interval.relist_allows_omission(inherited)?;
             // Later predecessors have already passed through this ordered walk.
             if super::optional_scan_session_id(&row, "grouped_source")?.is_some()
                 && let Some(prior) = super::optional_scan_session_id(&row, "previous_group")?
@@ -2021,9 +2076,8 @@ impl History {
         {
             return false;
         }
-        let allocated = self.marks[&scan].max(held);
         self.occupants(entry, scan, live)
-            .all(|d| Some(d) == held || Some(d) > allocated)
+            .all(|d| allows_hold(d, self.marks[&scan], held))
     }
 }
 

@@ -6775,6 +6775,73 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_projection_shares_the_retiring_walks_sidecar_page() {
+        let mut w = Walks::new().await;
+        w.alias("second.mkv").await;
+        for path in ["film.mkv", "second.mkv"] {
+            let mut item = full(1);
+            item.provider_relative_locator = observation(path).provider_relative_locator;
+            let id = w
+                .start(ScanScope::Verify(item.provider_relative_locator.clone()))
+                .await;
+            w.record(id, vec![item], true).await.unwrap();
+            w.finish(id).await;
+        }
+        let gap = w.start(ScanScope::Full).await;
+        w.record(
+            gap,
+            vec![with_sidecars("other.mkv", &["extra.srt".to_owned()])],
+            false,
+        )
+        .await
+        .unwrap();
+        w.finish(gap).await;
+        let current = w.start(ScanScope::Inventory).await;
+        w.record(
+            current,
+            vec![film(1), observation("second.mkv"), observation("extra.srt")],
+            false,
+        )
+        .await
+        .unwrap();
+        w.finish(current).await;
+        w.tx.commit().await.unwrap();
+        SIDECAR_PAGES.set((0, 0));
+        let page = w.repo.inventory_page(w.root, None, 2).await.unwrap();
+        assert_eq!(page.len(), 2);
+        assert!(page.iter().all(|e| !e.missing && e.verified_at.is_none()));
+        assert_eq!(
+            SIDECAR_PAGES.get(),
+            (1, 1),
+            "check the walk once per listing page"
+        );
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_first_legacy_listing_can_follow_a_retirement() {
+        let mut w = Walks::new().await;
+        let source = w.start(ScanScope::Full).await;
+        w.repo
+            .accepted_batch_in_tx(&mut w.tx, batch(source, 0, 'a', vec![full(1)]))
+            .await
+            .unwrap();
+        w.finish(source).await;
+        let gap = w.start(ScanScope::Full).await;
+        w.finish(gap).await;
+        w.alias("film.mkv").await;
+        // No earlier inventory entry existed. The first matching legacy
+        // listing need not hold a replacement with the same size.
+        w.legacy(film(1), false).await;
+        assert_eq!(w.proof().await, (None, None));
+        w.tx.commit().await.unwrap();
+        assert!(
+            w.repo.inventory_page(w.root, None, 1).await.unwrap()[0]
+                .verified_at
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn inventory_projection_shares_paged_protection_for_matching_holds() {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;

@@ -5556,6 +5556,116 @@ mod batch_publication {
         select_entry(&f, entries[0].id).await;
     }
 
+    async fn verify_then_omit(f: &Fixture, gap: &str) {
+        publish_inventory(f, &["a"], vec![keyed_group()]).await;
+        verify_keyed_group(f).await;
+        if gap == "inventory" {
+            publish_inventory(f, &["b"], vec![]).await;
+        } else {
+            if gap == "arrival" {
+                sqlx::query(
+                    "UPDATE file_locations SET retired_at=observed_at, epoch=epoch+1
+                     WHERE provider_relative_locator='a.mkv'",
+                )
+                .execute(f.cp.pool_for_test())
+                .await
+                .unwrap();
+            }
+            whole_scan(f, vec![seen("other.mkv", 'b', None)]).await;
+        }
+    }
+
+    async fn relist_and_select_b(f: &Fixture) {
+        publish_inventory(f, &["a", "b"], vec![keyed_group()]).await;
+        let entries = f.cp.inventory_page(f.root_id, None, 8).await.unwrap();
+        assert!(!entries[0].missing && entries[0].verified_at.is_none());
+        let b = entries
+            .iter()
+            .find(|e| e.provider_relative_locator.as_str() == "b.mkv")
+            .unwrap();
+        select_entry(f, b.id).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_gap_relist_requires_the_witnessed_occupant() {
+        for gap in ["inventory", "retirement", "arrival"] {
+            let f = fixture().await;
+            verify_then_omit(&f, gap).await;
+            if gap != "inventory" {
+                seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
+            }
+            relist_and_select_b(&f).await;
+            let removed = sqlx::query(
+                "UPDATE inventory_entries SET withheld_location_id=NULL
+                 WHERE provider_relative_locator='a.mkv' AND withheld_location_id IS NOT NULL",
+            )
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+            assert_eq!(removed.rows_affected(), 1);
+            reject_bad_proof(&f).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_gap_relist_keeps_an_earlier_viable_explanation() {
+        let f = fixture().await;
+        verify_then_omit(&f, "arrival").await;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        // A replacement arriving after this first relist cannot disprove
+        // the earlier omission, even if another unread walk sees its ID.
+        seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
+        unread_full_walk(&f).await;
+        relist_and_select_b(&f).await;
+        let id = f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        f.cp.request_inventory_verification(id, 30).await.unwrap();
+        let (_, status, attempts) = request_state(&f, id).await;
+        assert_eq!((status.as_str(), attempts), ("waiting", 0));
+    }
+
+    #[tokio::test]
+    async fn inventory_gap_retirement_cannot_share_a_survivors_address() {
+        let f = fixture().await;
+        verify_then_omit(&f, "retirement").await;
+        let occupant = seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
+        relist_and_select_b(&f).await;
+        // Even with a matching hold, the replacement cannot have occupied
+        // this same address before the other location's retirement.
+        sqlx::query("UPDATE scan_sessions SET location_high_watermark_id=? WHERE scope='full'")
+            .bind(i64::try_from(occupant).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_gap_retirement_cannot_name_the_retiree_as_a_sidecar() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        verify_keyed_group(&f).await;
+        whole_scan(
+            &f,
+            vec![with_sidecar(
+                seen("other.mkv", 'b', Some("movie")),
+                "other.srt",
+                '5',
+            )],
+        )
+        .await;
+        relist_and_select_b(&f).await;
+        let named = sqlx::query(
+            "UPDATE scan_observations SET evidence_json=json_set(
+                evidence_json,'$.sidecars[0].provider_relative_locator','a.mkv')
+             WHERE provider_relative_locator='other.mkv'",
+        )
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        assert_eq!(named.rows_affected(), 1);
+        reject_bad_proof(&f).await;
+    }
+
     async fn relisted_after_retirement() -> Fixture {
         let f = fixture().await;
         publish_inventory(&f, &["a"], vec![keyed_group()]).await;
