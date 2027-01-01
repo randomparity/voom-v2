@@ -439,6 +439,7 @@ struct PublicationPage {
     batches: CheckedBatches,
     latest: Option<ScanSession>,
     checked_sidecars: BTreeSet<ScanSessionId>,
+    named_retirees: BTreeSet<FileLocationId>,
     checked: BTreeMap<ScanSessionId, ScanSession>,
     chronology: Watermarks,
     ranges: BTreeMap<ScanSessionId, ScanSessionId>,
@@ -449,15 +450,33 @@ struct PublicationPage {
 }
 
 impl PublicationPage {
+    async fn sidecar_walk(
+        &mut self,
+        tx: &mut StoreTx<'_>,
+        root: StorageRootId,
+        scan: ScanSessionId,
+    ) -> Result<(), VoomError> {
+        if self.checked_sidecars.insert(scan) {
+            History::read_sidecars(
+                tx,
+                root,
+                [scan],
+                &mut self.sidecars,
+                Some(&mut self.named_retirees),
+            )
+            .await
+            .map_err(ledger_error)?;
+        }
+        Ok(())
+    }
+
     async fn named_sidecar(
         &mut self,
         tx: &mut StoreTx<'_>,
         walk: &ScanSession,
         entry: InventoryEntryId,
     ) -> Result<bool, VoomError> {
-        if self.checked_sidecars.insert(walk.id) {
-            History::read_sidecars(tx, walk.storage_root_id, [walk.id], &mut self.sidecars).await?;
-        }
+        self.sidecar_walk(tx, walk.storage_root_id, walk.id).await?;
         Ok(self.sidecars.contains(&(walk.id, entry)))
     }
 
@@ -1207,6 +1226,13 @@ impl PublicationPage {
         if start.full_completion != Some(publication_value(timestamp_column(row, "held_retired"))?)
             || checked_u64(row, "held_seen")? != 0
         {
+            return Err(invalid_publication());
+        }
+        // A rename or move can leave no inventory entry at the
+        // destination. Completion still protects the named location.
+        self.sidecar_walk(tx, root, end).await?;
+        let held = FileLocationId(checked_u64(row, "withheld_location_id")?);
+        if self.named_retirees.contains(&held) {
             return Err(invalid_publication());
         }
         Ok(())
@@ -2780,7 +2806,8 @@ impl History {
                     std::ops::Bound::Included(self.oldest),
                 ))
                 .copied();
-            Self::read_sidecars(tx, current.storage_root_id, walks, &mut self.sidecars).await?;
+            Self::read_sidecars(tx, current.storage_root_id, walks, &mut self.sidecars, None)
+                .await?;
             self.include_retirements(tx, current.storage_root_id, oldest)
                 .await?;
             self.oldest = oldest;
@@ -2795,6 +2822,7 @@ impl History {
         root: StorageRootId,
         scans: impl IntoIterator<Item = ScanSessionId>,
         sidecars: &mut BTreeSet<(ScanSessionId, InventoryEntryId)>,
+        mut retirees: Option<&mut BTreeSet<FileLocationId>>,
     ) -> Result<(), VoomError> {
         for scan in scans {
             let mut cursor = (i64::MIN, i64::MIN);
@@ -2802,12 +2830,17 @@ impl History {
                 let rows = sqlx::query(
                     "WITH matches AS MATERIALIZED (
                         SELECT o.batch_sequence, o.ordinal,
-                               json_group_array(json_array(i.id,i.provider_relative_locator)) AS entries
+                               json_group_array(json_array(i.id,r.id,
+                                   json_extract(member.value,'$.provider_relative_locator'))) AS entries
                         FROM scan_observations o
                         CROSS JOIN json_each(o.evidence_json,'$.sidecars') member
-                        CROSS JOIN inventory_entries i ON i.storage_root_id=?2
+                        LEFT JOIN inventory_entries i ON i.storage_root_id=?2
                           AND i.provider_relative_locator=json_extract(member.value,'$.provider_relative_locator')
+                        LEFT JOIN file_locations r ON ?6 AND r.storage_root_id=?2
+                          AND r.provider_relative_locator=json_extract(member.value,'$.provider_relative_locator')
+                          AND r.retired_by_scan_session_id=?1
                         WHERE o.scan_session_id=?1 AND (o.batch_sequence,o.ordinal)>(?3,?4)
+                          AND (i.id IS NOT NULL OR r.id IS NOT NULL)
                         GROUP BY o.batch_sequence,o.ordinal
                         ORDER BY o.batch_sequence,o.ordinal LIMIT ?5
                      )
@@ -2825,6 +2858,7 @@ impl History {
                 .bind(cursor.0)
                 .bind(cursor.1)
                 .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
+                .bind(retirees.is_some())
                 .fetch_all(tx.raw_conn()).await
                 .map_err(|e| VoomError::database_context("read inventory sidecars", e))?;
                 #[cfg(test)]
@@ -2847,11 +2881,11 @@ impl History {
                     })?;
                     validate_evidence_metadata(&evidence)?;
                     validate_sidecar_metadata(&evidence)?;
-                    let entries: Vec<(InventoryEntryId, String)> =
+                    let entries: Vec<(Option<InventoryEntryId>, Option<FileLocationId>, String)> =
                         serde_json::from_str(&string_column(row, "entries")?).map_err(|e| {
                             VoomError::database_context("inventory sidecar entries", e)
                         })?;
-                    for (entry, path) in entries {
+                    for (entry, retired, path) in entries {
                         if !evidence
                             .sidecars
                             .iter()
@@ -2859,7 +2893,12 @@ impl History {
                         {
                             return Err(VoomError::database("invalid inventory sidecar evidence"));
                         }
-                        sidecars.insert((scan, entry));
+                        if let Some(entry) = entry {
+                            sidecars.insert((scan, entry));
+                        }
+                        if let (Some(files), Some(id)) = (retirees.as_deref_mut(), retired) {
+                            files.insert(id);
+                        }
                     }
                 }
                 if i64::try_from(rows.len()).is_ok_and(|n| n < super::COMPLETION_LEDGER_PAGE_SIZE) {

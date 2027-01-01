@@ -6981,6 +6981,82 @@ mod batch_publication {
         }
     }
 
+    fn other_with_sidecar() -> ScanObservation {
+        with_sidecar(seen("other.mkv", 'b', Some("movie")), "other.srt", '5')
+    }
+
+    async fn reject_named_retirement(f: &Fixture, retired: &str) {
+        // The destination had no inventory entry. Its named sidecar
+        // still had to survive, even when the hold points elsewhere.
+        let entries: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM inventory_entries i JOIN file_locations l
+             ON i.storage_root_id=l.storage_root_id AND i.provider_relative_locator=l.provider_relative_locator
+             WHERE l.provider_relative_locator=? AND l.retired_at IS NOT NULL",
+        ).bind(retired).fetch_one(f.cp.pool_for_test()).await.unwrap();
+        assert_eq!(entries, 0);
+        let named = sqlx::query(
+            "UPDATE scan_observations SET evidence_json=json_set(
+                evidence_json,'$.sidecars[0].provider_relative_locator',?)
+             WHERE provider_relative_locator='other.mkv'",
+        )
+        .bind(retired)
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        assert_eq!(named.rows_affected(), 1);
+        reject_bad_proof(f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_moved_hold_cannot_retire_a_named_sidecar() {
+        let f = retired_on_another_root(true).await;
+        reject_named_retirement(&f, "a.mkv").await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_renamed_hold_cannot_retire_a_named_sidecar() {
+        for damaged in [false, true] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            seed_rooted_location(cp, f.root_id, "a.mkv").await;
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            let group = inventory_group("a");
+            publish_inventory(&f, &["a", "b"], vec![group.clone()]).await;
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='renamed.mkv',epoch=1
+                         WHERE provider_relative_locator='a.mkv'",
+            )
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+            let walk = find(&f, vec![other_with_sidecar()]).await;
+            let mut input = complete_input(&f, walk, "done-rename", Some(0), 1);
+            // The original path was unread, so its hold survives this
+            // walk even though the renamed location was retired.
+            input
+                .unread
+                .push(ProviderRelativeLocator::new("a.mkv".into()).unwrap());
+            assert_eq!(
+                cp.complete_scan_session(input)
+                    .await
+                    .unwrap()
+                    .retired_location_count,
+                1
+            );
+            publish_inventory(&f, &["a", "b"], vec![group]).await;
+            let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            select_entry(&f, page[1].id).await;
+            if damaged {
+                reject_named_retirement(&f, "renamed.mkv").await;
+            } else {
+                cp.request_inventory_verification(page[0].id, 30)
+                    .await
+                    .unwrap();
+                assert_eq!(request_state(&f, page[0].id).await.1, "waiting");
+            }
+        }
+    }
+
     // A higher mark leaves A free to move. Its destination's full scan
     // retires it before an unchanged relist on the original root.
     async fn retired_on_another_root(held: bool) -> Fixture {
@@ -7007,12 +7083,7 @@ mod batch_publication {
         // Both exact watermarks belong to unrelated locations.
         seed_rooted_location(&f.cp, other, "destination-mark.mkv").await;
         f.root_id = other;
-        let walk = running_session(&f, 30).await;
-        let done =
-            f.cp.complete_scan_session(complete_input(&f, walk.id, "foreign", None, 0))
-                .await
-                .unwrap();
-        assert_eq!(done.retired_location_count, 2);
+        assert_eq!(whole_scan(&f, vec![other_with_sidecar()]).await, 2);
         f.root_id = original;
         publish_inventory(&f, &["a", "b"], groups).await;
         let stored: Option<i64> = sqlx::query_scalar("SELECT withheld_location_id FROM inventory_entries WHERE provider_relative_locator='a.mkv'")

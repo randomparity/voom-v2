@@ -7450,6 +7450,60 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_projection_moved_holds_share_destination_sidecar_pages() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.tx.commit().await.unwrap();
+        let other = seed_second_root(&pool).await;
+        let root = w.root;
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        let second = w.alias("second.mkv").await;
+        w.alias("higher.mkv").await;
+        let mut pair = vec![film(2), observation("second.mkv")];
+        pair[1].size_bytes = 2;
+        let first = w.start(ScanScope::Inventory).await;
+        w.record(first, pair.clone(), false).await.unwrap();
+        w.finish(first).await;
+        sqlx::query("UPDATE file_locations SET storage_root_id=?,epoch=1 WHERE id IN (?,?)")
+            .bind(i64::try_from(other.0).unwrap())
+            .bind(w.location)
+            .bind(second)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        w.root = other;
+        let page = usize::try_from(super::super::COMPLETION_LEDGER_PAGE_SIZE).unwrap();
+        let paths: Vec<_> = (0..=page).map(|n| format!("part-{n}.srt")).collect();
+        let index = w.start(ScanScope::Inventory).await;
+        w.record(index, paths.iter().map(|p| observation(p)).collect(), false)
+            .await
+            .unwrap();
+        w.finish(index).await;
+        let full = w.start(ScanScope::Full).await;
+        let items = paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| with_sidecars(&format!("main-{i}.mkv"), std::slice::from_ref(path)))
+            .collect();
+        w.record(full, items, false).await.unwrap();
+        w.finish(full).await;
+        w.root = root;
+        let current = w.start(ScanScope::Inventory).await;
+        w.record(current, pair, false).await.unwrap();
+        w.finish(current).await;
+        w.tx.commit().await.unwrap();
+        SIDECAR_PAGES.set((0, 0));
+        assert_eq!(w.repo.inventory_page(root, None, 2).await.unwrap().len(), 2);
+        assert_eq!(
+            SIDECAR_PAGES.get(),
+            (page + 1, page),
+            "two moved holds share one bounded pass over the retiring walk"
+        );
+    }
+
+    #[tokio::test]
     async fn inventory_projection_first_legacy_listing_can_follow_a_retirement() {
         let mut w = Walks::new().await;
         let source = w.start(ScanScope::Full).await;
