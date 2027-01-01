@@ -982,7 +982,9 @@ impl PublicationPage {
                 after = id;
                 let survivor = occupant.filter(|(id, _)| Some(*id) <= state.high);
                 let seen = super::optional_scan_session_id(row, "scan_session_id")?.is_some();
-                if !seen && walk.status == voom_core::ScanSessionStatus::Succeeded {
+                // Acceptance records discovery even on an interrupted walk.
+                // Only successful completion below can establish an omission.
+                if !seen {
                     self.coverage(tx, id).await?;
                 }
                 if checked_u64(row, "retired")? != 0 {

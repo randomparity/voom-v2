@@ -6993,7 +6993,7 @@ mod inventory {
         }
     }
 
-    async fn listing_steps(starts: usize, width: usize) -> [usize; 2] {
+    async fn listing_steps(starts: usize, width: usize, interrupted: bool) -> [usize; 2] {
         use std::sync::atomic::Ordering;
 
         let mut w = Walks::new().await;
@@ -7016,7 +7016,11 @@ mod inventory {
             .map(|i| observation(&format!("other{i}.mkv")))
             .collect();
         w.record(omitted, others, false).await.unwrap();
-        w.finish(omitted).await;
+        if interrupted {
+            w.interrupt(omitted).await;
+        } else {
+            w.finish(omitted).await;
+        }
         let last = w.start(ScanScope::Inventory).await;
         w.record(last, movies(), false).await.unwrap();
         w.finish(last).await;
@@ -7037,16 +7041,29 @@ mod inventory {
 
     #[tokio::test]
     async fn inventory_projection_shares_verification_starts_and_omission_coverage() {
-        let [one, page] = listing_steps(1, 1).await;
-        for (source, [more, larger]) in [
-            ("verification starts", listing_steps(128, 1).await),
-            ("omitted batch", listing_steps(1, 1000).await),
+        let [one, page] = listing_steps(1, 1, false).await;
+        for (source, [base, shared], [more, larger]) in [
+            (
+                "verification starts",
+                [one, page],
+                listing_steps(128, 1, false).await,
+            ),
+            (
+                "omitted batch",
+                [one, page],
+                listing_steps(1, 1000, false).await,
+            ),
+            (
+                "interrupted batch",
+                listing_steps(1, 1, true).await,
+                listing_steps(1, 1000, true).await,
+            ),
         ] {
-            // A longer shared interval should cost about the same for
-            // 24 readers as for one. Allow for callback granularity.
+            // The extra work must be positive even after interruption,
+            // and similar for 24 readers and one. Allow callback granularity.
             assert!(
-                more > one && larger > page && larger - page <= 2 * (more - one) + 2,
-                "{source}, thousands of steps: {one} -> {more}, {page} -> {larger}"
+                more > base && larger > shared && larger - shared <= 2 * (more - base) + 2,
+                "{source}, thousands of steps: {base} -> {more}, {shared} -> {larger}"
             );
         }
     }

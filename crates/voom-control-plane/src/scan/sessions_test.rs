@@ -7086,6 +7086,74 @@ mod batch_publication {
             .await
             .unwrap();
         reject_bad_proof(&f).await;
+        // Losing both rows hides the malformed group but cannot erase
+        // acceptance of the primary before the inventory failed.
+        for sql in [
+            "DELETE FROM inventory_groups WHERE session_id=?",
+            "DELETE FROM scan_observations WHERE scan_session_id=?",
+        ] {
+            let removed = sqlx::query(sql)
+                .bind(i64::try_from(walk.0).unwrap())
+                .execute(f.cp.pool_for_test())
+                .await
+                .unwrap();
+            assert_eq!(removed.rows_affected(), 1);
+        }
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_interrupted_full_cannot_lose_accepted_discovery() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a"], vec![]).await;
+        let walk = find(&f, vec![seen("a.mkv", 'a', None)]).await;
+        f.cp.fail_scan_session(fail_input(&f, walk, "interrupted"))
+            .await
+            .unwrap();
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        let entries = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        select_entry(&f, entries[1].id).await;
+        let removed = sqlx::query("DELETE FROM scan_observations WHERE scan_session_id=?")
+            .bind(i64::try_from(walk.0).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        assert_eq!(removed.rows_affected(), 1);
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_interrupted_walk_does_not_make_unseen_paths_missing() {
+        for full in [false, true] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+            verify_keyed_group(&f).await;
+            let other = vec![seen("b.mkv", 'b', None)];
+            let (walk, lease) = if full {
+                (find(&f, other).await, None)
+            } else {
+                let (walk, lease) = start_reinventory(&f).await;
+                cp.accept_scan_observation_batch(batch_of(&f, walk, 0, "other", other))
+                    .await
+                    .unwrap();
+                (walk, Some(lease))
+            };
+            cp.fail_scan_session(fail_input(&f, walk, "interrupted"))
+                .await
+                .unwrap();
+            if let Some(lease) = lease {
+                cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+            }
+            publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+            let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            assert!(entries[0].verified_at.is_some());
+            select_entry(&f, entries[1].id).await;
+            cp.request_inventory_verification(entries[0].id, 30)
+                .await
+                .unwrap();
+            assert_eq!(request_state(&f, entries[0].id).await.1, "waiting");
+        }
     }
 
     #[tokio::test]
