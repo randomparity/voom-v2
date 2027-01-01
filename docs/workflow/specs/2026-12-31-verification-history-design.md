@@ -2,9 +2,9 @@
 
 ## Problem
 
-A newer group can replace the group a verification selected. The
-present group cannot establish that the original assignment was
-eligible. A caller can queue a request before admission.
+Listing and waiting selection can encounter a verification from a
+previous scan. A newer inventory can replace or clear its timestamp
+but cannot establish that the publishing batch was valid.
 
 ## Decision
 
@@ -23,44 +23,31 @@ Checking only at admission would let a waiting request through.
 2. A current nonmissing selected sighting must publish. A full batch can
    encounter a replacement, so use an unmoved pre-start location where
    conclusive. Discovery can differ from the published replacement.
-   Preserve old completion-only full batches before indexing. Use the
-   existing index boundary once per page when a legacy claim needs it.
-3. For selected scans, check the original group, digest, observation,
-   ticket and lease. Share revision checks with admitted requests.
-   Preserve pre-request scans and the earlier unpinned walk format.
-   An earlier pin witnesses the database upgrade. A later selected
-   scan cannot claim the unpinned exception even without a request.
-   Admission requires the latest eligible inventory on this root.
-   Reject a newer attempt, a changed walk epoch or a displacing sighting
-   or retirement before admission. A later walk cannot invalidate past
-   admission. Repeated verification of the same pin remains valid.
-4. A repeated selection relies on earlier sightings of the same primary
-   after its inventory. Require each to be a started, terminal selection
-   of this group by the same owner and epoch with one observation.
-   Check each session, incarnation and pin. A later admission already
-   bounds every earlier admission on that revision for intervening
-   inventories, walk epochs and retirements.
-5. Use the same evidence checks for direct and earlier assignments.
-   Requests, when present, identify the attempt, revision, session
-   and ticket. Check the same counts, primary, root and timeout.
-   Preserve pre-request pins and applicable unpinned walks.
-   Check ticket identity, state and single-dispatch budget through
-   the existing typed ticket decoder. A bound lease must be unique,
-   match the pin and belong to a dispatched ticket. Held and leased
-   must agree. Preserve valid settlement and live checks.
-6. Page the indexed interval by session. Fetch assignment and dispatch
-   records by key in bounded sets within the same transaction. Never
-   recurse through earlier pins or query per prior sighting. Preserve
-   database query diagnostics and mask malformed historical session
-   values. Do not replay completion or read media.
+   Preserve old completion-only full batches before indexing. For these
+   alone, look for earlier scoped sessions, surviving sightings and
+   retained publishers through the source session, including only
+   batches through the claimed position in that session. Extend the
+   checked prefix once per page using indexed existence checks.
+   Keep completion's root-wide reconciliation separate.
+3. Use the existing evidence binding checks on each direct source.
+   A request-linked full scan has no scoped lease ID. Require its
+   single-dispatch ticket to identify exactly one lease, including
+   after settlement. A dispatched ticket spent one attempt. Match
+   lease and ticket states. Preserve valid held and settled leases,
+   unlinked manual and legacy walks and pre-request selections.
+   Keep existing validation of a selected observation against the
+   current usable group. Do not infer original eligibility.
+4. Keep indexed queries bounded to the publisher, locator, observed
+   batch and applicable dispatch. Fetch ticket rows before decoding. Mask
+   malformed historical source values, including ticket timestamps. Preserve query errors. No completion replay or media access.
 
 ## Boundary
 
-A valid source alone cannot explain whether later inventory should
-retain proof. #1467 checks inheritance, intervening walks after the
-publisher, relists, holds, group transitions and retirement. It owns
-all three findings from #1465 review 4. This split preserves existing
-current checks and does not claim to detect those contradictions.
+#1468 checks historical verification assignments, original group and
+eligibility at admission. It owns earlier selected sightings and their
+physical observation counts. #1467 checks proof continuity after
+publication, including intervening walks, relists, holds, group
+transitions and retirement. Preserve the current checks from #1338.
 
 ## Global Constraints
 
@@ -82,12 +69,12 @@ scheduling in #1463.
 - Actors and deployments
   - Local operators and control-plane callers on SQLite including old catalogs.
 - Invariants and assets
-  - Direct attribution, original assignment, admission ordering and queue atomicity.
+  - Direct attribution, dispatch evidence and queue atomicity.
 - Accepted failure classes
   - Indistinguishable pre-index history or a full replacement without
     conclusive publication evidence may leave the source uncertain.
 - Covered elsewhere
-  - Inheritance #1467, current checks and writers #1338, membership
+  - Historical assignment #1468, inheritance #1467, current checks and writers #1338, membership
     #1328, recovery #1337, #1458 and #1459, experiments #1330.
 
 ## Threat model
