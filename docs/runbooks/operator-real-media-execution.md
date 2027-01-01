@@ -519,9 +519,15 @@ admission. A later inventory can replace that group. Earlier sightings
 of the same movie between that inventory and admission must be valid
 repeat selections, each with one saved observation and its own ticket
 and lease. A failed inventory can displace the original group even if
-it never reached that movie. Checking walks after publication, relists,
-location holds and retirement follows in
-#1467. Coverage and filters follow in #1464, scheduling in #1463.
+it never reached that movie.
+
+Listing and selection also check intervening walks through the last
+sighting, even after verification clears. An unread path can retain
+proof. Relisting a missing movie or changing its sidecar group can
+replace the hold on the live file. If the recorded hold or verification
+contradicts that history, selection returns a database error before
+writing a request or event. Preserve the catalog for diagnosis.
+Coverage and filters follow in #1464, scheduling in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug
 binaries, run `python3 scripts/inventory-membership.py`. It generates 5,463
