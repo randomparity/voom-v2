@@ -12,6 +12,11 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > #1467 owns inheritance across subsequent walks and relists,
 > holds and retirement. This supersedes the issue assignment below.
 
+> Amendment for #1468. A selected publication must match its original
+> inventory at admission, even after replacement. Earlier sightings on
+> that revision must be valid repeat selections with one physical
+> observation apiece. A later repeat cannot repair a broken assignment.
+
 ## Context
 
 Operators can select a movie while another request occupies the root.
