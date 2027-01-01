@@ -16,7 +16,7 @@ use super::{
 };
 use crate::repo::execution::{
     leases::{LeaseState, ReleaseReason, SqliteLeaseRepo},
-    tickets::{SqliteTicketRepo, Ticket, TicketState, row_to_ticket},
+    tickets::{SqliteTicketRepo, Ticket, TicketState, row_to_ticket, ticket_row_in_tx},
 };
 
 /// Request plus the latest attempt. A retry retains its interrupted attempt
@@ -597,12 +597,7 @@ pub(super) async fn check_evidence_binding(
     else {
         return Ok(());
     };
-    // Keep the SQL source but never echo malformed historical ticket values.
-    let row = sqlx::query("SELECT * FROM tickets WHERE id=?")
-        .bind(i64_from_u64(ticket_id.0, "publisher ticket")?)
-        .fetch_one(tx.raw_conn())
-        .await
-        .map_err(database)?;
+    let row = ticket_row_in_tx(tx, ticket_id).await?.ok_or_else(invalid)?;
     let ticket = publication_value(row_to_ticket(&row))?;
     publication_value(check_ticket(&ticket, session))?;
     if lease.is_some() != (session.scope == ScanScope::Inventory && session.started_at.is_some()) {

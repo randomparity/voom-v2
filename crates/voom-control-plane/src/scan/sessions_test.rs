@@ -5177,6 +5177,40 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_distinguishes_malformed_ticket_values_from_missing_columns() {
+        let (f, ticket, _) = linked_full_publisher().await;
+        let pool = f.cp.pool_for_test();
+        sqlx::query("UPDATE tickets SET created_at='bad-time' WHERE id=?")
+            .bind(i64::try_from(ticket.0).unwrap())
+            .execute(pool)
+            .await
+            .unwrap();
+        for err in proof_errors(&f).await {
+            assert!(
+                matches!(&err, voom_core::VoomError::Database {message, source: None}
+                if message == "inventory verification contradicts its publication history"),
+                "{err:?}"
+            );
+        }
+
+        // A wildcard query would still succeed and mask this schema error
+        // as another malformed ticket value during decoding.
+        sqlx::query("ALTER TABLE tickets RENAME COLUMN created_at TO old_created_at")
+            .execute(pool)
+            .await
+            .unwrap();
+        for err in proof_errors(&f).await {
+            assert!(
+                matches!(&err, voom_core::VoomError::Database {message, source: Some(source)}
+                if message.starts_with("tickets get_in_tx")
+                    && source.is::<sqlx::Error>()
+                    && source.to_string().contains("no such column: created_at")),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_keeps_the_source_of_a_failed_historical_pin_query() {
         let f = historical_pin().await;
         sqlx::query("ALTER TABLE verification_groups RENAME COLUMN digest TO old_digest")
