@@ -509,14 +509,13 @@ return a database error before a request enters the queue. Preserve
 the database and inspect scan history. Do not edit timestamps or
 session references by hand.
 
-Listing and selection also check the publishing batch, original group and
-intervening walks. A group or root change can clear verification. A full
-walk can leave a path unread, so a gap alone does not prove absence.
-Location, hold and retirement records can rule out an omission. Contradictory
-history can produce the same database error even after verification clears.
-Older catalogs can lack an index entry or request for a valid observation.
-These checks read the catalog only. Coverage and filters follow in #1464,
-and drain scheduling and root limits in #1463.
+Listing and selection check the direct publishing batch, evidence and
+the group eligible when verification was admitted. A contradiction in
+that source can produce the same database error even after verification
+clears. Valid older catalogs can lack an index entry, pin or request.
+These checks read only the catalog. Checking whether intervening walks,
+relists and location holds explain retained or cleared proof follows in
+#1467. Coverage and filters follow in #1464, scheduling in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug
 binaries, run `python3 scripts/inventory-membership.py`. It generates 5,463

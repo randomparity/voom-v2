@@ -4372,18 +4372,8 @@ mod batch_publication {
         names: &[&str],
         groups: Vec<voom_core::InventoryGroup>,
     ) -> ScanSessionId {
-        let (id, lease) = start_reinventory(fixture).await;
-        finish_inventory(fixture, id, lease, names, groups).await
-    }
-
-    async fn finish_inventory(
-        fixture: &Fixture,
-        id: ScanSessionId,
-        lease: Lease,
-        names: &[&str],
-        groups: Vec<voom_core::InventoryGroup>,
-    ) -> ScanSessionId {
         let cp = &fixture.cp;
+        let (id, lease) = start_reinventory(fixture).await;
         let sightings = names
             .iter()
             .map(|name| {
@@ -4928,20 +4918,15 @@ mod batch_publication {
 
     #[tokio::test]
     async fn inventory_authority_rejects_another_owner_in_retained_proof() {
-        for direct in [true, false] {
-            let f = fixture().await;
-            whole_scan(&f, vec![seen("a.mkv", 'a', Some("film"))]).await;
-            let source = f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].last_session_id;
-            let middle = publish_inventory(&f, &["a"], vec![]).await;
-            publish_inventory(&f, &["a"], vec![]).await;
-            assert!(
-                f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
-                    .verified_at
-                    .is_some()
-            );
-            redirect_owner(&f, if direct { source } else { middle }).await;
-            reject_bad_proof(&f).await;
-        }
+        let f = fixture().await;
+        whole_scan(&f, vec![seen("a.mkv", 'a', Some("film"))]).await;
+        let source = f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].last_session_id;
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(page[0].verified_at.is_some());
+        select_entry(&f, page[1].id).await;
+        redirect_owner(&f, source).await;
+        reject_bad_proof(&f).await;
     }
 
     #[tokio::test]
@@ -5179,67 +5164,46 @@ mod batch_publication {
         reject_bad_proof(&f).await;
     }
 
-    async fn retained_direct_walks(f: &Fixture) -> [ScanSessionId; 3] {
-        // Every inventory starts on an idle root, without a request row.
-        let original = publish_inventory(f, &["a"], vec![keyed_group()]).await;
-        verify_keyed_group(f).await;
-        let middle = publish_inventory(f, &["a"], vec![keyed_group()]).await;
-        let current = publish_inventory(f, &["a", "b"], vec![keyed_group()]).await;
+    #[tokio::test]
+    async fn inventory_pin_chronology_rejects_lost_pre_request_assignment() {
+        let f = fixture().await;
+        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        let (id, lease) = select_group(&f).await;
+        f.cp.fail_scan_session(fail_input(&f, id, "before-batch"))
+            .await
+            .unwrap();
+        f.cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+        let (assigned, selected) = upgraded_pin(&f).await;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
         let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
         assert!(page[0].verified_at.is_some());
-        select_entry(f, page[1].id).await;
-        [original, middle, current]
+        select_entry(&f, page[1].id).await;
+        // The earlier pin proves even this requestless selection needed one.
+        let changed = sqlx::query("DELETE FROM verification_membership WHERE session_id=?")
+            .bind(i64::try_from(selected.0).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        // Remove the digest too, so only the earlier pin witnesses the upgrade.
+        sqlx::query("DELETE FROM verification_groups WHERE inventory_session_id=?")
+            .bind(i64::try_from(assigned.0).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
     }
 
     #[tokio::test]
     async fn inventory_direct_lease_checks_the_original_pin() {
         let f = fixture().await;
-        let [original, _, current] = retained_direct_walks(&f).await;
+        let original = publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        verify_keyed_group(&f).await;
+        let current = publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(page[0].verified_at.is_some());
+        select_entry(&f, page[1].id).await;
         redirect_lease(&f, original, current).await;
-        reject_bad_proof(&f).await;
-    }
-
-    #[tokio::test]
-    async fn inventory_direct_lease_checks_the_middle_walk() {
-        let f = fixture().await;
-        let [_, middle, current] = retained_direct_walks(&f).await;
-        redirect_lease(&f, middle, current).await;
-        reject_bad_proof(&f).await;
-    }
-
-    #[tokio::test]
-    async fn inventory_authority_checks_the_ticket_of_a_middle_lease() {
-        let f = fixture().await;
-        let cp = &f.cp;
-        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
-        let (first, lease) = select_group(&f).await;
-        // Queue the middle inventory to give it an independent request and attempt.
-        let ScanRunOutcome::Queued(walk) = cp.request_inventory(f.root_id, 30).await.unwrap()
-        else {
-            panic!("inventory must wait for verification")
-        };
-        finish_keyed_verification(&f, first, lease).await;
-        cp.admit_waiting_scan(f.root_id, T0).await.unwrap();
-        let admitted = cp.scan_request(walk.request_id).await.unwrap();
-        let middle = admitted.scan_session_id.unwrap();
-        let lease =
-            acquire_scan_lease(&f, admitted.ticket_id.unwrap(), Duration::seconds(60)).await;
-        cp.start_scoped_scan_session(start_input(&f, middle, "middle"), Some(lease.id))
-            .await
-            .unwrap();
-        finish_inventory(&f, middle, lease, &["a"], vec![keyed_group()]).await;
-        let last = publish_inventory(&f, &["a"], vec![keyed_group()]).await;
-        assert!(
-            cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
-                .verified_at
-                .is_some()
-        );
-        assert!(cp.scan_request(walk.request_id).await.is_ok());
-        redirect_lease(&f, middle, last).await;
-        assert!(matches!(
-            cp.scan_request(walk.request_id).await,
-            Err(voom_core::VoomError::Database { .. })
-        ));
         reject_bad_proof(&f).await;
     }
 
@@ -5282,49 +5246,18 @@ mod batch_publication {
     }
 
     #[tokio::test]
-    async fn inventory_projection_selection_checks_every_inherited_binding() {
+    async fn inventory_projection_rejects_invalid_publisher_positions() {
         let f = fixture().await;
-        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
-        verify_keyed_group(&f).await;
-        let middle = publish_inventory(&f, &["a"], vec![keyed_group()]).await;
-        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
-        assert!(
-            f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
-                .verified_at
-                .is_some()
-        );
-        // The publisher and the new group both check out independently.
-        sqlx::query("UPDATE scan_sessions SET scoped_lease_id=NULL WHERE id=?")
-            .bind(i64::try_from(middle.0).unwrap())
+        whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(page[0].verified_at.is_some());
+        select_entry(&f, page[1].id).await;
+        sqlx::query("UPDATE scan_observations SET ordinal=7 WHERE scan_session_id=1")
             .execute(f.cp.pool_for_test())
             .await
             .unwrap();
         reject_bad_proof(&f).await;
-    }
-
-    #[tokio::test]
-    async fn inventory_projection_rejects_invalid_publisher_and_inherited_positions() {
-        for publisher in [true, false] {
-            let f = fixture().await;
-            whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
-            let middle = publish_inventory(&f, &["a"], vec![]).await;
-            publish_inventory(&f, &["a"], vec![]).await;
-            assert!(
-                f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
-                    .verified_at
-                    .is_some()
-            );
-            sqlx::query("UPDATE scan_observations SET ordinal=7 WHERE scan_session_id=?")
-                .bind(if publisher {
-                    1
-                } else {
-                    i64::try_from(middle.0).unwrap()
-                })
-                .execute(f.cp.pool_for_test())
-                .await
-                .unwrap();
-            reject_bad_proof(&f).await;
-        }
     }
 
     #[tokio::test]
@@ -5379,364 +5312,6 @@ mod batch_publication {
         reject_bad_proof(&f).await;
     }
 
-    async fn unread_full_walk(f: &Fixture) -> ScanSessionId {
-        let id = request(f).await.id;
-        f.cp.start_scan_session(start_input(f, id, &format!("start-{id}")))
-            .await
-            .unwrap();
-        let mut input = complete_input(f, id, &format!("unread-{id}"), None, 0);
-        input
-            .unread
-            .push(ProviderRelativeLocator::new("a.mkv".into()).unwrap());
-        f.cp.complete_scan_session(input).await.unwrap();
-        id
-    }
-
-    #[tokio::test]
-    async fn inventory_unread_survivor_remains_inside_later_start_watermarks() {
-        let f = fixture().await;
-        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
-        verify_keyed_group(&f).await;
-        unread_full_walk(&f).await;
-        let second = unread_full_walk(&f).await;
-        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
-        let entries = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
-        assert!(entries[0].verified_at.is_some());
-        select_entry(&f, entries[1].id).await;
-        // The first gap witnessed the surviving location. Lowering a later
-        // watermark cannot turn it into an arrival after the second gap.
-        sqlx::query("UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE id=?")
-            .bind(i64::try_from(second.0).unwrap())
-            .execute(f.cp.pool_for_test())
-            .await
-            .unwrap();
-        sqlx::query(
-            "UPDATE inventory_entries SET verified_at=NULL, verified_session_id=NULL
-             WHERE provider_relative_locator='a.mkv'",
-        )
-        .execute(f.cp.pool_for_test())
-        .await
-        .unwrap();
-        reject_bad_proof(&f).await;
-    }
-
-    #[tokio::test]
-    async fn inventory_unread_survivor_cannot_lose_selected_proof_before_queueing() {
-        let f = fixture().await;
-        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
-        verify_keyed_group(&f).await;
-        let gap = unread_full_walk(&f).await;
-        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
-        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
-        assert!(page[0].verified_at.is_some());
-        select_entry(&f, page[1].id).await;
-        // A readable omission would have retired this location or left
-        // a hold on it. Neither happened, even after the second listing.
-        let damaged = sqlx::query(
-            "UPDATE inventory_entries SET verified_at=NULL, verified_session_id=NULL
-             WHERE provider_relative_locator='a.mkv' AND withheld_location_id IS NULL
-              AND EXISTS(SELECT 1 FROM file_locations l JOIN scan_sessions s ON s.id=?
-               WHERE l.provider_relative_locator='a.mkv' AND l.epoch=0 AND l.retired_at IS NULL
-                 AND l.id<=s.location_high_watermark_id)",
-        )
-        .bind(i64::try_from(gap.0).unwrap())
-        .execute(f.cp.pool_for_test())
-        .await
-        .unwrap();
-        assert_eq!(damaged.rows_affected(), 1);
-        reject_bad_proof(&f).await;
-    }
-
-    // A legitimate advance clears verification. Its absence cannot excuse
-    // an impossible sequence between the publisher and the new inventory.
-    async fn cleared_after_advance(
-        walks: usize,
-        evidence: Option<&str>,
-    ) -> (Fixture, ScanSessionId) {
-        let f = fixture().await;
-        sqlx::query("UPDATE library_roots SET root_epoch=2 WHERE id=?")
-            .bind(i64::try_from(f.root_id.0).unwrap())
-            .execute(f.cp.pool_for_test())
-            .await
-            .unwrap();
-        whole_scan(&f, vec![seen("a.mkv", 'a', evidence)]).await;
-        apply_start_root_fence(&f, StartRootFence::EpochDrift).await;
-        for _ in 1..walks {
-            unread_full_walk(&f).await;
-        }
-        let gap = unread_full_walk(&f).await;
-        publish_inventory(&f, &["a", "b"], vec![]).await;
-        let entries = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
-        assert!(!entries[0].stale_root && entries[0].verified_at.is_none());
-        select_entry(&f, entries[1].id).await;
-        (f, gap)
-    }
-
-    #[tokio::test]
-    async fn inventory_epoch_order_allows_clearing_and_waiting_on_an_advance() {
-        let (f, _) = cleared_after_advance(1, Some("movie")).await;
-        let id = f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
-        f.cp.request_inventory_verification(id, 30).await.unwrap();
-        let (_, status, attempts) = request_state(&f, id).await;
-        assert_eq!((status.as_str(), attempts), ("waiting", 0));
-    }
-
-    #[tokio::test]
-    async fn inventory_epoch_order_rejects_a_reversal_with_cleared_proof() {
-        for evidence in [None, Some("movie")] {
-            let (f, gap) = cleared_after_advance(1, evidence).await;
-            sqlx::query("UPDATE scan_sessions SET root_epoch=1 WHERE id=?")
-                .bind(i64::try_from(gap.0).unwrap())
-                .execute(f.cp.pool_for_test())
-                .await
-                .unwrap();
-            reject_bad_proof(&f).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn inventory_epoch_order_keeps_the_last_epoch_across_walk_pages() {
-        let (f, gap) = cleared_after_advance(33, Some("movie")).await;
-        // Walk 33 still matches the publisher, but precedes walk 32 in epoch.
-        sqlx::query("UPDATE scan_sessions SET root_epoch=2 WHERE id=?")
-            .bind(i64::try_from(gap.0).unwrap())
-            .execute(f.cp.pool_for_test())
-            .await
-            .unwrap();
-        reject_bad_proof(&f).await;
-    }
-
-    async fn reject_unread_epoch_reversal(publisher_epoch: i64, unread_epoch: i64) {
-        let f = fixture().await;
-        let cp = &f.cp;
-        sqlx::query("UPDATE library_roots SET root_epoch=? WHERE id=?")
-            .bind(publisher_epoch)
-            .bind(i64::try_from(f.root_id.0).unwrap())
-            .execute(cp.pool_for_test())
-            .await
-            .unwrap();
-        whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
-        let gap = unread_full_walk(&f).await;
-        publish_inventory(&f, &["a", "b"], vec![]).await;
-        let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
-        assert!(entries[0].verified_at.is_some());
-        select_entry(&f, entries[1].id).await;
-        // Both epochs must be individually valid for the current root.
-        if unread_epoch > publisher_epoch {
-            apply_start_root_fence(&f, StartRootFence::EpochDrift).await;
-        }
-        sqlx::query("UPDATE scan_sessions SET root_epoch=? WHERE id=?")
-            .bind(unread_epoch)
-            .bind(i64::try_from(gap.0).unwrap())
-            .execute(cp.pool_for_test())
-            .await
-            .unwrap();
-        reject_bad_proof(&f).await;
-    }
-
-    #[tokio::test]
-    async fn inventory_unread_epoch_cannot_precede_the_publisher() {
-        reject_unread_epoch_reversal(2, 1).await;
-    }
-
-    #[tokio::test]
-    async fn inventory_unread_epoch_cannot_follow_the_inheriting_inventory() {
-        reject_unread_epoch_reversal(1, 2).await;
-    }
-
-    #[tokio::test]
-    async fn inventory_unread_epoch_advance_allows_cleared_proof() {
-        let f = fixture().await;
-        whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
-        apply_start_root_fence(&f, StartRootFence::EpochDrift).await;
-        unread_full_walk(&f).await;
-        publish_inventory(&f, &["a"], vec![]).await;
-        let entries = f.cp.inventory_page(f.root_id, None, 1).await.unwrap();
-        assert!(!entries[0].stale_root && entries[0].verified_at.is_none());
-        select_entry(&f, entries[0].id).await;
-    }
-
-    async fn verify_then_omit(f: &Fixture, gap: &str) {
-        publish_inventory(f, &["a"], vec![keyed_group()]).await;
-        verify_keyed_group(f).await;
-        if gap == "inventory" {
-            publish_inventory(f, &["b"], vec![]).await;
-        } else {
-            if gap == "arrival" {
-                sqlx::query(
-                    "UPDATE file_locations SET retired_at=observed_at, epoch=epoch+1
-                     WHERE provider_relative_locator='a.mkv'",
-                )
-                .execute(f.cp.pool_for_test())
-                .await
-                .unwrap();
-            }
-            whole_scan(f, vec![seen("other.mkv", 'b', None)]).await;
-        }
-    }
-
-    async fn relist_and_select_b(f: &Fixture) {
-        publish_inventory(f, &["a", "b"], vec![keyed_group()]).await;
-        let entries = f.cp.inventory_page(f.root_id, None, 8).await.unwrap();
-        assert!(!entries[0].missing && entries[0].verified_at.is_none());
-        let b = entries
-            .iter()
-            .find(|e| e.provider_relative_locator.as_str() == "b.mkv")
-            .unwrap();
-        select_entry(f, b.id).await;
-    }
-
-    #[tokio::test]
-    async fn inventory_gap_relist_requires_the_witnessed_occupant() {
-        for gap in ["inventory", "retirement", "arrival"] {
-            let f = fixture().await;
-            verify_then_omit(&f, gap).await;
-            if gap != "inventory" {
-                seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
-            }
-            relist_and_select_b(&f).await;
-            let removed = sqlx::query(
-                "UPDATE inventory_entries SET withheld_location_id=NULL
-                 WHERE provider_relative_locator='a.mkv' AND withheld_location_id IS NOT NULL",
-            )
-            .execute(f.cp.pool_for_test())
-            .await
-            .unwrap();
-            assert_eq!(removed.rows_affected(), 1);
-            reject_bad_proof(&f).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn inventory_gap_relist_keeps_an_earlier_viable_explanation() {
-        let f = fixture().await;
-        verify_then_omit(&f, "arrival").await;
-        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
-        // A replacement arriving after this first relist cannot disprove
-        // the earlier omission, even if another unread walk sees its ID.
-        seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
-        unread_full_walk(&f).await;
-        relist_and_select_b(&f).await;
-        let id = f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
-        f.cp.request_inventory_verification(id, 30).await.unwrap();
-        let (_, status, attempts) = request_state(&f, id).await;
-        assert_eq!((status.as_str(), attempts), ("waiting", 0));
-    }
-
-    #[tokio::test]
-    async fn inventory_gap_retirement_cannot_share_a_survivors_address() {
-        let f = fixture().await;
-        verify_then_omit(&f, "retirement").await;
-        let occupant = seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
-        relist_and_select_b(&f).await;
-        // Even with a matching hold, the replacement cannot have occupied
-        // this same address before the other location's retirement.
-        sqlx::query("UPDATE scan_sessions SET location_high_watermark_id=? WHERE scope='full'")
-            .bind(i64::try_from(occupant).unwrap())
-            .execute(f.cp.pool_for_test())
-            .await
-            .unwrap();
-        reject_bad_proof(&f).await;
-    }
-
-    #[tokio::test]
-    async fn inventory_gap_retirement_cannot_name_the_retiree_as_a_sidecar() {
-        let f = fixture().await;
-        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
-        verify_keyed_group(&f).await;
-        whole_scan(
-            &f,
-            vec![with_sidecar(
-                seen("other.mkv", 'b', Some("movie")),
-                "other.srt",
-                '5',
-            )],
-        )
-        .await;
-        relist_and_select_b(&f).await;
-        let named = sqlx::query(
-            "UPDATE scan_observations SET evidence_json=json_set(
-                evidence_json,'$.sidecars[0].provider_relative_locator','a.mkv')
-             WHERE provider_relative_locator='other.mkv'",
-        )
-        .execute(f.cp.pool_for_test())
-        .await
-        .unwrap();
-        assert_eq!(named.rows_affected(), 1);
-        reject_bad_proof(&f).await;
-    }
-
-    async fn relisted_after_retirement() -> Fixture {
-        let f = fixture().await;
-        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
-        verify_keyed_group(&f).await;
-        // Leave the sidecar unread so only the primary retires.
-        let gap = request(&f).await.id;
-        f.cp.start_scan_session(start_input(&f, gap, "retire-primary"))
-            .await
-            .unwrap();
-        let mut done = complete_input(&f, gap, "retired", None, 0);
-        done.unread
-            .push(ProviderRelativeLocator::new("a.srt".into()).unwrap());
-        let outcome = f.cp.complete_scan_session(done).await.unwrap();
-        assert_eq!(outcome.retired_location_count, 1);
-        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
-        let entries = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
-        assert!(!entries[0].missing && entries[0].verified_at.is_none());
-        select_entry(&f, entries[1].id).await;
-        f
-    }
-
-    #[tokio::test]
-    async fn inventory_projection_requires_a_possible_retirement_before_queueing() {
-        for damage in [
-            "UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE scope='full'",
-            "UPDATE scan_sessions SET retired_location_count=0 WHERE scope='full'",
-            "UPDATE file_locations SET retired_at='2001-01-01T00:00:00Z' WHERE retired_by_scan_session_id IS NOT NULL",
-            "UPDATE file_locations SET epoch=0 WHERE retired_by_scan_session_id IS NOT NULL",
-        ] {
-            let f = relisted_after_retirement().await;
-            let changed = sqlx::query(damage)
-                .execute(f.cp.pool_for_test())
-                .await
-                .unwrap();
-            assert_eq!(changed.rows_affected(), 1);
-            reject_bad_proof(&f).await;
-        }
-        // A real retirement explains the lost proof after a matching relist.
-        let f = relisted_after_retirement().await;
-        let id = f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
-        f.cp.request_inventory_verification(id, 30).await.unwrap();
-        let (_, status, attempts) = request_state(&f, id).await;
-        assert_eq!((status.as_str(), attempts), ("waiting", 0));
-    }
-
-    #[tokio::test]
-    async fn inventory_projection_distinguishes_retirement_from_a_full_unread_gap() {
-        let f = fixture().await;
-        whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
-        unread_full_walk(&f).await;
-        assert!(
-            f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
-                .verified_at
-                .is_some()
-        );
-        assert_eq!(
-            whole_scan(&f, vec![seen("b.mkv", 'b', Some("other"))]).await,
-            1
-        );
-        assert!(f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].missing);
-        sqlx::query(
-            "UPDATE inventory_entries SET missing=0,
-            verified_at=(SELECT accepted_at FROM scan_observation_batches WHERE scan_session_id=1),
-            verified_session_id=1 WHERE provider_relative_locator='a.mkv'",
-        )
-        .execute(f.cp.pool_for_test())
-        .await
-        .unwrap();
-        reject_bad_proof(&f).await;
-    }
-
     #[tokio::test]
     async fn inventory_projection_requires_the_latest_group_and_lease() {
         for target in ["missing", "redirected", "unbound", "lost_group"] {
@@ -5779,14 +5354,6 @@ mod batch_publication {
 
     async fn verify_keyed_group(f: &Fixture) -> ScanSessionId {
         let (id, lease) = select_group(f).await;
-        finish_keyed_verification(f, id, lease).await
-    }
-
-    async fn finish_keyed_verification(
-        f: &Fixture,
-        id: ScanSessionId,
-        lease: Lease,
-    ) -> ScanSessionId {
         let cp = &f.cp;
         cp.accept_scan_observation_batch(batch_of(
             f,
@@ -6004,7 +5571,7 @@ mod batch_publication {
     }
 
     #[tokio::test]
-    async fn inventory_projection_detects_lost_selected_and_inherited_publications() {
+    async fn inventory_projection_checks_selected_file_identity_and_publisher_pair() {
         for inherited in [false, true] {
             let f = fixture().await;
             let cp = &f.cp;
@@ -6031,6 +5598,11 @@ mod batch_publication {
                 .await
                 .unwrap();
             reject_bad_proof(&f).await;
+            if inherited {
+                // A later inventory can clear both fields. Its transitions
+                // are checked separately in #1467.
+                continue;
+            }
             // Pre-upgrade loss gives the migration no timestamp to backfill.
             sqlx::query("UPDATE inventory_entries SET verified_session_id=NULL")
                 .execute(cp.pool_for_test())
@@ -6067,27 +5639,6 @@ mod batch_publication {
                 publish_inventory(&f, &["a"], vec![]).await;
             }
         }
-    }
-
-    #[tokio::test]
-    async fn inventory_projection_cannot_be_restored_across_an_omission() {
-        let f = fixture().await;
-        let cp = &f.cp;
-        whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
-        publish_inventory(&f, &["b"], vec![]).await;
-        let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
-        assert!(entries[0].missing && !entries[1].missing);
-        publish_inventory(&f, &["a"], vec![]).await;
-        assert!(
-            cp.inventory_page(f.root_id, None, 2)
-                .await
-                .unwrap()
-                .iter()
-                .all(|entry| entry.verified_at.is_none())
-        );
-        sqlx::query("UPDATE inventory_entries SET verified_at=(SELECT accepted_at FROM scan_observation_batches WHERE scan_session_id=1),
-            verified_session_id=1,withheld_location_id=NULL WHERE provider_relative_locator='a.mkv'").execute(cp.pool_for_test()).await.unwrap();
-        reject_bad_proof(&f).await;
     }
 
     #[tokio::test]
