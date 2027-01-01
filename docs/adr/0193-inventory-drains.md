@@ -18,10 +18,16 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > observation apiece. A later repeat cannot repair a broken assignment.
 
 > Amendment for #1467. Listing and waiting selection check continuity
-> through intervening walks even after proof clears. A relist or changed
-> group must explain the surviving hold at lookup time. A genuine unread
-> path can preserve verification. Contradictory history stops selection
-> before it writes a request or event.
+> through intervening walks even after proof clears. Check earlier
+> session terminality, accepted batch coverage and changes in discovery
+> or membership. Contradictory history stops selection before it writes
+> a request or event. #1471 separately checks location holds, survivor
+> protection and retirement history.
+>
+> **Keep only the direct check.** verified: the publisher and latest
+> discovery can agree across an omission that cleared proof. See
+> `inventory_projection_cannot_be_restored_across_an_omission`. Detecting
+> this requires reading intervening walks in the same transaction.
 
 ## Context
 
