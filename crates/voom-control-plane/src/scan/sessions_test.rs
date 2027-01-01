@@ -5063,6 +5063,36 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_pin_chronology_checks_the_previous_selection_before_a_repeat() {
+        for damage in [
+            "UPDATE verification_membership SET primary_locator='b.mkv' WHERE session_id=?",
+            "UPDATE verification_membership SET lease_id=NULL WHERE session_id=?",
+            "UPDATE scan_sessions SET target_locator='b.mkv' WHERE id=?",
+            "UPDATE scan_sessions SET root_epoch=root_epoch+1 WHERE id=?",
+        ] {
+            let f = fixture().await;
+            let revision = publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+            let first = verify_keyed_group(&f).await;
+            let repeated = verify_keyed_group(&f).await;
+            let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            assert_eq!(page[0].last_session_id, repeated);
+            assert_eq!(page[0].membership_session_id, Some(revision));
+            assert!(page[0].verified_at.is_some());
+
+            // b keeps the root busy and provides another valid assignment
+            // on the same revision. It could never have authorized a.
+            select_entry(&f, page[1].id).await;
+            let changed = sqlx::query(damage)
+                .bind(i64::try_from(first.0).unwrap())
+                .execute(f.cp.pool_for_test())
+                .await
+                .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            reject_bad_proof(&f).await;
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_pin_chronology_counts_failed_inventory_attempts() {
         let f = fixture().await;
         publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
@@ -5359,7 +5389,7 @@ mod batch_publication {
             f,
             id,
             0,
-            "one",
+            &format!("one-{id}"),
             vec![with_sidecar(
                 keyed("a.mkv", 'a', Some("film")),
                 "a.srt",
@@ -5368,7 +5398,7 @@ mod batch_publication {
         ))
         .await
         .unwrap();
-        cp.complete_scan_session(complete_input(f, id, "done", Some(0), 1))
+        cp.complete_scan_session(complete_input(f, id, &format!("done-{id}"), Some(0), 1))
             .await
             .unwrap();
         cp.release_lease(lease.id, json!({}), T0).await.unwrap();

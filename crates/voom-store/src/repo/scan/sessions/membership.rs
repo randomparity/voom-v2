@@ -906,10 +906,15 @@ impl SqliteScanSessionRepo {
                 EXISTS(SELECT 1 FROM scan_observations o
                     CROSS JOIN scan_sessions s ON s.id=o.scan_session_id
                     LEFT JOIN verification_membership prior ON prior.session_id=s.id
+                    LEFT JOIN leases bound ON bound.id=prior.lease_id
                     WHERE o.provider_relative_locator=p.primary_locator
                       AND o.scan_session_id>p.inventory_session_id AND o.scan_session_id<p.session_id
-                      AND s.storage_root_id=?2 AND (s.scope='full' OR
-                        (s.scope='verify' AND prior.inventory_session_id IS NOT p.inventory_session_id))
+                      AND s.storage_root_id=?2 AND (s.scope IS NOT 'verify'
+                        OR prior.inventory_session_id IS NOT p.inventory_session_id
+                        OR prior.primary_locator IS NOT p.primary_locator
+                        OR s.target_locator IS NOT p.primary_locator
+                        OR s.root_epoch IS NOT ?3
+                        OR bound.ticket_id IS NOT prior.ticket_id)
                 ) AS displaced,
                 EXISTS(SELECT 1 FROM file_locations f
                     WHERE f.storage_root_id=?2 AND f.provider_relative_locator=p.primary_locator
