@@ -6946,6 +6946,42 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_projection_rename_still_requires_presence_at_a_later_start() {
+        for moves in [2, 1] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            create_root(cp, f.node_id, "away").await;
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            publish_inventory(&f, &["a", "b"], vec![inventory_group("a")]).await;
+            let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            // B starts with an empty root. Only a departure and a return
+            // could explain a held file now live at C on the same root.
+            select_entry(&f, page[1].id).await;
+            let file = seed_rooted_location(cp, f.root_id, "c.mkv").await;
+            sqlx::query("UPDATE file_locations SET epoch=? WHERE id=?")
+                .bind(moves)
+                .bind(i64::try_from(file).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            sqlx::query("UPDATE inventory_entries SET withheld_location_id=? WHERE provider_relative_locator='a.mkv'")
+                .bind(i64::try_from(file).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            if moves == 1 {
+                reject_bad_proof(&f).await;
+            } else {
+                cp.inventory_page(f.root_id, None, 2).await.unwrap();
+                cp.request_inventory_verification(page[0].id, 30)
+                    .await
+                    .unwrap();
+                assert_eq!(request_state(&f, page[0].id).await.1, "waiting");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_projection_lower_start_dates_an_unattributed_retirement() {
         for changed in [false, true] {
             let f = fixture().await;

@@ -540,12 +540,21 @@ struct DirectSource<'a> {
     agrees: bool,
 }
 
+// Moving off this root and back costs two moves, even when the
+// return also changes the locator. A rename alone never leaves it.
+enum RootPresence {
+    FromAllocation,
+    FromLookup,
+    UndatedRetirement,
+    Unknown,
+}
+
 struct Lookup {
     live: Option<(FileLocationId, u64)>,
     held: Option<FileLocationId>,
     held_size: Option<u64>,
     retirement: Option<ScanSessionId>,
-    undated_immobile: bool,
+    presence: RootPresence,
 }
 
 impl Lookup {
@@ -561,7 +570,7 @@ impl Lookup {
             _ => None,
         };
         let mut retirement = None;
-        let mut undated_immobile = false;
+        let mut presence = RootPresence::Unknown;
         let mut held_size = None;
         if held.is_some() {
             let root =
@@ -577,7 +586,16 @@ impl Lookup {
                 return Err(invalid_publication());
             }
             retirement = end.filter(|_| here);
-            undated_immobile = retired && end.is_none() && epoch == 1;
+            let moves = epoch - u64::from(retired);
+            if here && moves < 2 {
+                let allocated_here = moves == u64::from(moved);
+                presence = match (retired && end.is_none(), allocated_here) {
+                    (true, true) => RootPresence::UndatedRetirement,
+                    (true, false) => RootPresence::Unknown,
+                    (false, true) => RootPresence::FromAllocation,
+                    (false, false) => RootPresence::FromLookup,
+                };
+            }
             held_size = Some(required_version_size(row, "held_size")?);
         }
         Ok(Self {
@@ -585,7 +603,7 @@ impl Lookup {
             held,
             held_size,
             retirement,
-            undated_immobile,
+            presence,
         })
     }
 
@@ -699,11 +717,20 @@ impl<'a> Inheritance<'a> {
         let mut occupant = None;
         for (&id, start) in starts {
             self.high = self.high.max(start.mark);
-            // An allocated file that never moved but vanished from the
-            // live maximum retired by this start. Only new acquisitions
-            // are excluded, even when no scan recorded the retirement.
-            if lookup.undated_immobile && lookup.held <= self.high && lookup.held > start.mark {
-                lookup.retirement.get_or_insert(id);
+            // A lower mark constrains the held file even if nothing
+            // remains at the original address. A later lookup may still
+            // acquire a new arrival at or after this start.
+            if lookup.held > start.mark && lookup.retirement.is_none_or(|end| id <= end) {
+                match lookup.presence {
+                    RootPresence::UndatedRetirement if lookup.held <= self.high => {
+                        lookup.retirement = Some(id);
+                    }
+                    RootPresence::FromAllocation if lookup.held <= self.high => {
+                        return Err(invalid_publication());
+                    }
+                    RootPresence::FromLookup | RootPresence::FromAllocation => self.cleared = false,
+                    _ => {}
+                }
             }
             let witness = witnesses.and_then(|files| {
                 files
