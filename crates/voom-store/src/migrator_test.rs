@@ -1290,18 +1290,19 @@ async fn migration_0068_binds_only_existing_timestamps() {
          idle_timeout_seconds,progress_deadline_at,requested_at,started_at,next_sequence,batch_count,observation_count,scope,
          terminal_at,location_high_watermark_id)
          SELECT value,9000001,1,9000001,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','succeeded',300,
-         '1970-01-01T00:05:00Z','1970-01-01T00:00:00Z','1970-01-01T00:00:01Z',1,1,2,
-         iif(value=1,'full','inventory'),'1970-01-01T00:00:03Z',9000001 FROM json_each('[1,2]');
+         '1970-01-01T00:05:00Z','1970-01-01T00:00:00Z','1970-01-01T00:00:01Z',1,1,iif(value IN (0,4),1,iif(value=3,4,3)),
+         iif(value=3,'inventory','full'),'1970-01-01T00:00:03Z',9000001 FROM json_each('[0,1,2,3,4]');
          INSERT INTO scan_observation_batches(scan_session_id,sequence,request_hash,observation_count,accepted_at,cumulative_observation_count,published_at_acceptance)
-         SELECT id,0,printf('%064x',id),2,'1970-01-01T00:00:02Z',2,1 FROM scan_sessions;
+         SELECT id,0,printf('%064x',id),observation_count,'1970-01-01T00:00:02Z',observation_count,1 FROM scan_sessions;
          INSERT INTO scan_observations(scan_session_id,batch_sequence,ordinal,provider_relative_locator,provider_object_identity,size_bytes,
          modified_at,stability_started_at,stability_confirmed_at,evidence_json)
-         SELECT s.id,0,k.value,iif(k.value=0,'one.mkv','workflow-fixture.mkv'),'movie',1,
+         SELECT s.id,0,k.value,CASE WHEN s.id=0 OR k.value=3 THEN 'zero.mkv' WHEN s.id=4 OR k.value=2 THEN 'future.mkv' WHEN k.value=0 THEN 'one.mkv' ELSE 'workflow-fixture.mkv' END,'movie',1,
          '1970-01-01T00:00:00Z','1970-01-01T00:00:00Z','1970-01-01T00:00:00Z',
-         CASE WHEN s.id=1 THEN json_object('size_bytes',1,'modified_at','1970-01-01T00:00:00Z','content_hash','blake3:'||printf('%064x',1),'probe_snapshot',json('{}'),'sidecars',json('[]')) END
-         FROM scan_sessions s CROSS JOIN json_each('[0,1]') k;
+         CASE WHEN s.id<>3 THEN json_object('size_bytes',1,'modified_at','1970-01-01T00:00:00Z','content_hash','blake3:'||printf('%064x',1),'probe_snapshot',json('{}'),'sidecars',json('[]')) END
+         FROM scan_sessions s CROSS JOIN json_each('[0,1,2,3]') k WHERE k.value<s.observation_count;
          INSERT INTO inventory_entries(storage_root_id,provider_relative_locator,last_session_id,verified_at)
-         VALUES (9000001,'one.mkv',2,'1970-01-01T00:00:02Z'),(9000001,'workflow-fixture.mkv',2,NULL);"
+         VALUES (9000001,'one.mkv',3,'1970-01-01T00:00:02Z'),(9000001,'workflow-fixture.mkv',3,NULL),
+                (9000001,'future.mkv',3,'1970-01-01T00:00:02Z'),(9000001,'zero.mkv',3,'1970-01-01T00:00:02Z');"
     ).execute(&pool).await.unwrap();
     crate::init::init_on(&pool).await.unwrap();
     let publishers: Vec<Option<i64>> =
@@ -1309,10 +1310,24 @@ async fn migration_0068_binds_only_existing_timestamps() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(publishers, [Some(1), None]);
+    // The third entry has a newer observation after its last sighting.
+    // Backfill stops at that sighting, even on a contradictory catalog.
+    assert_eq!(publishers, [Some(2), None, Some(2), Some(0)]);
     let repo = SqliteScanSessionRepo::new(pool.clone().into());
     let root = voom_core::StorageRootId(9_000_001);
-    let page = repo.inventory_page(root, None, 10).await.unwrap();
+    let page = repo.inventory_page(root, None, 2).await.unwrap();
     assert!(page[0].verified_at.is_some());
     assert!(page[1].verified_at.is_none());
+    // A linked zero publisher is still invalid.
+    assert!(matches!(
+        repo.inventory_page(root, Some(voom_core::InventoryEntryId(3)), 1)
+            .await,
+        Err(voom_core::VoomError::Database { .. })
+    ));
+    sqlx::query("UPDATE inventory_entries SET verified_session_id=2,verified_at='1970-01-01T00:00:02Z' WHERE id=2")
+        .execute(&pool).await.unwrap();
+    assert!(matches!(
+        repo.inventory_page(root, None, 2).await,
+        Err(voom_core::VoomError::Database { .. })
+    ));
 }

@@ -4,6 +4,14 @@
 
 Proposed. Extends [ADR 0192](0192-verification-requests.md).
 
+> Amendment for #1465. Listing and selection check the direct
+> publication and linked dispatch, even when later inventory has
+> cleared verification. A request-linked full publisher requires
+> its unique ticket lease. #1468 owns historical assignment and
+> eligibility at admission, including prior observation counts.
+> #1467 owns inheritance across subsequent walks and relists,
+> holds and retirement. This supersedes the issue assignment below.
+
 ## Context
 
 Operators can select a movie while another request occupies the root.

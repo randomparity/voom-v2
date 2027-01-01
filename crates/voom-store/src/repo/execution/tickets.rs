@@ -1405,15 +1405,23 @@ pub(in crate::repo) async fn get_in_tx_inner(
     tx: &mut StoreTx<'_>,
     id: TicketId,
 ) -> Result<Option<Ticket>, VoomError> {
-    let row = sqlx::query(SELECT_TICKET_BY_ID)
+    let row = ticket_row_in_tx(tx, id).await?;
+    row.as_ref().map(row_to_ticket).transpose()
+}
+
+// Inventory must preserve query failures while masking malformed ticket values.
+pub(in crate::repo) async fn ticket_row_in_tx(
+    tx: &mut StoreTx<'_>,
+    id: TicketId,
+) -> Result<Option<sqlx::sqlite::SqliteRow>, VoomError> {
+    sqlx::query(SELECT_TICKET_BY_ID)
         .bind(i64_from_u64(
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
         .fetch_optional(tx.raw_conn())
         .await
-        .map_err(|e| VoomError::database_context("tickets get_in_tx", e))?;
-    row.as_ref().map(row_to_ticket).transpose()
+        .map_err(|e| VoomError::database_context("tickets get_in_tx", e))
 }
 
 fn eligibility_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<OffsetDateTime, VoomError> {
@@ -1482,7 +1490,7 @@ fn parse_eligibility(stored: &str) -> Result<OffsetDateTime, VoomError> {
     ))
 }
 
-fn row_to_ticket(row: &sqlx::sqlite::SqliteRow) -> Result<Ticket, VoomError> {
+pub(in crate::repo) fn row_to_ticket(row: &sqlx::sqlite::SqliteRow) -> Result<Ticket, VoomError> {
     let id: i64 = row.try_get("id").map_err(|e| map_row_err("tickets", e))?;
     let job_id: Option<i64> = row
         .try_get("job_id")

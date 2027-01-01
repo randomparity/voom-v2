@@ -6638,6 +6638,261 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_projection_checks_unbound_sightings_without_a_publisher() {
+        for grouping in [true, false] {
+            let mut w = Walks::new().await;
+            let walk = w.start(ScanScope::Inventory).await;
+            w.record(walk, vec![film(1), observation("other.mkv")], false)
+                .await
+                .unwrap();
+            w.finish(walk).await;
+            let id: i64 = sqlx::query_scalar(
+                "SELECT id FROM inventory_entries WHERE provider_relative_locator='film.mkv'",
+            )
+            .fetch_one(w.tx.raw_conn())
+            .await
+            .unwrap();
+            let entry = voom_core::InventoryEntryId(u64::try_from(id).unwrap());
+            let (listed, rev) = SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, entry)
+                .await
+                .unwrap();
+            assert_eq!((listed.verified_at, rev), (None, None));
+            // Pre-group catalogs supply neither verification evidence nor
+            // staged groups, even on a sibling path outside the page.
+            if grouping {
+                sqlx::query("INSERT INTO inventory_groups VALUES(?,'other.mkv','[]')")
+                    .bind(i64::try_from(walk.0).unwrap())
+                    .execute(w.tx.raw_conn())
+                    .await
+                    .unwrap();
+            } else {
+                sqlx::query(
+                    "UPDATE scan_observations SET evidence_json=? WHERE provider_relative_locator='film.mkv'",
+                )
+                .bind(serde_json::to_string(&full(1).evidence).unwrap())
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            }
+            assert!(matches!(
+                SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, entry).await,
+                Err(VoomError::Database { .. })
+            ));
+            w.tx.commit().await.unwrap();
+            assert!(matches!(
+                w.repo.inventory_page(w.root, None, 1).await,
+                Err(VoomError::Database { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_rejects_a_completion_only_batch_after_indexing() {
+        let (pool, db) = fresh_pool().await;
+        remove_batch_update_guard(&pool).await;
+        let mut w = Walks::from_database(pool, db).await;
+        w.legacy(film(1), false).await;
+        w.legacy(full(1), true).await;
+        w.legacy(film(1), false).await;
+        sqlx::raw_sql(
+            "UPDATE scan_observation_batches SET published_at_acceptance=0 WHERE scan_session_id=2;
+             UPDATE inventory_entries SET verified_at=NULL, verified_session_id=NULL",
+        )
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        w.tx.commit().await.unwrap();
+        assert!(matches!(
+            w.repo.inventory_page(w.root, None, 1).await,
+            Err(VoomError::Database { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_legacy_selection_ignores_later_catalog_width() {
+        async fn work(count: usize) -> usize {
+            let (pool, db) = fresh_pool().await;
+            remove_batch_update_guard(&pool).await;
+            let mut w = Walks::from_database(pool, db).await;
+            let first = w.start(ScanScope::Full).await;
+            w.repo
+                .accepted_batch_in_tx(&mut w.tx, batch(first, 0, 'a', vec![full(1)]))
+                .await
+                .unwrap();
+            w.finish(first).await;
+            sqlx::query("UPDATE scan_observation_batches SET published_at_acceptance=0")
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            let listing = w.start(ScanScope::Inventory).await;
+            w.record(listing, vec![film(1)], false).await.unwrap();
+            // Keep the queried batch fixed, regardless of the rest of the page.
+            let files: Vec<_> = (0..count)
+                .map(|n| observation(&format!("{n}.mkv")))
+                .collect();
+            for chunk in files.chunks(1000) {
+                w.record(listing, chunk.to_vec(), false).await.unwrap();
+            }
+            w.finish(listing).await;
+            let calls = w.count_steps().await;
+            let (entry, _) = SqliteScanSessionRepo::inventory_selection_in_tx(
+                &mut w.tx,
+                voom_core::InventoryEntryId(1),
+            )
+            .await
+            .unwrap();
+            assert_eq!(entry.verified_at, None);
+            calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        let small = work(128).await;
+        let large = work(2048).await;
+        assert!(large <= small + 2, "thousands of steps: {small} -> {large}");
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_dates_a_legacy_batch_within_one_walk() {
+        for earlier in [true, false] {
+            let (pool, db) = fresh_pool().await;
+            remove_batch_update_guard(&pool).await;
+            let mut w = Walks::from_database(pool, db).await;
+            let walk = w.start(ScanScope::Full).await;
+            let mut other = full(1);
+            other.provider_relative_locator = observation("other.mkv").provider_relative_locator;
+            let sequence = u64::from(earlier);
+            if earlier {
+                w.record(walk, vec![other.clone()], false).await.unwrap();
+            }
+            w.repo
+                .accepted_batch_in_tx(&mut w.tx, batch(walk, sequence, 'a', vec![full(1)]))
+                .await
+                .unwrap();
+            if !earlier {
+                w.record(walk, vec![other], false).await.unwrap();
+            }
+            w.finish(walk).await;
+            let listing = w.start(ScanScope::Inventory).await;
+            w.record(listing, vec![film(1)], false).await.unwrap();
+            sqlx::query(
+                "UPDATE scan_observation_batches SET published_at_acceptance=0
+                         WHERE scan_session_id=? AND sequence=?",
+            )
+            .bind(i64::try_from(walk.0).unwrap())
+            .bind(i64::try_from(sequence).unwrap())
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            // Indexing the sibling in a later batch proves nothing about this one.
+            let selected = SqliteScanSessionRepo::inventory_selection_in_tx(
+                &mut w.tx,
+                voom_core::InventoryEntryId(2),
+            )
+            .await;
+            if earlier {
+                assert!(matches!(selected, Err(VoomError::Database { .. })));
+            } else {
+                assert_eq!(selected.unwrap().0.verified_at, None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_preserves_ticket_query_errors() {
+        let mut w = Walks::new().await;
+        let walk = w.grouped(vec![film(1)]).await;
+        w.revision(walk).await;
+        sqlx::query("ALTER TABLE tickets RENAME TO unavailable_tickets")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let err = SqliteScanSessionRepo::inventory_selection_in_tx(
+            &mut w.tx,
+            voom_core::InventoryEntryId(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            &err,
+            VoomError::Database {
+                source: Some(_),
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("no such table: tickets"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_preserves_pre_index_full_sightings() {
+        for (marked, size) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
+            let (pool, db) = fresh_pool().await;
+            remove_batch_update_guard(&pool).await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let first = w.start(ScanScope::Full).await;
+            // Both acceptance formats predate the first indexed sighting.
+            w.repo
+                .accepted_batch_in_tx(&mut w.tx, batch(first, 0, 'a', vec![full(size)]))
+                .await
+                .unwrap();
+            w.finish(first).await;
+            if !marked {
+                sqlx::query("UPDATE scan_observation_batches SET published_at_acceptance=0")
+                    .execute(w.tx.raw_conn())
+                    .await
+                    .unwrap();
+            }
+            w.legacy(film(size), false).await;
+            if size == 2 {
+                // A protected replacement can skip stream normalization.
+                let changed = sqlx::query(
+                    "UPDATE scan_observations SET evidence_json=json_set(evidence_json,
+                 '$.probe_snapshot',json_object('streams',json_array(json_object())))
+                 WHERE scan_session_id=?",
+                )
+                .bind(i64::try_from(first.0).unwrap())
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+                assert_eq!(changed.rows_affected(), 1);
+            }
+            let id: i64 = sqlx::query_scalar("SELECT id FROM inventory_entries")
+                .fetch_one(w.tx.raw_conn())
+                .await
+                .unwrap();
+            let (entry, rev) = SqliteScanSessionRepo::inventory_selection_in_tx(
+                &mut w.tx,
+                voom_core::InventoryEntryId(u64::try_from(id).unwrap()),
+            )
+            .await
+            .unwrap();
+            assert_eq!((entry.verified_at, rev), (None, None));
+            w.tx.commit().await.unwrap();
+            let page = w.repo.inventory_page(w.root, None, 1).await.unwrap();
+            assert_eq!(page[0].verified_at, None);
+            // The marker dates publication, never the evidence format.
+            let mut tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            let changed = sqlx::query(
+                "UPDATE scan_observations SET evidence_json=json_set(evidence_json,'$.modified_at','bad-time')
+                 WHERE scan_session_id=?",
+            )
+            .bind(i64::try_from(first.0).unwrap())
+            .execute(tx.raw_conn())
+            .await
+            .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            let selected = SqliteScanSessionRepo::inventory_selection_in_tx(&mut tx, page[0].id)
+                .await
+                .unwrap_err();
+            tx.commit().await.unwrap();
+            let listed = w.repo.inventory_page(w.root, None, 1).await.unwrap_err();
+            for error in [selected, listed] {
+                assert!(matches!(error, VoomError::Database { .. }));
+                assert!(!error.to_string().contains("bad-time"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn first_inventory_does_not_invent_proof_for_a_pre_index_full_batch() {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;
