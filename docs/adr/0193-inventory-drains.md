@@ -17,6 +17,12 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > that revision must be valid repeat selections with one physical
 > observation apiece. A later repeat cannot repair a broken assignment.
 
+> Amendment for #1467. Listing and waiting selection check continuity
+> through intervening walks even after proof clears. A relist or changed
+> group must explain the surviving hold at lookup time. A genuine unread
+> path can preserve verification. Contradictory history stops selection
+> before it writes a request or event.
+
 ## Context
 
 Operators can select a movie while another request occupies the root.
