@@ -53,6 +53,34 @@ change. Inventory metadata alone cannot authorize media operations.
    replay would examine unrelated entries. Comparing only today's occupant
    loses evidence from retired addresses.
 
+## Start and coverage checks shared by a page
+
+Cache the union of requested root session intervals in the transaction's
+publication page. Seek only uncovered spans in primary-key order with 32
+rows per fetch. Keep checked sessions, start marks and later immobile
+retirement witnesses by locator. A lookup can use a witness only through
+that entry's last sighting. Retain the existing root chronology check.
+The separate indexed walk query still supplies path observations and
+groups. No verification attempt is a walk or changes discovery.
+
+Between walks, apply every started verification in order. A high mark
+dates allocations. A lower or empty mark rules out an earlier acquisition
+of an immobile held file known to survive it, including one retired later
+with a recorded witness. A subsequent mandatory lookup may then acquire
+the file. Keep unstarted attempts, moved files and undated retirements
+distinct from those witnesses.
+
+Before relying on an absent observation in a completed walk, check the
+accepted batch chain, session totals, physical ordinal coverage and
+orphans using the completion queries. Include an attributed retirement
+and a missing predecessor used for group comparison. Cache success once
+per walk per page. Do not replay unrelated payloads. A missing group and
+observation together cannot manufacture an omission.
+
+Measure SQLite work across overlapping intervals with more starts and
+larger omitted batches. The extra historical work should be paid once
+per page. Per-entry path, proof and transition checks remain necessary.
+
 ## Success
 
 C1–C3 of #1467 apply to listing and waiting selection. Pair the three #1465
