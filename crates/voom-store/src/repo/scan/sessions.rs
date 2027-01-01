@@ -250,6 +250,24 @@ impl SqliteScanSessionRepo {
         let expired_count = expired_ids.len();
         let now = iso8601(now)?;
         let expired_ids = serialize_json(&expired_ids, "expired scan session IDs")?;
+        // Selection runs expiry first. A later same-root session could
+        // never have acquired this holder's root. Preserve the conflict
+        // before expiry erases it, seeking only beyond expiring IDs.
+        let superseded: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM json_each(?) k
+             CROSS JOIN scan_sessions s ON s.id=k.value
+             WHERE EXISTS(SELECT 1 FROM scan_sessions later NOT INDEXED
+               WHERE later.id>s.id AND later.storage_root_id=s.storage_root_id))",
+        )
+        .bind(&expired_ids)
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("scan session expiry order", error))?;
+        if superseded {
+            return Err(VoomError::database(
+                "active scan session precedes another root holder",
+            ));
+        }
         let mut sessions = sqlx::query(&format!(
             "UPDATE scan_sessions SET status = 'stale', terminal_at = ?, \
              terminal_reason = 'scan session progress deadline expired' \

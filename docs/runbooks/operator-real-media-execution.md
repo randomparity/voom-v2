@@ -522,11 +522,13 @@ and lease. A failed inventory can displace the original group even if
 it never reached that movie.
 
 Listing and selection also check intervening walks through the last
-sighting, even after verification clears. An unread path can retain
-proof. Relisting a missing movie or changing its sidecar group can
-replace the hold on the live file. If the recorded hold or verification
-contradicts that history, selection returns a database error before
-writing a request or event. Preserve the catalog for diagnosis.
+sighting, even after verification clears. A completed inventory omission
+clears proof. An unread path in a full walk can retain it. Contradictory
+walks, accepted batches or verification history return a database error
+before selection writes a request or event. An expired scan that still
+holds the root despite a later scan on that root also stops expiry.
+Preserve the catalog for diagnosis. Checks of location holds, survivor
+protection and retirement history follow in #1471.
 Coverage and filters follow in #1464, scheduling in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug
