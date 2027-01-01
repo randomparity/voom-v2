@@ -5533,6 +5533,51 @@ mod batch_publication {
         select_entry(&f, entries[0].id).await;
     }
 
+    async fn relisted_after_retirement() -> Fixture {
+        let f = fixture().await;
+        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        verify_keyed_group(&f).await;
+        // Leave the sidecar unread so only the primary retires.
+        let gap = request(&f).await.id;
+        f.cp.start_scan_session(start_input(&f, gap, "retire-primary"))
+            .await
+            .unwrap();
+        let mut done = complete_input(&f, gap, "retired", None, 0);
+        done.unread
+            .push(ProviderRelativeLocator::new("a.srt".into()).unwrap());
+        let outcome = f.cp.complete_scan_session(done).await.unwrap();
+        assert_eq!(outcome.retired_location_count, 1);
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        let entries = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        assert!(!entries[0].missing && entries[0].verified_at.is_none());
+        select_entry(&f, entries[1].id).await;
+        f
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_requires_a_possible_retirement_before_queueing() {
+        for damage in [
+            "UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE scope='full'",
+            "UPDATE scan_sessions SET retired_location_count=0 WHERE scope='full'",
+            "UPDATE file_locations SET retired_at='2001-01-01T00:00:00Z' WHERE retired_by_scan_session_id IS NOT NULL",
+            "UPDATE file_locations SET epoch=0 WHERE retired_by_scan_session_id IS NOT NULL",
+        ] {
+            let f = relisted_after_retirement().await;
+            let changed = sqlx::query(damage)
+                .execute(f.cp.pool_for_test())
+                .await
+                .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            reject_bad_proof(&f).await;
+        }
+        // A real retirement explains the lost proof after a matching relist.
+        let f = relisted_after_retirement().await;
+        let id = f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        f.cp.request_inventory_verification(id, 30).await.unwrap();
+        let (_, status, attempts) = request_state(&f, id).await;
+        assert_eq!((status.as_str(), attempts), ("waiting", 0));
+    }
+
     #[tokio::test]
     async fn inventory_projection_distinguishes_retirement_from_a_full_unread_gap() {
         let f = fixture().await;

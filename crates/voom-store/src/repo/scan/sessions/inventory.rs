@@ -197,11 +197,51 @@ fn validate_sidecar_metadata(proof: &voom_core::ScanObservationEvidence) -> Resu
 struct PublicationPage {
     boundary: Option<BatchPosition>,
     checked_sidecars: BTreeSet<ScanSessionId>,
+    checked_retirements: BTreeSet<ScanSessionId>,
     sidecars: BTreeSet<(ScanSessionId, InventoryEntryId)>,
     primaries: Option<Primaries>,
 }
 
 impl PublicationPage {
+    async fn check_retirement(
+        &mut self,
+        tx: &mut StoreTx<'_>,
+        walk: &ScanSession,
+        path: &ProviderRelativeLocator,
+    ) -> Result<(), VoomError> {
+        if walk.scope != ScanScope::Full || walk.status != voom_core::ScanSessionStatus::Succeeded {
+            return Err(invalid_publication());
+        }
+        // Check the attributed count, root and highest retired ID against
+        // the start once, even when this walk retired a whole page.
+        if self.checked_retirements.insert(walk.id) {
+            Watermarks::default()
+                .read_page(tx, walk, &[walk.id])
+                .await?;
+        }
+        let rows = sqlx::query(
+            "SELECT retired_at, epoch, address_state FROM file_locations
+             WHERE storage_root_id=? AND provider_relative_locator=?
+               AND retired_by_scan_session_id=? LIMIT 2",
+        )
+        .bind(i64_from_u64(walk.storage_root_id.0, "retirement root")?)
+        .bind(path.as_str())
+        .bind(i64_from_u64(walk.id.0, "retirement session")?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("inventory retirement", e))?;
+        let [retired] = rows.as_slice() else {
+            return Err(invalid_publication());
+        };
+        if string_column(retired, "address_state")? != "rooted"
+            || checked_u64(retired, "epoch")? == 0
+            || Some(timestamp_column(retired, "retired_at")?) != walk.terminal_at
+        {
+            return Err(invalid_publication());
+        }
+        Ok(())
+    }
+
     // A successful readable omission retires an eligible, unprotected
     // location before the inventory lookup. A surviving location must
     // have been protected and held, including after an unchanged relist.
@@ -528,10 +568,18 @@ async fn check_inheritance(
                 survivor = now;
             }
             unchanged &= epoch == source.root_epoch;
+            if checked_u64(&row, "retired")? != 0 {
+                if seen {
+                    return Err(invalid_publication());
+                }
+                page.check_retirement(tx, inherited, &direct.provider_relative_locator)
+                    .await?;
+                unchanged = false;
+                continue;
+            }
             if !seen {
                 if inherited.status == voom_core::ScanSessionStatus::Succeeded {
-                    if inherited.scope == ScanScope::Inventory || checked_u64(&row, "retired")? != 0
-                    {
+                    if inherited.scope == ScanScope::Inventory {
                         unchanged = false;
                     } else if unchanged
                         && certain
