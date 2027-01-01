@@ -31,6 +31,16 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > `inventory_projection_cannot_be_restored_across_an_omission`. Detecting
 > this requires reading intervening walks in the same transaction.
 
+> Amendment for #1471. Check the live lookup that could have supplied
+> the stored hold, including a later omission for missing entries.
+> Verification starts constrain occupancy without establishing absence.
+> A full walk's retiree is present through its start and gone at omission
+> lookup. A surviving file can require protection to explain a readable
+> omission. Keep earlier feasible acquisitions across unchanged sightings.
+>
+> **Consult only current locations.** verified: the retirement and relist
+> cases in #1471 depend on the previous occupant and its retirement order.
+
 ## Context
 
 Operators can select a movie while another request occupies the root.
