@@ -3903,9 +3903,14 @@ mod inventory {
         w.publish(id, 0).await.unwrap();
         assert_eq!(w.current().await, vec![Some(revision_id(id)); 257]);
         assert_eq!(w.revisions().await.len(), 257);
-        w.legacy(film(1), false).await;
+        w.legacy(observation("000.mkv"), false).await;
         assert!(w.current().await.iter().all(Option::is_none));
         assert_eq!(w.revisions().await.len(), 257);
+        // The old groups survive, but the latest inventory is unbound.
+        w.tx.commit().await.unwrap();
+        let page = w.repo.inventory_page(w.root, None, 1).await.unwrap();
+        assert!(!page[0].missing);
+        assert_eq!(page[0].membership_session_id, None);
     }
 
     #[tokio::test]

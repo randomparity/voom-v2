@@ -1401,7 +1401,10 @@ const SELECT_DEPENDENTS_OF: &str = concat!(
     "ORDER BY t.id ASC",
 );
 
-async fn get_in_tx_inner(tx: &mut StoreTx<'_>, id: TicketId) -> Result<Option<Ticket>, VoomError> {
+pub(in crate::repo) async fn get_in_tx_inner(
+    tx: &mut StoreTx<'_>,
+    id: TicketId,
+) -> Result<Option<Ticket>, VoomError> {
     let row = sqlx::query(SELECT_TICKET_BY_ID)
         .bind(i64_from_u64(
             id.0,

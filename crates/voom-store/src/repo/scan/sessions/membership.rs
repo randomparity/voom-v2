@@ -602,6 +602,7 @@ impl Revision {
                 "WITH changes(id) AS MATERIALIZED (SELECT value FROM json_each(?2))
                  UPDATE inventory_entries SET membership_session_id=?1,
                   verified_at=CASE WHEN id NOT IN changes THEN verified_at END,
+                  verified_session_id=CASE WHEN id NOT IN changes THEN verified_session_id END,
                   withheld_location_id=CASE WHEN id IN changes THEN (
                     SELECT id FROM file_locations WHERE storage_root_id=inventory_entries.storage_root_id
                     AND provider_relative_locator=inventory_entries.provider_relative_locator
@@ -712,6 +713,33 @@ pub(super) async fn historical_group_in_tx(
     )
 }
 
+/// Check the assignment even if an earlier attempt never published a batch.
+/// Only admission can create a missing assignment.
+pub(super) async fn already_assigned(
+    tx: &mut StoreTx<'_>,
+    revision: ScanSessionId,
+    path: &ProviderRelativeLocator,
+    digest: &[u8; 32],
+) -> Result<bool, VoomError> {
+    let revision = i64_from_u64(revision.0, "verification revision")?;
+    let saved = sqlx::query(VERIFICATION_GROUP_SQL)
+        .bind(revision)
+        .bind(path.as_str())
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("read verification group", e))?;
+    let recorded: Option<Vec<u8>> = saved
+        .try_get("digest")
+        .map_err(|e| VoomError::database_context("verification group digest", e))?;
+    match (recorded, checked_u64(&saved, "attempted")?) {
+        (Some(previous), 1) if previous.as_slice() == digest => Ok(true),
+        (None, 0) => Ok(false),
+        _ => Err(VoomError::database(
+            "verification group contradicts prior attempts",
+        )),
+    }
+}
+
 impl SqliteScanSessionRepo {
     /// Return the selected group and the indexed sighting that supports it.
     pub async fn pinned_group_in_tx(
@@ -796,35 +824,19 @@ impl SqliteScanSessionRepo {
         let ScanScope::Verify(path) = &session.scope else {
             return Err(VoomError::database("cannot pin a non-verification scan"));
         };
+        let assigned = already_assigned(tx, revision, path, digest).await?;
         let revision = i64_from_u64(revision.0, "verification revision")?;
-        let saved = sqlx::query(VERIFICATION_GROUP_SQL)
+        if !assigned {
+            sqlx::query(
+                "INSERT INTO verification_groups(inventory_session_id,primary_locator,digest)
+                    VALUES(?,?,?)",
+            )
             .bind(revision)
             .bind(path.as_str())
-            .fetch_one(tx.raw_conn())
+            .bind(digest.as_slice())
+            .execute(tx.raw_conn())
             .await
-            .map_err(|e| VoomError::database_context("read verification group", e))?;
-        let recorded: Option<Vec<u8>> = saved
-            .try_get("digest")
-            .map_err(|e| VoomError::database_context("verification group digest", e))?;
-        match (recorded, checked_u64(&saved, "attempted")?) {
-            (Some(previous), 1) if previous.as_slice() == digest => {}
-            (None, 0) => {
-                sqlx::query(
-                    "INSERT INTO verification_groups(inventory_session_id,primary_locator,digest)
-                    VALUES(?,?,?)",
-                )
-                .bind(revision)
-                .bind(path.as_str())
-                .bind(digest.as_slice())
-                .execute(tx.raw_conn())
-                .await
-                .map_err(|e| VoomError::database_context("save verification group", e))?;
-            }
-            _ => {
-                return Err(VoomError::database(
-                    "verification group contradicts prior attempts",
-                ));
-            }
+            .map_err(|e| VoomError::database_context("save verification group", e))?;
         }
         sqlx::query(
             "INSERT INTO verification_membership(session_id,inventory_session_id,primary_locator,ticket_id)
