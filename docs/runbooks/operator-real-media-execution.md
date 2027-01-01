@@ -519,9 +519,20 @@ admission. A later inventory can replace that group. Earlier sightings
 of the same movie between that inventory and admission must be valid
 repeat selections, each with one saved observation and its own ticket
 and lease. A failed inventory can displace the original group even if
-it never reached that movie. Checking walks after publication, relists,
-location holds and retirement follows in
-#1467. Coverage and filters follow in #1464, scheduling in #1463.
+it never reached that movie.
+
+Listing and selection also check intervening walks through the last
+sighting, even after verification clears. A completed inventory omission
+clears proof. An unread path in a full walk can retain it. An intervening
+verification that accepted progress must have its one marked target,
+even when listing a different movie. Inventory omissions require
+batches published at acceptance. Contradictory
+walks, accepted batches or verification history return a database error
+before selection writes a request or event. An expired scan that still
+holds the root despite a later scan on that root also stops expiry.
+Preserve the catalog for diagnosis. Checks of location holds, survivor
+protection and retirement history follow in #1471.
+Coverage and filters follow in #1464, scheduling in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug
 binaries, run `python3 scripts/inventory-membership.py`. It generates 5,463

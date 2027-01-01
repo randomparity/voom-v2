@@ -898,6 +898,7 @@ async fn stale_expiry_is_set_based_at_the_exact_deadline_and_returns_post_transi
 async fn stale_expiry_compares_valid_non_utc_deadlines_chronologically() {
     let (pool, _tmp) = fresh_pool().await;
     let root = seed_test_storage_root(&pool).await.unwrap();
+    let other_root = seed_second_root(&pool).await;
     let repo = SqliteScanSessionRepo::new(pool.clone().into());
     let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let requested = repo
@@ -911,6 +912,10 @@ async fn stale_expiry_compares_valid_non_utc_deadlines_chronologically() {
         .await
         .unwrap();
 
+    // A later holder on a different root cannot block valid expiry.
+    repo.insert_requested_in_tx(&mut tx, new_session(other_root))
+        .await
+        .unwrap();
     let expired = repo.stale_expired_in_tx(&mut tx, T0).await.unwrap();
 
     assert_eq!(expired.len(), 1);
@@ -3872,6 +3877,23 @@ mod inventory {
     }
 
     impl Walks {
+        async fn bind_inventory_ticket(&mut self, id: ScanSessionId) {
+            let payload = serde_json::json!({
+                "workflow_id": "scan-run", "operation": "scan_library", "plan_id": id.to_string(),
+                "branch_id": format!("scan-run-{id}"), "node_id": "9000001",
+                "rendered_payload": {"operation":"scan_library","scan_session_id":id.to_string(),
+                    "source_storage_root_id":self.root,"scope":ScanScope::Inventory}
+            });
+            sqlx::query(
+                "UPDATE tickets SET kind='synthetic.workflow.operation.scan_library',
+                     max_attempts=1,payload=? WHERE id=7",
+            )
+            .bind(payload.to_string())
+            .execute(self.tx.raw_conn())
+            .await
+            .unwrap();
+        }
+
         async fn grouped(&mut self, files: Vec<ScanObservation>) -> ScanSessionId {
             let id = self.start(ScanScope::Inventory).await;
             // Only the future capture path binds a lease. Exercise the storage boundary directly.
@@ -4006,6 +4028,8 @@ mod inventory {
             .map(|i| observation(&format!("{i:03}.mkv")))
             .collect();
         let id = w.grouped(files).await;
+        // The later unbound listing still depends on this walk's dispatch.
+        w.bind_inventory_ticket(id).await;
         let prepared = w.prepare(id).await;
         assert!(matches!(
             w.repo.complete_in_tx(&mut w.tx, prepared).await,
@@ -6945,6 +6969,344 @@ mod inventory {
             }
         ));
         assert!(err.to_string().contains("no such table: tickets"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_seeks_both_walk_bounds() {
+        let mut w = Walks::new().await;
+        w.selected().await;
+        w.skip_film().await;
+        w.legacy(film(1), false).await;
+        let sql = super::super::inventory::page_sql(super::super::inventory::INHERITANCE_WALKS);
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .bind(i64::try_from(w.root.0).unwrap())
+                .bind("film.mkv")
+                .bind(2_i64)
+                .bind(3_i64)
+                .fetch_all(w.tx.raw_conn())
+                .await
+                .unwrap();
+        for index in ["inventory_walks", "inventory_completed"] {
+            assert!(
+                plan.iter().any(|(_, _, _, step)| step.contains(index)
+                    && step.contains("storage_root_id=?")
+                    && (index != "inventory_walks" || step.contains("id>? AND id<?"))),
+                "{plan:#?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_returns_from_indexed_to_an_earlier_legacy_batch() {
+        let (pool, db) = fresh_pool().await;
+        remove_batch_update_guard(&pool).await;
+        let mut w = Walks::from_database(pool, db).await;
+        let walk = w.start(ScanScope::Full).await;
+        w.repo
+            .accepted_batch_in_tx(&mut w.tx, batch(walk, 0, 'a', vec![full(1)]))
+            .await
+            .unwrap();
+        w.record(
+            walk,
+            vec![observation("b.mkv"), observation("c.mkv")],
+            false,
+        )
+        .await
+        .unwrap();
+        w.finish(walk).await;
+        let listing = w.start(ScanScope::Inventory).await;
+        w.record(listing, vec![observation("b.mkv"), film(1)], false)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE scan_observation_batches SET published_at_acceptance=0
+                    WHERE scan_session_id=? AND sequence=0",
+        )
+        .bind(i64::try_from(walk.0).unwrap())
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        // C dates B's batch, but film was seen in an earlier batch and
+        // entered the index last. The page must agree with isolated reads.
+        let entries = SqliteScanSessionRepo::inventory_page_in_tx(&mut w.tx, w.root, None, 3)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 3);
+        for entry in entries {
+            let (selected, _) =
+                SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, entry.id)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                (entry.id, entry.verified_at),
+                (selected.id, selected.verified_at)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_expiry_seeks_past_earlier_sessions() {
+        async fn work(prefix: usize) -> usize {
+            let mut w = Walks::new().await;
+            for _ in 0..prefix {
+                let id = w.start(ScanScope::Full).await;
+                w.interrupt(id).await;
+            }
+            let latest = w.start(ScanScope::Full).await;
+            let calls = w.count_steps().await;
+            let expired = w
+                .repo
+                .stale_expired_in_tx(&mut w.tx, T0 + time::Duration::minutes(5))
+                .await
+                .unwrap();
+            assert_eq!(expired.len(), 1);
+            assert_eq!(expired[0].id, latest);
+            calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        let small = work(1).await;
+        let large = work(512).await;
+        assert!(large <= small + 1, "thousands of steps: {small} -> {large}");
+    }
+
+    fn movies() -> Vec<ScanObservation> {
+        (0..24)
+            .map(|i| observation(&format!("movie{i}.mkv")))
+            .collect()
+    }
+
+    async fn prefix_steps(prefix: usize) -> [usize; 2] {
+        let mut w = Walks::new().await;
+        for _ in 0..prefix {
+            let id = w.start(ScanScope::Full).await;
+            w.interrupt(id).await;
+        }
+        // This scoped walk dates the index before the unverified full
+        // source even after all its entries have been relisted.
+        for scope in [ScanScope::Inventory, ScanScope::Full, ScanScope::Inventory] {
+            let id = w.start(scope).await;
+            w.record(id, movies(), false).await.unwrap();
+            w.finish(id).await;
+        }
+        listing_costs(&mut w).await
+    }
+
+    async fn comparison_baseline(width: usize, separate: bool) -> Walks {
+        let mut w = Walks::new().await;
+        // A completed unbound inventory before the full publisher
+        // supplies comparison primaries for the next bound revision.
+        let first = w.start(ScanScope::Inventory).await;
+        let extras: Vec<_> = (0..width)
+            .map(|n| observation(&format!("zz{n}.mkv")))
+            .collect();
+        let mut batch = movies();
+        if separate {
+            w.record(first, batch, false).await.unwrap();
+            batch = extras;
+        } else {
+            batch.extend(extras);
+        }
+        w.record(first, batch, false).await.unwrap();
+        w.finish(first).await;
+        let direct = w.start(ScanScope::Full).await;
+        w.record(direct, movies(), false).await.unwrap();
+        w.finish(direct).await;
+        let latest = w.grouped(movies()).await;
+        w.bind_inventory_ticket(latest).await;
+        w.revision(latest).await;
+        w
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_shared_batch_cannot_vouch_for_another_primary() {
+        let mut w = comparison_baseline(1, false).await;
+        let entries = SqliteScanSessionRepo::inventory_page_in_tx(&mut w.tx, w.root, None, 2)
+            .await
+            .unwrap();
+        // Reusing the first primary's position check cannot authenticate
+        // the second primary's observation, even in a legacy inventory.
+        let damaged = sqlx::query(
+            "UPDATE scan_observations SET modified_at='bad-time'
+             WHERE provider_relative_locator=? AND scan_session_id=(
+                SELECT min(id) FROM scan_sessions WHERE scope='inventory')",
+        )
+        .bind(entries[1].provider_relative_locator.as_str())
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        assert_eq!(damaged.rows_affected(), 1);
+        SqliteScanSessionRepo::inventory_page_in_tx(&mut w.tx, w.root, None, 1)
+            .await
+            .unwrap();
+        assert!(matches!(
+            SqliteScanSessionRepo::inventory_page_in_tx(&mut w.tx, w.root, None, 2).await,
+            Err(VoomError::Database { .. })
+        ));
+    }
+
+    async fn baseline_steps(width: usize, separate: bool) -> [usize; 2] {
+        let mut w = comparison_baseline(width, separate).await;
+        listing_costs(&mut w).await
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_bounds_comparison_work_to_shared_batches() {
+        let small = baseline_steps(1, true).await;
+        let large = baseline_steps(976, true).await;
+        for (base, more) in small.into_iter().zip(large) {
+            assert!(
+                more <= base + 2,
+                "unrelated batch, thousands of steps: {base} -> {more}"
+            );
+        }
+    }
+
+    async fn listing_steps(starts: usize, width: usize, interrupted: bool) -> [usize; 2] {
+        let mut w = Walks::new().await;
+        let first = w.start(ScanScope::Inventory).await;
+        w.record(first, movies(), false).await.unwrap();
+        w.finish(first).await;
+        for _ in 0..starts {
+            let id = w
+                .start(ScanScope::Verify(film(1).provider_relative_locator))
+                .await;
+            w.interrupt(id).await;
+        }
+        let omitted = w.start(ScanScope::Inventory).await;
+        let others = (0..width)
+            .map(|i| observation(&format!("other{i}.mkv")))
+            .collect();
+        w.record(omitted, others, false).await.unwrap();
+        if interrupted {
+            w.interrupt(omitted).await;
+        } else {
+            w.finish(omitted).await;
+        }
+        let last = w.start(ScanScope::Inventory).await;
+        w.record(last, movies(), false).await.unwrap();
+        w.finish(last).await;
+        listing_costs(&mut w).await
+    }
+
+    async fn legacy_omission_steps(width: usize) -> [usize; 2] {
+        let (pool, db) = fresh_pool().await;
+        remove_batch_update_guard(&pool).await;
+        let mut w = Walks::from_database(pool, db).await;
+        // Both full walks predate the first index. The second has no
+        // surviving entry to date its batch, even at the end of the page.
+        let others = (0..width)
+            .map(|i| observation(&format!("other{i}.mkv")))
+            .collect();
+        for files in [movies(), others] {
+            let walk = w.start(ScanScope::Full).await;
+            w.repo
+                .accepted_batch_in_tx(&mut w.tx, batch(walk, 0, 'a', files))
+                .await
+                .unwrap();
+            w.finish(walk).await;
+        }
+        sqlx::query("UPDATE scan_observation_batches SET published_at_acceptance=0")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let last = w.start(ScanScope::Inventory).await;
+        w.record(last, movies(), false).await.unwrap();
+        w.finish(last).await;
+        listing_costs(&mut w).await
+    }
+
+    async fn listing_costs(w: &mut Walks) -> [usize; 2] {
+        use std::sync::atomic::Ordering;
+        // Use the actual listing reader on the same connection as the
+        // progress handler. Keep all selected batches and paths fixed.
+        let calls = w.count_steps().await;
+        let mut costs = [0; 2];
+        for (limit, cost) in [1, 24].into_iter().zip(&mut costs) {
+            let entries =
+                SqliteScanSessionRepo::inventory_page_in_tx(&mut w.tx, w.root, None, limit)
+                    .await
+                    .unwrap();
+            assert_eq!(entries.len(), usize::try_from(limit).unwrap());
+            *cost = calls.swap(0, Ordering::Relaxed);
+        }
+        costs
+    }
+
+    async fn sighting_work(middle: ScanScope, width: usize, latest: bool) -> [usize; 2] {
+        let mut w = Walks::new().await;
+        for (i, scope) in [ScanScope::Inventory, middle, ScanScope::Inventory]
+            .into_iter()
+            .enumerate()
+        {
+            let id = w.start(scope).await;
+            let mut files = movies();
+            if i == 1 + usize::from(latest) {
+                files.extend((24..width).map(|n| observation(&format!("zz{n}.mkv"))));
+            }
+            w.record(id, files, false).await.unwrap();
+            w.finish(id).await;
+        }
+        listing_costs(&mut w).await
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_shares_physical_sighting_positions() {
+        for (walk, latest) in [
+            (ScanScope::Inventory, false),
+            (ScanScope::Inventory, true),
+            (ScanScope::Full, false),
+        ] {
+            let [base, page] = sighting_work(walk.clone(), 24, latest).await;
+            let [wide, shared] = sighting_work(walk.clone(), 1000, latest).await;
+            assert!(
+                wide > base && shared > page && shared - page <= 2 * (wide - base) + 2,
+                "{walk:?} latest {latest}, thousands of steps: {base} -> {wide}, {page} -> {shared}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_shares_verification_starts_and_omission_coverage() {
+        let [one, page] = listing_steps(1, 1, false).await;
+        for (source, [base, shared], [more, larger]) in [
+            (
+                "comparison primary",
+                baseline_steps(1, false).await,
+                baseline_steps(976, false).await,
+            ),
+            (
+                "indexed prefix",
+                prefix_steps(1).await,
+                prefix_steps(128).await,
+            ),
+            (
+                "verification starts",
+                [one, page],
+                listing_steps(128, 1, false).await,
+            ),
+            (
+                "omitted batch",
+                [one, page],
+                listing_steps(1, 1000, false).await,
+            ),
+            (
+                "legacy full omission",
+                legacy_omission_steps(1).await,
+                legacy_omission_steps(1000).await,
+            ),
+            (
+                "interrupted batch",
+                listing_steps(1, 1, true).await,
+                listing_steps(1, 1000, true).await,
+            ),
+        ] {
+            // The extra work must be positive even after interruption,
+            // and similar for 24 readers and one. Allow callback granularity.
+            assert!(
+                more > base && larger > shared && larger - shared <= 2 * (more - base) + 2,
+                "{source}, thousands of steps: {base} -> {more}, {shared} -> {larger}"
+            );
+        }
     }
 
     #[tokio::test]

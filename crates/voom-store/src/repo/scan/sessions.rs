@@ -250,6 +250,24 @@ impl SqliteScanSessionRepo {
         let expired_count = expired_ids.len();
         let now = iso8601(now)?;
         let expired_ids = serialize_json(&expired_ids, "expired scan session IDs")?;
+        // Selection runs expiry first. A later same-root session could
+        // never have acquired this holder's root. Preserve the conflict
+        // before expiry erases it, seeking only beyond expiring IDs.
+        let superseded: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM json_each(?) k
+             CROSS JOIN scan_sessions s ON s.id=k.value
+             WHERE EXISTS(SELECT 1 FROM scan_sessions later NOT INDEXED
+               WHERE later.id>s.id AND later.storage_root_id=s.storage_root_id))",
+        )
+        .bind(&expired_ids)
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("scan session expiry order", error))?;
+        if superseded {
+            return Err(VoomError::database(
+                "active scan session precedes another root holder",
+            ));
+        }
         let mut sessions = sqlx::query(&format!(
             "UPDATE scan_sessions SET status = 'stale', terminal_at = ?, \
              terminal_reason = 'scan session progress deadline expired' \
@@ -1281,6 +1299,7 @@ fn validate_completion_request_watermark(
 
 #[derive(Clone, Copy)]
 struct CompletionLedgerSummary {
+    last_unmarked_sequence: Option<u64>,
     batch_count: u64,
     observation_count: u64,
 }
@@ -1323,6 +1342,7 @@ async fn validate_completion_batches_in_tx(
     let session_id = i64_from_u64(session.id.0, "scan completion session ID")?;
     let mut after_sequence = None;
     let mut summary = CompletionLedgerSummary {
+        last_unmarked_sequence: None,
         batch_count: 0,
         observation_count: 0,
     };
@@ -1380,7 +1400,10 @@ fn validate_completion_batch_row(
     session: &ScanSession,
     summary: &mut CompletionLedgerSummary,
 ) -> Result<(), VoomError> {
-    published_at_acceptance(row)?;
+    if !published_at_acceptance(row)? {
+        // Sequences are contiguous and zero-based, checked before this row.
+        summary.last_unmarked_sequence = Some(summary.batch_count);
+    }
     let request_hash = string_column(row, "request_hash")?;
     if !is_lowercase_sha256(&request_hash) {
         return Err(invalid_completion_ledger(

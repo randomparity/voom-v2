@@ -220,7 +220,7 @@ fn members(
     Ok(decode_group(json, observed, staged)?.sidecars)
 }
 
-fn decode_group(
+pub(super) fn decode_group(
     json: &str,
     observed: &super::ScanObservation,
     staged: bool,
