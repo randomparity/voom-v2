@@ -46,6 +46,19 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > `sessions/membership.rs` and the earlier-lookup regression
 > `inventory_projection_verification_excludes_an_earlier_acquisition`.
 
+> Amendment for #1473. A readable full omission can explain a
+> matching relist only if the file it requires could survive. A later
+> rename can use up the only move. An unread path preserves the entry.
+> For a missing entry, check the first feasible lookup after retirement.
+> Check attributed retirements at the actual address, even without an
+> inventory entry there. An impossible history stops listing and selection
+> before a waiting request or event can be written.
+>
+> **Treat each full omission as optional without checking survival.**
+> verified: the [#1471 example](https://github.com/randomparity/voom-v2/issues/1471#issuecomment-8290863975)
+> requires both a surviving unprotected file and a readable omission.
+> The completion writer retires the file before the missing lookup.
+
 ## Context
 
 Operators can select a movie while another request occupies the root.
