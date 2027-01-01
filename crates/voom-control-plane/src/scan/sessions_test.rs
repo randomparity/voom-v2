@@ -5537,6 +5537,68 @@ mod batch_publication {
         reject_bad_proof(&f).await;
     }
 
+    #[tokio::test]
+    async fn inventory_direct_streams_must_have_been_publishable() {
+        for (selected, cleared) in [(true, false), (true, true), (false, false), (false, true)] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            if selected {
+                publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+                verify_keyed_group(&f).await;
+            } else {
+                let file = seen("a.mkv", 'a', Some("movie"));
+                if cleared {
+                    // The second full walk sees an unmoved, matching pre-start file.
+                    whole_scan(&f, vec![file.clone()]).await;
+                }
+                whole_scan(&f, vec![file]).await;
+            }
+            let source = cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].last_session_id;
+            if cleared {
+                let mut changed = keyed_group();
+                changed.sidecars[0].provider_object_identity = "replacement".into();
+                publish_inventory(&f, &["a", "b"], vec![changed]).await;
+            } else if !selected {
+                publish_inventory(&f, &["a", "b"], vec![]).await;
+            }
+            let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            assert_eq!(page[0].verified_at.is_none(), cleared);
+            select_entry(&f, page[1].id).await;
+
+            // Match publication's stream ID normalization. Everything
+            // else in the snapshot stays opaque, including an existing ID.
+            for (snapshot, valid) in [
+                (json!({"extra": 1}), true),
+                (json!({"streams": "opaque"}), true),
+                (json!({"streams": [{"id": null}, {"index": 0}]}), true),
+                (json!({"streams": [{"kind": "video"}]}), false),
+                (json!({"streams": [{"index": -1}]}), false),
+                (json!({"streams": [0]}), false),
+            ] {
+                let changed = sqlx::query(
+                    "UPDATE scan_observations SET evidence_json=json_set(evidence_json,
+                     '$.probe_snapshot',json(?)) WHERE scan_session_id=?",
+                )
+                .bind(snapshot.to_string())
+                .bind(i64::try_from(source.0).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+                assert_eq!(changed.rows_affected(), 1);
+                if valid {
+                    let entry = cp
+                        .inventory_page(f.root_id, None, 1)
+                        .await
+                        .unwrap()
+                        .remove(0);
+                    assert_eq!(entry.verified_at.is_none(), cleared);
+                } else {
+                    reject_bad_proof(&f).await;
+                }
+            }
+        }
+    }
+
     async fn cleared_direct_proof(selected: bool) -> Fixture {
         let f = fixture().await;
         if selected {

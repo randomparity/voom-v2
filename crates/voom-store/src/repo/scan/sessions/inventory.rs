@@ -193,6 +193,28 @@ fn validate_sidecar_metadata(proof: &voom_core::ScanObservationEvidence) -> Resu
     Ok(())
 }
 
+// Match scan::publish::normalize_snapshot_stream_ids without rewriting
+// the evidence. Only array entries need an ID or a usable numeric index.
+fn validate_published_streams(snapshot: &serde_json::Value) -> Result<(), VoomError> {
+    let Some(streams) = snapshot
+        .get("streams")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(());
+    };
+    for stream in streams {
+        if stream.get("id").is_none()
+            && stream
+                .get("index")
+                .and_then(serde_json::Value::as_u64)
+                .is_none()
+        {
+            return Err(invalid_publication());
+        }
+    }
+    Ok(())
+}
+
 async fn publication_row(
     tx: &mut StoreTx<'_>,
     row: &sqlx::sqlite::SqliteRow,
@@ -283,6 +305,12 @@ async fn validate_publication(
         || id != last.id && publisher.is_some() && !agrees
     {
         return Err(invalid_publication());
+    }
+    // A protected replacement can skip full publication before
+    // normalization. Check only when publication is established.
+    if selected || publisher.is_some() || publication == Some(true) {
+        let proof = observed.evidence.as_ref().ok_or_else(invalid_publication)?;
+        validate_published_streams(&proof.probe_snapshot)?;
     }
     if selected {
         validate_selected_proof(tx, session, &observed).await?;

@@ -6710,14 +6710,14 @@ mod inventory {
 
     #[tokio::test]
     async fn inventory_projection_preserves_pre_index_full_sightings() {
-        for marked in [false, true] {
+        for (marked, size) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
             let (pool, db) = fresh_pool().await;
             remove_batch_update_guard(&pool).await;
             let mut w = Walks::from_database(pool.clone(), db).await;
             let first = w.start(ScanScope::Full).await;
             // Both acceptance formats predate the first indexed sighting.
             w.repo
-                .accepted_batch_in_tx(&mut w.tx, batch(first, 0, 'a', vec![full(1)]))
+                .accepted_batch_in_tx(&mut w.tx, batch(first, 0, 'a', vec![full(size)]))
                 .await
                 .unwrap();
             w.finish(first).await;
@@ -6727,7 +6727,20 @@ mod inventory {
                     .await
                     .unwrap();
             }
-            w.legacy(film(1), false).await;
+            w.legacy(film(size), false).await;
+            if size == 2 {
+                // A protected replacement can skip stream normalization.
+                let changed = sqlx::query(
+                    "UPDATE scan_observations SET evidence_json=json_set(evidence_json,
+                 '$.probe_snapshot',json_object('streams',json_array(json_object())))
+                 WHERE scan_session_id=?",
+                )
+                .bind(i64::try_from(first.0).unwrap())
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+                assert_eq!(changed.rows_affected(), 1);
+            }
             let id: i64 = sqlx::query_scalar("SELECT id FROM inventory_entries")
                 .fetch_one(w.tx.raw_conn())
                 .await
