@@ -20,6 +20,7 @@ envelopes. No schema change. Metadata alone cannot authorize operations.
 
 - C1. Follow the existing interval from the direct source or first inventory
   sighting. At each started session update the allocation bound, including
+  starts after the last active relist through the latest local session and
   verification starts. An immobile live file, scan retiree or later witnessed
   immobile occupant constrains the address while known alive. A smaller mark
   rules out its earlier acquisition. A prior higher allocation can make
