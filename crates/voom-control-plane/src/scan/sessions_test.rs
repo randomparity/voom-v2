@@ -6981,6 +6981,87 @@ mod batch_publication {
         }
     }
 
+    // A higher mark leaves A free to move. Its destination's full scan
+    // retires it before an unchanged relist on the original root.
+    async fn retired_on_another_root(held: bool) -> Fixture {
+        let mut f = fixture().await;
+        let original = f.root_id;
+        let other = create_root(&f.cp, f.node_id, "destination").await;
+        let file = seed_rooted_location(&f.cp, original, "a.mkv").await;
+        seed_rooted_location(&f.cp, original, "higher.mkv").await;
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        let groups = if held {
+            vec![inventory_group("a")]
+        } else {
+            vec![]
+        };
+        if held {
+            publish_inventory(&f, &["a", "b"], groups.clone()).await;
+        }
+        sqlx::query("UPDATE file_locations SET storage_root_id=?,epoch=1 WHERE id=?")
+            .bind(i64::try_from(other.0).unwrap())
+            .bind(i64::try_from(file).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        // Both exact watermarks belong to unrelated locations.
+        seed_rooted_location(&f.cp, other, "destination-mark.mkv").await;
+        f.root_id = other;
+        let walk = running_session(&f, 30).await;
+        let done =
+            f.cp.complete_scan_session(complete_input(&f, walk.id, "foreign", None, 0))
+                .await
+                .unwrap();
+        assert_eq!(done.retired_location_count, 2);
+        f.root_id = original;
+        publish_inventory(&f, &["a", "b"], groups).await;
+        let stored: Option<i64> = sqlx::query_scalar("SELECT withheld_location_id FROM inventory_entries WHERE provider_relative_locator='a.mkv'")
+            .fetch_one(f.cp.pool_for_test()).await.unwrap();
+        assert_eq!(stored, held.then(|| i64::try_from(file).unwrap()));
+        let page = f.cp.inventory_page(original, None, 2).await.unwrap();
+        select_entry(&f, page[1].id).await;
+        f
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_held_retirement_belongs_to_the_destination() {
+        let f = retired_on_another_root(true).await;
+        let id = f.cp.inventory_page(f.root_id, None, 2).await.unwrap()[0].id;
+        f.cp.request_inventory_verification(id, 30).await.unwrap();
+        assert_eq!(request_state(&f, id).await.1, "waiting");
+
+        for damage in [
+            "UPDATE file_locations SET provider_relative_locator='away.mkv', storage_root_id=(SELECT storage_root_id FROM inventory_entries WHERE provider_relative_locator='a.mkv') WHERE provider_relative_locator='a.mkv'",
+            "UPDATE file_locations SET retired_at='2001-01-01T00:00:00Z' WHERE provider_relative_locator='a.mkv'",
+            "UPDATE scan_sessions SET retired_location_count=0 WHERE scope='full'",
+            "UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE scope='full'",
+        ] {
+            let f = retired_on_another_root(true).await;
+            let changed = sqlx::query(damage)
+                .execute(f.cp.pool_for_test())
+                .await
+                .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            reject_bad_proof(&f).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_next_retiree_must_belong_to_a_local_walk() {
+        let f = retired_on_another_root(false).await;
+        // No hold points to this file. Only the address seek encounters
+        // the attribution to a walk outside the local start history.
+        let changed = sqlx::query(
+            "UPDATE file_locations SET storage_root_id=?, epoch=1 WHERE provider_relative_locator='a.mkv'",
+        )
+        .bind(i64::try_from(f.root_id.0).unwrap())
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        reject_bad_proof(&f).await;
+    }
+
     #[tokio::test]
     async fn inventory_projection_lower_start_dates_an_unattributed_retirement() {
         for changed in [false, true] {

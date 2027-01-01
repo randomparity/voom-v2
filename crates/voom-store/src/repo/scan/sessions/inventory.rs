@@ -113,9 +113,12 @@ const SELECT_ENTRY: &str =
     "SELECT i.id AS incoming_ordinal, i.storage_root_id AS entry_root,
     i.last_session_id, i.verified_at, i.missing, i.membership_session_id,
     i.verified_session_id,i.withheld_location_id,
-    h.storage_root_id AS held_root, h.provider_relative_locator AS held_locator,
+    hr.id AS held_root, h.provider_relative_locator AS held_locator,
     h.epoch AS held_epoch,h.retired_at AS held_retired,h.retired_by_scan_session_id AS held_retirement,
     hv.size_bytes AS held_size,
+    EXISTS (SELECT 1 FROM scan_observations seen
+        WHERE seen.scan_session_id=h.retired_by_scan_session_id
+          AND seen.provider_relative_locator=h.provider_relative_locator) AS held_seen,
     live.id AS live_id,live.epoch AS live_epoch,lv.size_bytes AS live_size,
     (SELECT d.scan_session_id FROM scan_observations d CROSS JOIN scan_sessions publisher ON publisher.id=d.scan_session_id
       WHERE d.provider_relative_locator=i.provider_relative_locator AND d.scan_session_id<=i.last_session_id
@@ -137,6 +140,7 @@ const SELECT_ENTRY: &str =
     o.provider_relative_locator, o.size_bytes, o.modified_at, r.root_epoch AS current_epoch
     FROM inventory_entries i
     LEFT JOIN file_locations h ON h.id=i.withheld_location_id AND h.address_state='rooted'
+    LEFT JOIN library_roots hr ON hr.id=h.storage_root_id
     LEFT JOIN file_versions hv ON hv.id=h.file_version_id
     LEFT JOIN file_locations live ON live.storage_root_id=i.storage_root_id
         AND live.provider_relative_locator=i.provider_relative_locator
@@ -513,6 +517,7 @@ pub(super) const INHERITANCE_WALKS: &str = "SELECT s.id AS incoming_ordinal,o.*,
     po.scan_session_id AS prior_sighting,
     g.sidecars_json AS group_members,old.session_id AS previous_group,old.sidecars_json AS previous_members,
     n.id AS next_id,n.epoch AS next_epoch,nv.size_bytes AS next_size,
+    n.retired_by_scan_session_id AS next_retirement,
     coalesce(n.retired_by_scan_session_id=s.id,0) AS retired
  FROM scan_sessions s LEFT JOIN scan_observations o
     ON o.scan_session_id=s.id AND o.provider_relative_locator=?2
@@ -1162,6 +1167,72 @@ impl PublicationPage {
         Ok(())
     }
 
+    // A held file can move to a different root before retirement.
+    // Its full walk can overlap a local lookup. Check that walk once per
+    // page without adding it to the ordering of the original root.
+    async fn held_retirement(
+        &mut self,
+        tx: &mut StoreTx<'_>,
+        endpoint: &ScanSession,
+        row: &sqlx::sqlite::SqliteRow,
+    ) -> Result<(), VoomError> {
+        let Some(end) = super::optional_scan_session_id(row, "held_retirement")? else {
+            return Ok(());
+        };
+        let root = StorageRootId(checked_u64(row, "held_root")?);
+        let start = if root == endpoint.storage_root_id {
+            self.chronology
+                .local
+                .get(&end)
+                .ok_or_else(invalid_publication)?
+        } else {
+            if !self.chronology.foreign.contains_key(&end) {
+                let (walk, start) = self
+                    .chronology
+                    .read_page(tx, endpoint, &[end])
+                    .await
+                    .map_err(ledger_error)?
+                    .pop()
+                    .ok_or_else(invalid_publication)?;
+                self.chronology
+                    .foreign
+                    .insert(end, (walk.storage_root_id, start));
+            }
+            let (destination, start) = &self.chronology.foreign[&end];
+            if *destination != root {
+                return Err(invalid_publication());
+            }
+            start
+        };
+        if start.full_completion != Some(publication_value(timestamp_column(row, "held_retired"))?)
+            || checked_u64(row, "held_seen")? != 0
+        {
+            return Err(invalid_publication());
+        }
+        Ok(())
+    }
+
+    fn local_walk(&self, row: &sqlx::sqlite::SqliteRow) -> Result<ScanSession, VoomError> {
+        // The address seek can find an intervening session on another
+        // root. Only a checked local full completion can supply this
+        // retiree, even before its own walk is read.
+        if let Some(end) = super::optional_scan_session_id(row, "next_retirement")?
+            && self
+                .chronology
+                .local
+                .get(&end)
+                .and_then(|s| s.full_completion)
+                .is_none()
+        {
+            return Err(invalid_publication());
+        }
+        let id = ScanSessionId(checked_u64(row, "incoming_ordinal")?);
+        self.checked
+            .get(&id)
+            .cloned()
+            .ok_or_else(invalid_publication)
+    }
+
     async fn check_inheritance(
         &mut self,
         tx: &mut StoreTx<'_>,
@@ -1185,6 +1256,7 @@ impl PublicationPage {
             Self::before_first_sighting(tx, root, &path).await?
         };
         self.starts(tx, &endpoint, lower_bound).await?;
+        self.held_retirement(tx, &endpoint, row).await?;
         let mut after = lower_bound;
         let mut state = Inheritance::new(direct);
         let sql = page_sql(INHERITANCE_WALKS);
@@ -1202,12 +1274,8 @@ impl PublicationPage {
                 .await
                 .map_err(|e| VoomError::database_context("inventory proof continuity", e))?;
             for row in &rows {
-                let id = ScanSessionId(checked_u64(row, "incoming_ordinal")?);
-                let walk = self
-                    .checked
-                    .get(&id)
-                    .ok_or_else(invalid_publication)?
-                    .clone();
+                let walk = self.local_walk(row)?;
+                let id = walk.id;
                 let occupant = state.walk_start(
                     row,
                     &mut lookup,
