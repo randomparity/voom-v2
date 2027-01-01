@@ -686,6 +686,7 @@ impl Lookup {
 
 struct Inheritance<'a> {
     high: Option<FileLocationId>,
+    prior_retirement_high: Option<FileLocationId>,
     direct: Option<DirectSource<'a>>,
     previous: Option<super::ScanObservation>,
     epoch: u64,
@@ -705,6 +706,7 @@ impl<'a> Inheritance<'a> {
             .is_some_and(|d| d.agrees && d.published != Some(false));
         Self {
             high,
+            prior_retirement_high: None,
             direct,
             previous: None,
             epoch,
@@ -728,6 +730,11 @@ impl<'a> Inheritance<'a> {
             }
             _ => None,
         };
+        // The seek reveals only one retiree at a time. Its immobile
+        // successor must have arrived after that occupant left.
+        if retiree.is_some_and(|(file, _)| Some(file) <= self.prior_retirement_high) {
+            return Err(invalid_publication());
+        }
         let occupant = self.starts(lookup, retiree, starts, witnesses)?;
         // A second pre-start occupant cannot share the retiree's address.
         if checked_u64(row, "retired")? != 0
@@ -1309,6 +1316,7 @@ impl PublicationPage {
                         if tail && state.gap != Gap::Definite {
                             state.cleared |= lookup.held.is_none();
                         }
+                        state.prior_retirement_high = state.high;
                         state.gap = Gap::Definite;
                     } else {
                         self.omission(

@@ -6522,6 +6522,10 @@ mod batch_publication {
     }
 
     async fn unread_full_walk(f: &Fixture) -> ScanSessionId {
+        full_walk_except(f, "a.mkv").await
+    }
+
+    async fn full_walk_except(f: &Fixture, path: &str) -> ScanSessionId {
         let id = request(f).await.id;
         f.cp.start_scan_session(start_input(f, id, &format!("start-{id}")))
             .await
@@ -6529,7 +6533,7 @@ mod batch_publication {
         let mut input = complete_input(f, id, &format!("unread-{id}"), None, 0);
         input
             .unread
-            .push(ProviderRelativeLocator::new("a.mkv".into()).unwrap());
+            .push(ProviderRelativeLocator::new(path.into()).unwrap());
         f.cp.complete_scan_session(input).await.unwrap();
         id
     }
@@ -6779,6 +6783,58 @@ mod batch_publication {
             .await
             .unwrap();
         reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_successive_retirements_require_disjoint_occupancy() {
+        for history in ["arrival", "rename", "overlap"] {
+            let f = fixture().await;
+            seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
+            publish_inventory(&f, &["a"], vec![]).await;
+            // Put the first retirement at the end of a 32-walk page.
+            for _ in 0..30 {
+                unread_full_walk(&f).await;
+            }
+            if history == "rename" {
+                seed_rooted_location(&f.cp, f.root_id, "other.mkv").await;
+            }
+            let first = full_walk_except(&f, "other.mkv").await;
+            if history == "rename" {
+                // Already allocated, but free to move into the vacated address.
+                sqlx::query(
+                    "UPDATE file_locations SET provider_relative_locator='a.mkv',epoch=epoch+1
+                     WHERE provider_relative_locator='other.mkv'",
+                )
+                .execute(f.cp.pool_for_test())
+                .await
+                .unwrap();
+            } else {
+                seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
+            }
+            full_walk_except(&f, "other.mkv").await;
+            let retired: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM file_locations WHERE provider_relative_locator='a.mkv'
+                 AND retired_by_scan_session_id IS NOT NULL",
+            )
+            .fetch_one(f.cp.pool_for_test())
+            .await
+            .unwrap();
+            assert_eq!(retired, 2);
+            relist_and_select_b(&f).await;
+            if history == "overlap" {
+                // Only the first start changes. Both occupants are now
+                // immobile and already allocated at that retirement.
+                sqlx::query(
+                    "UPDATE scan_sessions SET location_high_watermark_id=(
+                       SELECT max(id) FROM file_locations) WHERE id=?",
+                )
+                .bind(i64::try_from(first.0).unwrap())
+                .execute(f.cp.pool_for_test())
+                .await
+                .unwrap();
+            }
+            check_a_alone(&f, None, history != "overlap").await;
+        }
     }
 
     #[tokio::test]
