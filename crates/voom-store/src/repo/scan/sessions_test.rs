@@ -2516,6 +2516,9 @@ async fn prior_assignments_check_scoped_walk_and_retirement_indexes() {
     .unwrap();
     for key in [
         "SEARCH w USING INTEGER PRIMARY KEY",
+        "SEARCH b USING",
+        "SEARCH d USING",
+        "SEARCH seen USING",
         "inventory_retirements",
         "verification_by_inventory",
     ] {

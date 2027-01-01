@@ -5399,6 +5399,42 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_repeat_cannot_lose_both_the_pin_and_the_sighting() {
+        for batch_only in [false, true] {
+            let f = fixture().await;
+            publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+            let first = verify_keyed_group(&f).await;
+            verify_keyed_group(&f).await;
+            let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            select_entry(&f, page[1].id).await;
+            // A succeeded session needs its sighting. Even without success
+            // or counters, the surviving accepted batch proves one existed.
+            for sql in [
+                "DELETE FROM scan_observations WHERE scan_session_id=?",
+                "DELETE FROM verification_membership WHERE session_id=?",
+            ] {
+                let changed = sqlx::query(sql)
+                    .bind(i64::try_from(first.0).unwrap())
+                    .execute(f.cp.pool_for_test())
+                    .await
+                    .unwrap();
+                assert_eq!(changed.rows_affected(), 1);
+            }
+            if batch_only {
+                sqlx::query(
+                    "UPDATE scan_sessions SET status='failed',terminal_reason='interrupted',
+                     batch_count=0,observation_count=0,next_sequence=0 WHERE id=?",
+                )
+                .bind(i64::try_from(first.0).unwrap())
+                .execute(f.cp.pool_for_test())
+                .await
+                .unwrap();
+            }
+            reject_bad_proof(&f).await;
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_repeat_checks_the_preexisting_location_at_each_start() {
         let f = fixture().await;
         publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;

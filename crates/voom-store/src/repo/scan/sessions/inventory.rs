@@ -468,21 +468,24 @@ async fn validate_selected_proof(
 // An interrupted inventory still changes the latest selection key.
 // A full walk can leave the path unread, but must have released the
 // root under the same owner and epoch, without retiring this movie.
+// Start from sessions too. A selection can lose both its pin and sighting,
+// while an interrupted attempt with no accepted batch needs no sighting.
 pub(super) const ADMISSION_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM scan_sessions w NOT INDEXED
         WHERE w.storage_root_id=?1 AND w.id>?2 AND w.id<?3
           AND (w.scope='inventory' OR w.root_epoch IS NOT ?4 OR w.owner_node_id IS NOT ?6
-               OR w.status IN ('requested','running') OR w.terminal_at IS NULL))
+               OR w.status IN ('requested','running') OR w.terminal_at IS NULL
+               OR (w.scope='verify' AND w.target_locator=?5
+                   AND (w.observation_count<>0 OR w.batch_count<>0 OR w.status='succeeded'
+                        OR EXISTS(SELECT 1 FROM scan_observation_batches b WHERE b.scan_session_id=w.id)
+                        OR EXISTS(SELECT 1 FROM scan_observations d WHERE d.scan_session_id=w.id))
+                   AND NOT EXISTS(SELECT 1 FROM scan_observations seen
+                         WHERE seen.scan_session_id=w.id AND seen.provider_relative_locator=?5))))
      OR EXISTS(SELECT 1 FROM verification_membership v
         LEFT JOIN scan_sessions s ON s.id=v.session_id
         WHERE v.inventory_session_id=?2 AND v.primary_locator=?5
           AND v.session_id>?2 AND v.session_id<?3
-          AND (s.storage_root_id IS NOT ?1 OR s.scope IS NOT 'verify' OR s.target_locator IS NOT ?5
-            OR ((s.observation_count<>0 OR s.batch_count<>0 OR s.status='succeeded'
-                 OR EXISTS(SELECT 1 FROM scan_observation_batches WHERE scan_session_id=v.session_id)
-                 OR EXISTS(SELECT 1 FROM scan_observations WHERE scan_session_id=v.session_id))
-                AND NOT EXISTS(SELECT 1 FROM scan_observations WHERE scan_session_id=v.session_id
-                               AND provider_relative_locator=?5))))
+          AND (s.storage_root_id IS NOT ?1 OR s.scope IS NOT 'verify' OR s.target_locator IS NOT ?5))
      OR EXISTS(SELECT 1 FROM file_locations f
         WHERE f.storage_root_id=?1 AND f.provider_relative_locator=?5
           AND f.retired_by_scan_session_id>?2 AND f.retired_by_scan_session_id<?3)";
