@@ -33,13 +33,21 @@ Checking only at admission would let a waiting request through.
    A request-linked full scan has no scoped lease ID. Require its
    single-dispatch ticket to identify exactly one lease, including
    after settlement. A dispatched ticket spent one attempt. Match
-   lease and ticket states. Preserve valid held and settled leases,
+   lease and ticket states, release reason and transition instant. Preserve valid held and settled leases,
    unlinked manual and legacy walks and pre-request selections.
    Keep existing validation of a selected observation against the
    current usable group. Do not infer original eligibility.
 4. Keep indexed queries bounded to the publisher, locator, observed
-   batch and applicable dispatch. Fetch ticket rows before decoding. Mask
-   malformed historical source values, including ticket timestamps. Preserve query errors. No completion replay or media access.
+   batch and applicable dispatch. No completion replay or media access.
+5. Preserve execution failures from the existing SQL statements, including
+   their original database source. After each fetch, validate direct
+   publication and dispatch values under one rule. A decoding failure
+   returns a fixed database error without stored values or nested
+   conversion details. This covers the session, publisher pair, batch,
+   observation, location evidence, attempt, ticket, lease and pin rows.
+   Keep the existing pin decoder and recovery diagnostics for ordinary
+   callers. Do not infer error provenance from the message or downcast
+   an arbitrary error after a mixed query and decoding operation.
 
 ## Boundary
 
@@ -59,7 +67,8 @@ full-scan authority and existing CLI envelopes. No schema change.
 ## Success
 
 Both readers reject contradictory sources before classification and
-leave requests and events unchanged under contention. Exercise valid
+leave requests and events unchanged under contention. Exercise signed
+request, ticket, lease and pin links, SQL errors and valid
 controls, the latest eligible migration 0068 publisher and generated
 membership. Amend the runbook. Reporting follows in #1464 and
 scheduling in #1463.
