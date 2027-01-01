@@ -527,6 +527,12 @@ impl VisitBound {
         }
     }
 
+    // A lookup ending elsewhere must reserve the last move to leave.
+    // A required arrival without a witness can still happen later.
+    fn fixed(&self, leaves: bool) -> bool {
+        (self.arrival == 0 || self.witnessed) && self.moves == self.arrival + u64::from(leaves)
+    }
+
     fn observe(&mut self, mark: Option<FileLocationId>, high: Option<FileLocationId>) {
         if mark == Some(self.file) {
             self.witnessed = true;
@@ -551,6 +557,7 @@ struct Lookup {
     acquire_before: Option<ScanSessionId>,
     moved: bool,
     local_end: bool,
+    displaced: bool,
     // Cheapest surviving explanation for the inherited hold.
     acquired: Option<u64>,
 }
@@ -606,6 +613,7 @@ impl Lookup {
             acquire_before,
             moved,
             local_end,
+            displaced: false,
             acquired: None,
         })
     }
@@ -618,7 +626,8 @@ impl Lookup {
         occupant: Option<(FileLocationId, u64)>,
         first: Option<u64>,
     ) -> bool {
-        if self.acquire_before.is_some_and(|end| end <= walk.id)
+        if self.displaced
+            || self.acquire_before.is_some_and(|end| end <= walk.id)
             || self
                 .held
                 .as_ref()
@@ -635,15 +644,6 @@ impl Lookup {
         })
     }
 
-    fn observe(&mut self, mark: Option<FileLocationId>, high: Option<FileLocationId>) {
-        if let Some(held) = &mut self.held {
-            held.observe(mark, high);
-        }
-        if let Some((live, _)) = &mut self.live {
-            live.observe(mark, high);
-        }
-    }
-
     fn occupant(&self) -> Result<Option<(FileLocationId, u64)>, VoomError> {
         let Some((live, size)) = &self.live else {
             return Ok(None);
@@ -654,10 +654,7 @@ impl Lookup {
         if live.moves < live.arrival {
             return Err(invalid_publication());
         }
-        Ok(
-            (live.moves == 0 || live.witnessed && live.moves == live.arrival)
-                .then_some((live.file, *size)),
-        )
+        Ok(live.fixed(false).then_some((live.file, *size)))
     }
 
     // An excluding start can charge both sides of a lookup. An
@@ -671,10 +668,13 @@ impl Lookup {
         high: Option<FileLocationId>,
         last_exact: Option<ScanSessionId>,
     ) {
-        self.observe(mark, high);
-        let Some(held) = &self.held else {
+        if let Some((live, _)) = &mut self.live {
+            live.observe(mark, high);
+        }
+        let Some(held) = &mut self.held else {
             return;
         };
+        held.observe(mark, high);
         if Some(held.file) <= mark || self.acquire_before.is_some_and(|end| end < id) {
             return;
         }
@@ -700,19 +700,13 @@ struct Inheritance<'a> {
 }
 
 impl<'a> Inheritance<'a> {
-    fn new(direct: Option<DirectSource<'a>>, mut lookup: Option<Lookup>) -> Self {
-        let high = direct
-            .as_ref()
-            .and_then(|d| d.session.location_high_watermark_id);
-        if let Some(lookup) = &mut lookup {
-            lookup.observe(high, high);
-        }
+    fn new(direct: Option<DirectSource<'a>>, lookup: Option<Lookup>) -> Self {
         let epoch = direct.as_ref().map_or(0, |d| d.session.root_epoch);
         let proof = direct
             .as_ref()
             .is_some_and(|d| d.agrees && d.published != Some(false));
         Self {
-            high,
+            high: None,
             lookup,
             direct,
             previous: None,
@@ -723,8 +717,8 @@ impl<'a> Inheritance<'a> {
     }
 
     // A verification can exclude an earlier acquisition even without
-    // a subsequent sighting. Only an explicit later witness dates an
-    // immobile retired file here.
+    // a subsequent sighting. A file witnessed at this start can retire
+    // before lookup. Only a later witness dates it through the lookup.
     fn starts<'b>(
         &mut self,
         starts: impl Iterator<Item = (&'b ScanSessionId, &'b Start)>,
@@ -750,6 +744,28 @@ impl<'a> Inheritance<'a> {
                 return Err(invalid_publication());
             }
             occupant = witness.or(live);
+            if let Some(&(current, _)) = witnesses.and_then(|files| files.get(&id)) {
+                // The exact ID also proves every smaller ID was allocated.
+                // Two fixed files cannot share this path at the start.
+                if occupant.is_some_and(|(file, _)| file < current) {
+                    return Err(invalid_publication());
+                }
+                if let Some(held) = &lookup.held
+                    && held.file < current
+                    && held.fixed(lookup.moved)
+                {
+                    // A prior acquisition can survive a departure or an
+                    // undated retirement. A new one would require a move
+                    // into this path before any move away from it.
+                    if !lookup.moved
+                        && lookup.local_end
+                        && lookup.acquire_before.is_none_or(|end| end >= id)
+                    {
+                        return Err(invalid_publication());
+                    }
+                    lookup.displaced = true;
+                }
+            }
             if let Some((file, _)) = occupant
                 && Some(file) > start.mark
                 && Some(file) <= self.high
@@ -1163,7 +1179,19 @@ impl PublicationPage {
         } else {
             last.clone()
         };
-        self.starts(tx, &endpoint, lower_bound).await?;
+        // Include the publisher's start in the shared location history.
+        // Sighting comparisons still begin after the direct observation.
+        let mut starts_after = if lookup.is_some() && direct.is_some() {
+            ScanSessionId(
+                lower_bound
+                    .0
+                    .checked_sub(1)
+                    .ok_or_else(invalid_publication)?,
+            )
+        } else {
+            lower_bound
+        };
+        self.starts(tx, &endpoint, starts_after).await?;
         let last_exact = lookup
             .as_ref()
             .and_then(|l| l.held.as_ref())
@@ -1196,10 +1224,13 @@ impl PublicationPage {
                     .clone();
                 publication_value(validate_walk_groups(row))?;
                 let occupant = state.starts(
-                    self.chronology.local.range((Excluded(after), Included(id))),
+                    self.chronology
+                        .local
+                        .range((Excluded(starts_after), Included(id))),
                     last_exact,
                     self.witnesses.get(&path),
                 )?;
+                starts_after = id;
                 after = id;
                 let seen = super::optional_scan_session_id(row, "scan_session_id")?.is_some();
                 // Acceptance records discovery even on an interrupted walk.
