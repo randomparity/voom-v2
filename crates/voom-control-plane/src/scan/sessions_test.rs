@@ -4987,6 +4987,98 @@ mod batch_publication {
         (original, selected)
     }
 
+    async fn check_publisher_settlements(f: &Fixture, ticket: i64, lease: i64) {
+        let cp = &f.cp;
+        // One attempt exhausts the budget. Every settlement below is
+        // atomic with its ticket, even if the session finished earlier.
+        for (outcome, state, reason, valid) in [
+            ("succeeded", "expired", Some("issuer_lost"), false),
+            ("succeeded", "force_released", Some("force_released"), false),
+            ("succeeded", "released", Some("failed_terminal"), false),
+            ("failed", "released", Some("released"), false),
+            ("failed", "released", Some("failed_retriable"), false),
+            ("failed", "expired", Some("bad-time"), false),
+            ("failed", "force_released", Some("issuer_lost"), false),
+            ("leased", "held", None, true),
+            ("failed", "expired", Some("issuer_lost"), true),
+            ("failed", "force_released", Some("force_released"), true),
+            ("failed", "released", Some("failed_terminal"), true),
+            ("succeeded", "released", Some("released"), true),
+        ] {
+            sqlx::query(
+                "UPDATE tickets SET state=?1, result=CASE WHEN ?1='succeeded' THEN '{}' END
+                 WHERE id=?2",
+            )
+            .bind(outcome)
+            .bind(ticket)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE leases SET state=?1, release_reason=?2, released_at=CASE WHEN ?2 IS NOT NULL
+                 THEN (SELECT state_changed_at FROM tickets WHERE id=leases.ticket_id) END
+                 WHERE id=?3",
+            )
+            .bind(state)
+            .bind(reason)
+            .bind(lease)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+            if valid {
+                let item = cp
+                    .inventory_page(f.root_id, None, 1)
+                    .await
+                    .unwrap()
+                    .remove(0);
+                assert!(item.verified_at.is_some());
+                let mut tx = voom_store::test_support::begin_test_immediate_tx(cp.pool_for_test())
+                    .await
+                    .unwrap();
+                SqliteScanSessionRepo::inventory_selection_in_tx(&mut tx, item.id)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+            } else {
+                reject_bad_proof(f).await;
+            }
+        }
+        for time in ["bad-time", "2001-01-01T00:00:00Z"] {
+            sqlx::query("UPDATE leases SET released_at=? WHERE id=?")
+                .bind(time)
+                .bind(lease)
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            reject_bad_proof(f).await;
+        }
+        sqlx::query(
+            "UPDATE leases SET released_at=(SELECT state_changed_at FROM tickets
+             WHERE id=leases.ticket_id) WHERE id=?",
+        )
+        .bind(lease)
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn inventory_pre_request_pin_checks_its_own_settlement() {
+        let f = fixture().await;
+        let (_, selected) = upgraded_pin(&f).await;
+        let (ticket, lease): (i64, i64) = sqlx::query_as(
+            "SELECT ticket_id,lease_id FROM verification_membership WHERE session_id=?",
+        )
+        .bind(i64::try_from(selected.0).unwrap())
+        .fetch_one(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        select_entry(&f, page[1].id).await;
+        check_publisher_settlements(&f, ticket, lease).await;
+    }
+
     #[tokio::test]
     async fn inventory_linked_full_publisher_requires_a_single_dispatched_lease() {
         let f = fixture().await;
@@ -5031,6 +5123,7 @@ mod batch_publication {
 
         let ticket = i64::try_from(ticket.0).unwrap();
         let lease = i64::try_from(lease.id.0).unwrap();
+        check_publisher_settlements(&f, ticket, lease).await;
         for sql in [
             "UPDATE tickets SET created_at='bad-time' WHERE id=?",
             "UPDATE tickets SET created_at=state_changed_at, attempt=0 WHERE id=?",

@@ -14,7 +14,7 @@ use super::{
     validate_scan_session_integrity,
 };
 use crate::repo::execution::{
-    leases::{LeaseState, SqliteLeaseRepo},
+    leases::{LeaseState, ReleaseReason, SqliteLeaseRepo},
     tickets::{SqliteTicketRepo, Ticket, TicketState, row_to_ticket},
 };
 
@@ -885,20 +885,27 @@ impl SqliteScanSessionRepo {
         bound: Option<LeaseId>,
         dispatched: bool,
     ) -> Result<Option<LeaseId>, VoomError> {
-        let rows = sqlx::query("SELECT id,state FROM leases WHERE ticket_id=? ORDER BY id LIMIT 2")
-            .bind(i64_from_u64(ticket.id.0, "request ticket")?)
-            .fetch_all(tx.raw_conn())
-            .await
-            .map_err(database)?;
+        let rows = sqlx::query(
+            "SELECT id,state,release_reason,released_at FROM leases
+             WHERE ticket_id=? ORDER BY id LIMIT 2",
+        )
+        .bind(i64_from_u64(ticket.id.0, "request ticket")?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(database)?;
         let held = match rows.as_slice() {
             [] if bound.is_none() && !dispatched => None,
             [row] if ticket.state != TicketState::Ready => {
-                let id = LeaseId(checked_u64(row, "id")?);
+                let decode_error = |e| if dispatched { invalid() } else { e };
+                let id = LeaseId(checked_u64(row, "id").map_err(decode_error)?);
                 if id.0 == 0 || bound.is_some_and(|lease| lease != id) {
                     return Err(invalid());
                 }
-                let state = LeaseState::parse(&string_column(row, "state")?)
-                    .map_err(|e| if dispatched { invalid() } else { e })?;
+                let state =
+                    LeaseState::parse(&string_column(row, "state")?).map_err(decode_error)?;
+                if dispatched {
+                    check_publisher_settlement(row, ticket, state).map_err(|_| invalid())?;
+                }
                 (state == LeaseState::Held).then_some(id)
             }
             _ => return Err(invalid()),
@@ -908,4 +915,29 @@ impl SqliteScanSessionRepo {
         }
         Ok(held)
     }
+}
+
+// A single dispatch exhausts the ticket. The lease writers record the
+// reason and ticket transition at the same instant in one transaction.
+fn check_publisher_settlement(
+    row: &SqliteRow,
+    ticket: &Ticket,
+    state: LeaseState,
+) -> Result<(), VoomError> {
+    let expected = match (ticket.state, state) {
+        (TicketState::Leased, LeaseState::Held) => None,
+        (TicketState::Succeeded, LeaseState::Released) => Some(ReleaseReason::Released),
+        (TicketState::Failed, LeaseState::Released) => Some(ReleaseReason::FailedTerminal),
+        (TicketState::Failed, LeaseState::Expired) => Some(ReleaseReason::IssuerLost),
+        (TicketState::Failed, LeaseState::ForceReleased) => Some(ReleaseReason::ForceReleased),
+        _ => return Err(invalid()),
+    };
+    let reason: Option<&str> = row.try_get("release_reason").map_err(database)?;
+    if reason != expected.map(ReleaseReason::as_str)
+        || super::optional_timestamp_column(row, "released_at")?
+            != expected.map(|_| ticket.state_changed_at)
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
