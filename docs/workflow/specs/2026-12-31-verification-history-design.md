@@ -37,15 +37,17 @@ membership checks from #1338, including the started sighting and batch.
    out that omission. With a matching hold check explicit sidecar and
    viable primary protection. Check retirement against a successful
    full walk, its watermark, timestamp and count. A named sidecar
-   cannot be a retirement of that same walk. Share the paged sidecar
-   lookup across both checks.
+   cannot be a retirement of that same walk. Nor can a different
+   location retire at the address of a witnessed unmoved survivor.
+   Share the paged sidecar lookup across both checks.
 
    A later or moved occupant alone cannot establish where it was
    at a gap. Keep any possible omission pending through the first
    following sighting, including across walk pages. A relist after
    absence takes the then-live location. If an unmoved occupant is
-   already witnessed at relist, its hold must agree. An earlier viable
-   interval still explains cleared proof even if another interval
+   already witnessed at relist, its hold must agree. A proved absence
+   of an indexed entry requires that lookup independently of proof
+   clearing. An earlier viable interval still explains cleared proof even if another interval
    cannot. An unread path alone never clears proof. Reuse completion's
    ordering rule for a hold and its primary protection check. This
    adds constant state per locator to the existing forward walk.
