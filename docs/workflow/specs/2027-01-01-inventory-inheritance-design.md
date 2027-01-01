@@ -44,7 +44,18 @@ change. Inventory metadata alone cannot authorize media operations.
    dispatch and watermark order for started sessions. Before expiry
    can erase an active holder, reject any expiring session with a later
    same-root session. A verification start cannot omit a path.
-5. Bound the pre-index search with the latest possible legacy position
+   Accept a verification with no progress only if it did not succeed and
+   left no accepted batches or observations. Otherwise require exactly
+   one marked batch containing its target with evidence. Check even when
+   that target no longer supplies a direct source.
+5. Share physical batch position checks by session and sequence in the
+   page snapshot. Check each ordinal, observation and group independently,
+   including the preceding inventory used for group comparison. Every
+   referenced inventory batch must be marked and have no evidence, even
+   when used for absence. Preserve unmarked full batches from upgrades.
+   Bound present checks to referenced batches. On absence check complete
+   coverage once per walk, regardless of interruption.
+6. Bound the pre-index search with the latest possible legacy position
    and the earliest proven indexed position. These are ordered by session
    and batch. Reuse each answer only in the direction it proves. Share
    the checks in each reader's existing transaction.
@@ -64,7 +75,9 @@ Exercise listing and waiting selection with paired histories, including
 legacy upgrades, reversed epochs, an earlier active verification, paired
 loss of groups and accepted positions, real omissions and interruptions.
 Use SQLite progress counters for one and 24 entries with shared start
-ranges, varied batch widths and long prefixes before one full source.
+ranges, 24 to 1,000 siblings and long prefixes before one full source.
+Read one entry after its verification loses its target and after a
+different entry establishes a supposed omission with an unmarked batch.
 Run generated membership, amend ADR 0193 and explain the split and
 database error in the operator runbook.
 

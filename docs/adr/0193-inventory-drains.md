@@ -19,9 +19,11 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 
 > Amendment for #1467. Listing and waiting selection check continuity
 > through intervening walks even after proof clears. Check earlier
-> session terminality, accepted batch coverage and changes in discovery
-> or membership. Contradictory history stops selection before it writes
-> a request or event. #1471 separately checks location holds, survivor
+> session terminality, verification targets, accepted batch coverage
+> and changes in discovery or membership. Share batch position checks
+> within a page while validating each primary. Contradictory history
+> stops selection before it writes a request or event.
+> #1471 separately checks location holds, survivor
 > protection and retirement history.
 >
 > **Keep only the direct check.** verified: the publisher and latest
