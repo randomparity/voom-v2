@@ -4885,6 +4885,7 @@ mod batch_publication {
             let message = error.to_string();
             assert!(!message.contains("bad-time"));
             assert!(!message.contains("9223372036854775808"));
+            assert!(!message.contains("-9374"));
         }
         let after: i64 = sqlx::query_scalar("SELECT count(*) FROM scan_requests")
             .fetch_one(cp.pool_for_test())
@@ -5531,34 +5532,46 @@ mod batch_publication {
 
     #[tokio::test]
     async fn inventory_cleared_direct_evidence_still_requires_a_nonzero_source() {
-        let f = fixture().await;
-        publish_inventory(&f, &["a", "b"], vec![]).await;
-        let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
-        assert!(page[0].verified_at.is_none());
-        select_entry(&f, page[1].id).await;
-        // The missing publisher pair cannot conceal a zero-key full batch.
-        // Copy the valid inventory facts to an earlier, unpinned full walk.
-        sqlx::raw_sql(
-            "INSERT INTO scan_sessions(id,storage_root_id,root_epoch,owner_node_id,owner_incarnation_id,
-                status,next_sequence,batch_count,observation_count,idle_timeout_seconds,
-                progress_deadline_at,requested_at,started_at,terminal_at,scope)
-             SELECT 0,storage_root_id,root_epoch,owner_node_id,owner_incarnation_id,status,
-                1,1,1,idle_timeout_seconds,progress_deadline_at,requested_at,started_at,terminal_at,'full'
-             FROM scan_sessions WHERE scope='inventory';
-             INSERT INTO scan_observation_batches(scan_session_id,sequence,request_hash,
-                observation_count,accepted_at,cumulative_observation_count,published_at_acceptance)
-             SELECT 0,0,request_hash,1,accepted_at,1,1 FROM scan_observation_batches;
-             INSERT INTO scan_observations(scan_session_id,batch_sequence,ordinal,
-                provider_relative_locator,provider_object_identity,size_bytes,
-                modified_at,stability_started_at,stability_confirmed_at)
-             SELECT 0,0,0,provider_relative_locator,provider_object_identity,size_bytes,
-                modified_at,stability_started_at,stability_confirmed_at
-             FROM scan_observations WHERE provider_relative_locator='a.mkv';",
-        )
-        .execute(f.cp.pool_for_test())
-        .await
-        .unwrap();
-        reject_bad_proof(&f).await;
+        for source in [0_i64, -9374] {
+            let f = fixture().await;
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            let page = f.cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            assert!(page[0].verified_at.is_none());
+            select_entry(&f, page[1].id).await;
+            // The missing publisher pair cannot conceal a nonpositive full batch.
+            // Copy the valid inventory facts to an earlier, unpinned full walk.
+            sqlx::raw_sql(&format!(
+                "INSERT INTO scan_sessions(id,storage_root_id,root_epoch,owner_node_id,owner_incarnation_id,
+                    status,next_sequence,batch_count,observation_count,idle_timeout_seconds,
+                    progress_deadline_at,requested_at,started_at,terminal_at,scope)
+                 SELECT {source},storage_root_id,root_epoch,owner_node_id,owner_incarnation_id,status,
+                    1,1,1,idle_timeout_seconds,progress_deadline_at,requested_at,started_at,terminal_at,'full'
+                 FROM scan_sessions WHERE scope='inventory';
+                 INSERT INTO scan_observation_batches(scan_session_id,sequence,request_hash,
+                    observation_count,accepted_at,cumulative_observation_count,published_at_acceptance)
+                 SELECT {source},0,request_hash,1,accepted_at,1,1 FROM scan_observation_batches;
+                 INSERT INTO scan_observations(scan_session_id,batch_sequence,ordinal,
+                    provider_relative_locator,provider_object_identity,size_bytes,
+                    modified_at,stability_started_at,stability_confirmed_at)
+                 SELECT {source},0,0,provider_relative_locator,provider_object_identity,size_bytes,
+                    modified_at,stability_started_at,stability_confirmed_at
+                 FROM scan_observations WHERE provider_relative_locator='a.mkv';",
+            ))
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+            reject_bad_proof(&f).await;
+            // A backfilled publisher can contain the same signed SQLite key.
+            sqlx::query(
+                "UPDATE inventory_entries SET verified_session_id=?, verified_at='1970-01-01T00:00:00Z'
+                 WHERE provider_relative_locator='a.mkv'",
+            )
+            .bind(source)
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+            reject_bad_proof(&f).await;
+        }
     }
 
     #[tokio::test]

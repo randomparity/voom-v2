@@ -302,8 +302,10 @@ async fn validate_publication(
     super::requests::check_evidence_binding(tx, last).await?;
     let (missing, verified_at) = state;
     held_location(row, verified_at)?;
-    let publisher = super::optional_scan_session_id(row, "verified_session_id")?;
-    let direct = super::optional_scan_session_id(row, "direct_id")?;
+    let publisher = super::optional_scan_session_id(row, "verified_session_id")
+        .map_err(|_| invalid_publication())?;
+    let direct =
+        super::optional_scan_session_id(row, "direct_id").map_err(|_| invalid_publication())?;
     if publisher.is_some() != verified_at.is_some()
         || direct == Some(ScanSessionId(0))
         || publisher.is_some_and(|id| Some(id) != direct)
