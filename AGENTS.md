@@ -2,6 +2,10 @@
 
 This file provides guidance to agentic coding tools when working with code in this repository.
 
+## Project goal
+
+See [VOOM’s project goal](PROJECT_GOAL.md).
+
 ## Development rules
 
 These rules apply to every task in this project unless explicitly overridden.
