@@ -541,8 +541,18 @@ A contradiction in that entry's lookup or movement history returns a
 database error. These checks cannot establish whether one location could
 have served several entries at the same completion. Preserve the scan
 and location history along with the affected entries when investigating.
-Checks for missing acquisitions, unread paths, survivor protection and
-retirement history follow in #1473.
+
+The first readable omission marks a movie missing and records the live
+file at that point, if present. A full walk retires unprotected files
+before that lookup. An unread path preserves the entry. A named sidecar
+or a file protected through its primary can survive even when its entry
+becomes missing. Later omissions leave that first hold alone.
+
+A matching relist can lose verification only if the catalog allows a
+change such as a readable omission. A subsequent rename can rule out
+that explanation when it uses the file's only move. For a database error,
+also preserve the retiring scan and the location history at the actual
+destination, including a different root or an address without a listing.
 Coverage and filters follow in #1464, scheduling in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug
