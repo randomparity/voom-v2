@@ -53,6 +53,8 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > Apply the same arrival cost to live, held and retiring files at
 > the original address. A later retirement cannot erase an exact
 > arrival that spent the last move before the first omission.
+> After acquisition, count moves on one possible route. An exact
+> return to the root can leave no moves for a later rename.
 > #1475 covers held files at their final address. Impossible history
 > stops both readers before a waiting request or event can be written.
 >

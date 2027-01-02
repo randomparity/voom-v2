@@ -98,6 +98,47 @@ additional state. Each unique retirement needs a different local full
 walk. Check this as rows are read, bounding the list by local history.
 Keep every movement index inside the projection transaction.
 
+## Movement after acquisition
+
+Acquisition proves presence at the original address even when the
+start named a higher file. Start a route there with the minimum cost
+to reach that lookup. Keep the cheapest feasible cost at each of
+three positions. These are the original address, another path on this root,
+or off this root. Staying costs zero. Changing position costs one.
+The other paths are interchangeable for original-address evidence.
+Charge any move to the final position and require the total to fit the
+file's available moves. Reserve the retirement increment separately.
+
+Apply every constraint at its own instant. At each later start a
+lower mark forces absence from this root, an exact mark requires
+presence on it, and a different known occupant rules out the original
+address. Apply simultaneous constraints together before allowing a
+move. A different file retired here also excludes this address at
+completion. Consecutive exclusions can share an absence. An intervening
+exact return can require another move even if the final address agrees
+with the first lookup. Continue through an attributed local retirement's
+start, then check the final position before its completion. An undated
+end may occur immediately after acquisition or the last exact witness,
+whichever is later. Once an off-root departure can be final, subsequent
+local exclusions add no cost.
+
+Seed each eligible acquisition with the actual minimum cost to
+reach the path. For the file being looked up, begin with any position
+possible and apply the same constraints once its allocation is known.
+If another file occupied this address at a start or retirement, an
+already allocated file must spend a move to enter afterward. One
+arrival may cover a prior root exclusion as well. Keep this cost
+separate from routes conditional on earlier optional acquisitions.
+
+Preserve viable earlier routes across unchanged sightings. Merge fresh
+alternatives only where the writer could repeat the lookup. A new
+required lookup resets the earlier routes. Keep the first forced
+missing lookup boundary. A missing entry with no held file still
+requires an empty lookup when the evidence requires one. Retain the
+verified retirement index and the pre-acquisition bounds. The new
+post-acquisition calculation uses constant space, linear work in
+events and no additional database reads.
+
 ## Success (C3)
 
 Exercise C1 and C2 through listing and waiting selection. Contradictions
