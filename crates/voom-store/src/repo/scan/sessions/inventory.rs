@@ -516,8 +516,12 @@ impl PublicationPage {
         if self.primaries.is_none() {
             let last = self.latest.as_ref().ok_or_else(invalid_publication)?;
             let mut chronology = Watermarks::default();
-            let primaries = Primaries::load(tx, last, &mut chronology).await?;
-            validate_watermarks(tx, last, &mut chronology).await?;
+            let primaries = Primaries::load(tx, last, &mut chronology)
+                .await
+                .map_err(ledger_error)?;
+            validate_watermarks(tx, last, &mut chronology)
+                .await
+                .map_err(ledger_error)?;
             self.primaries = Some(primaries);
         }
         Ok(self

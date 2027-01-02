@@ -7782,20 +7782,33 @@ mod inventory {
         SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, id)
             .await
             .unwrap();
-        let changed = sqlx::query(
-            "UPDATE file_locations SET retired_at='2001-01-01T00:00:00Z'
-             WHERE id=? AND retired_by_scan_session_id IS NOT NULL",
-        )
-        .bind(primary)
-        .execute(w.tx.raw_conn())
-        .await
-        .unwrap();
-        assert_eq!(changed.rows_affected(), 1);
-        let selection = SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, id).await;
         w.tx.commit().await.unwrap();
-        let listing = w.repo.inventory_page(w.root, None, 1).await;
-        assert!(matches!(selection, Err(VoomError::Database { .. })));
-        assert!(matches!(listing, Err(VoomError::Database { .. })));
+        // Reject inconsistent and undecodable timestamps without
+        // including the stored value in either diagnostic.
+        for value in ["2001-01-01T00:00:00Z", "bad-time"] {
+            let mut tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            let changed = sqlx::query(
+                "UPDATE file_locations SET retired_at=?
+                 WHERE id=? AND retired_by_scan_session_id IS NOT NULL",
+            )
+            .bind(value)
+            .bind(primary)
+            .execute(tx.raw_conn())
+            .await
+            .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            let selection = SqliteScanSessionRepo::inventory_selection_in_tx(&mut tx, id)
+                .await
+                .unwrap_err();
+            tx.commit().await.unwrap();
+            let listing = w.repo.inventory_page(w.root, None, 1).await.unwrap_err();
+            for error in [selection, listing] {
+                assert!(matches!(error, VoomError::Database { .. }));
+                assert!(!error.to_string().contains(value));
+            }
+        }
     }
 
     #[tokio::test]
