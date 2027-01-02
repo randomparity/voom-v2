@@ -6786,6 +6786,53 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_projection_rename_after_relist_needs_room_at_retirement() {
+        for moves in [2_i64, 1] {
+            let f = fixture().await;
+            verify_then_omit(&f, "retirement").await;
+            let file = seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
+            let mark = seed_rooted_location(&f.cp, f.root_id, "higher.mkv").await;
+            relist_and_select_b(&f).await;
+            // With one move the file must have started at A. With two,
+            // it could arrive after retirement and leave after the relist.
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='renamed.mkv',epoch=? WHERE id=?",
+            )
+            .bind(moves)
+            .bind(i64::try_from(file).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+            sqlx::query("UPDATE scan_sessions SET location_high_watermark_id=? WHERE scope='full'")
+                .bind(i64::try_from(mark).unwrap())
+                .execute(f.cp.pool_for_test())
+                .await
+                .unwrap();
+            check_a_alone(&f, None, moves == 2).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_publisher_cannot_retire_its_observed_path() {
+        let f = fixture().await;
+        let retired = seed_rooted_location(&f.cp, f.root_id, "old.mkv").await;
+        seed_rooted_location(&f.cp, f.root_id, "higher.mkv").await;
+        assert_eq!(
+            whole_scan(&f, vec![seen("a.mkv", 'a', Some("film"))]).await,
+            2
+        );
+        relist_and_select_b(&f).await;
+        // The changed group can explain losing proof. It cannot explain
+        // the publisher retiring an observed path below its watermark.
+        sqlx::query("UPDATE file_locations SET provider_relative_locator='a.mkv' WHERE id=?")
+            .bind(i64::try_from(retired).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
     async fn inventory_projection_successive_retirements_require_disjoint_occupancy() {
         for history in ["arrival", "rename", "overlap"] {
             let f = fixture().await;
@@ -7660,6 +7707,49 @@ mod batch_publication {
                 assert_eq!(changed.rows_affected(), 1);
             }
             check_a_alone(&f, None, !overlap).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_moved_successor_cannot_hide_a_stationary_retiree() {
+        for history in ["arrival", "overlap", "invalid"] {
+            let mut f = retired_on_another_root(true).await;
+            let original = f.root_id;
+            let (destination, first): (i64, i64) = sqlx::query_as(
+                "SELECT storage_root_id,retired_by_scan_session_id FROM file_locations
+                 WHERE provider_relative_locator='a.mkv'",
+            )
+            .fetch_one(f.cp.pool_for_test())
+            .await
+            .unwrap();
+            f.root_id = StorageRootId(u64::try_from(destination).unwrap());
+            let moved = seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
+            sqlx::query("UPDATE file_locations SET epoch=1 WHERE id=?")
+                .bind(i64::try_from(moved).unwrap())
+                .execute(f.cp.pool_for_test())
+                .await
+                .unwrap();
+            full_walk_except(&f, "other.mkv").await;
+            seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
+            let mark = seed_rooted_location(&f.cp, f.root_id, "highest.mkv").await;
+            full_walk_except(&f, "highest.mkv").await;
+            f.root_id = original;
+            if history == "overlap" {
+                // The first two occupants can move, the third cannot.
+                sqlx::query("UPDATE scan_sessions SET location_high_watermark_id=? WHERE id=?")
+                    .bind(i64::try_from(mark).unwrap())
+                    .bind(first)
+                    .execute(f.cp.pool_for_test())
+                    .await
+                    .unwrap();
+            } else if history == "invalid" {
+                sqlx::query("UPDATE file_locations SET epoch=0 WHERE id=?")
+                    .bind(i64::try_from(moved).unwrap())
+                    .execute(f.cp.pool_for_test())
+                    .await
+                    .unwrap();
+            }
+            check_a_alone(&f, None, history == "arrival").await;
         }
     }
 

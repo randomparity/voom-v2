@@ -7015,14 +7015,22 @@ mod inventory {
                 .bind(i64::try_from(w.root.0).unwrap())
                 .bind("film.mkv")
                 .bind(2_i64)
+                .bind(3_i64)
                 .fetch_all(w.tx.raw_conn())
                 .await
                 .unwrap();
-        assert!(
-            plan.iter().any(|(_, _, _, step)| step.contains("inventory_retirements")
-                && step.contains("storage_root_id=? AND provider_relative_locator=? AND retired_by_scan_session_id=?")),
-            "{plan:#?}"
-        );
+        for bound in [
+            "retired_by_scan_session_id=?",
+            "retired_by_scan_session_id>?",
+        ] {
+            assert!(
+                plan.iter()
+                    .any(|(_, _, _, step)| step.contains("inventory_retirements")
+                        && step.contains("storage_root_id=? AND provider_relative_locator=?")
+                        && step.contains(bound)),
+                "{plan:#?}"
+            );
+        }
     }
 
     #[tokio::test]

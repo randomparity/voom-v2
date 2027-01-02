@@ -245,6 +245,8 @@ async fn publication_row(
     let path = publication_value(string_column(row, "provider_relative_locator"))?;
     let sql = page_sql(&format!(
         "SELECT d.*,d.scan_session_id AS incoming_ordinal,{PROOF_SHAPE},
+         EXISTS(SELECT 1 FROM file_locations WHERE storage_root_id=?3
+           AND provider_relative_locator=?1 AND retired_by_scan_session_id=?2) AS retired,
          l.id AS live_id,l.epoch AS live_epoch,v.size_bytes AS live_size,v.content_hash AS live_hash
          FROM scan_observations d
          LEFT JOIN file_locations l ON l.storage_root_id=?3 AND l.address_state='rooted'
@@ -252,13 +254,17 @@ async fn publication_row(
          LEFT JOIN file_versions v ON v.id=l.file_version_id
          WHERE d.provider_relative_locator=?1 AND d.scan_session_id=?2",
     ));
-    sqlx::query(&sql)
+    let source = sqlx::query(&sql)
         .bind(&path)
         .bind(i64_from_u64(id.0, "publication")?)
         .bind(i64_from_u64(root.0, "inventory root")?)
         .fetch_one(tx.raw_conn())
         .await
-        .map_err(|e| VoomError::database_context("inventory publication", e))
+        .map_err(|e| VoomError::database_context("inventory publication", e))?;
+    if checked_u64(&source, "retired")? != 0 {
+        return Err(invalid_publication());
+    }
+    Ok(source)
 }
 
 // Extend a page's proven pre-index prefix, never sorting the root.
@@ -554,19 +560,20 @@ pub(super) const INHERITANCE_WALKS: &str = "SELECT s.id AS incoming_ordinal,o.*,
     AND s.id>=?3 AND s.id<=?4 ORDER BY s.id LIMIT 32";
 
 // The retiring address may have no inventory row. Seek both a live
-// successor and the next retirement there, independently of the entry.
+// successor and any stationary retiree already there. Local walks
+// carry the bound forward instead of searching each remaining suffix.
 pub(super) const RETIREMENT_AT_ADDRESS: &str = "SELECT r.id, r.retired_at, r.epoch,
         r.address_state, r.legacy_kind IS NULL AND r.legacy_locator IS NULL AS complete,
         live.id AS survivor, live.epoch AS survivor_epoch,
-        n.id AS successor, n.epoch AS successor_epoch,
+        EXISTS (SELECT 1 FROM file_locations WHERE ?4 IS NOT NULL
+                AND storage_root_id=?1 AND provider_relative_locator=?2
+                AND retired_by_scan_session_id>?3
+                AND (typeof(epoch)<>'integer' OR epoch<1 OR (epoch=1 AND id<=?4))) AS invalid_successor,
         EXISTS (SELECT 1 FROM scan_observations
                 WHERE scan_session_id=?3 AND provider_relative_locator=?2) AS seen
      FROM file_locations r
      LEFT JOIN file_locations live ON live.storage_root_id=?1 AND live.provider_relative_locator=?2
         AND live.address_state='rooted' AND live.retired_at IS NULL
-     LEFT JOIN file_locations n ON n.id=(
-        SELECT id FROM file_locations WHERE storage_root_id=?1 AND provider_relative_locator=?2
-          AND retired_by_scan_session_id>?3 ORDER BY retired_by_scan_session_id LIMIT 1)
      WHERE r.storage_root_id=?1 AND r.provider_relative_locator=?2
        AND r.retired_by_scan_session_id=?3 LIMIT 2";
 
@@ -815,13 +822,16 @@ impl<'a> Inheritance<'a> {
         if occupant.is_some_and(|(other, _)| other != file && Some(other) <= self.high) {
             return Err(invalid_publication());
         }
-        // The atomic missing lookup follows retirement. It
-        // cannot find a replacement in the same completion.
-        if tail && self.gap != Gap::Definite {
-            let lookup = self.lookup.as_mut().ok_or_else(invalid_publication)?;
-            if lookup.held.is_none() {
-                lookup.acquired = Some(0);
+        let lookup = self.lookup.as_mut().ok_or_else(invalid_publication)?;
+        if let Some(held) = &lookup.held {
+            // A prior hold may already have left. A later acquisition
+            // needs room for an arrival as well as the final departure.
+            if held.file != file && Some(held.file) <= self.high && held.fixed(lookup.moved) {
+                lookup.displaced = true;
             }
+        } else if tail && self.gap != Gap::Definite {
+            // The lookup follows retirement in the same completion.
+            lookup.acquired = Some(0);
         }
         self.prior_retirement_high = self.high;
         self.gap = Gap::Definite;
@@ -1326,7 +1336,7 @@ impl PublicationPage {
             let root = StorageRootId(checked_u64(row, "held_root")?);
             let path = string_column(row, "held_locator")?;
             let held = FileLocationId(checked_u64(row, "withheld_location_id")?);
-            if self.check_retirement(tx, root, &path, end).await? != held {
+            if self.check_retirement(tx, root, &path, end, true).await? != held {
                 return Err(invalid_publication());
             }
         }
@@ -1440,7 +1450,7 @@ impl PublicationPage {
                     let tail = id > last.id;
                     if retired {
                         let file = self
-                            .check_retirement(tx, walk.storage_root_id, &path, id)
+                            .check_retirement(tx, walk.storage_root_id, &path, id, false)
                             .await?;
                         state.retire(file, occupant, tail)?;
                     } else {
@@ -1528,6 +1538,7 @@ impl PublicationPage {
         root: StorageRootId,
         path: &str,
         end: ScanSessionId,
+        check_successors: bool,
     ) -> Result<FileLocationId, VoomError> {
         let endpoint = self.latest.as_ref().ok_or_else(invalid_publication)?;
         let start = if root == endpoint.storage_root_id {
@@ -1559,6 +1570,13 @@ impl PublicationPage {
             .bind(i64_from_u64(root.0, "retirement root")?)
             .bind(path)
             .bind(i64_from_u64(end.0, "retirement session")?)
+            .bind(
+                start
+                    .mark
+                    .filter(|_| check_successors)
+                    .map(|id| i64_from_u64(id.0, "retirement watermark"))
+                    .transpose()?,
+            )
             .fetch_all(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("inventory retirement", e))?;
@@ -1571,21 +1589,15 @@ impl PublicationPage {
             || publication_value(timestamp_column(retired, "retired_at"))? != completed
             || checked_u64(retired, "seen")? != 0
             || checked_u64(retired, "complete")? != 1
+            || checked_u64(retired, "invalid_successor")? != 0
         {
             return Err(invalid_publication());
         }
-        for (id, epoch, cost) in [
-            ("survivor", "survivor_epoch", 0),
-            ("successor", "successor_epoch", 1),
-        ] {
-            if let Some(other) = super::optional_file_location_id(retired, id)? {
-                let moves = checked_u64(retired, epoch)?
-                    .checked_sub(cost)
-                    .ok_or_else(invalid_publication)?;
-                if moves == 0 && Some(other) <= start.mark {
-                    return Err(invalid_publication());
-                }
-            }
+        if let Some(other) = super::optional_file_location_id(retired, "survivor")?
+            && checked_u64(retired, "survivor_epoch")? == 0
+            && Some(other) <= start.mark
+        {
+            return Err(invalid_publication());
         }
         self.sidecar_walk(tx, root, end).await?;
         if self.named_retirees.contains(&file) {
