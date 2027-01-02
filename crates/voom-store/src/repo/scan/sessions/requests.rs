@@ -32,6 +32,8 @@ pub struct ScanRequest {
     pub status: Status,
     pub reason: Option<String>,
     pub attempts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_reason: Option<String>,
     pub scan_session_id: Option<ScanSessionId>,
     pub ticket_id: Option<TicketId>,
     pub membership_session_id: Option<ScanSessionId>,
@@ -277,7 +279,12 @@ impl SqliteScanSessionRepo {
             }
             ScanScope::Full => {}
         }
-        validate_outcome(request, &session, &ticket, row, n == total)?;
+        if validate_outcome(request, &session, &ticket, row, n == total)? {
+            request.retry_reason = session
+                .terminal_reason
+                .as_ref()
+                .map(|r| r.as_str().to_owned());
+        }
         request.attempts = n;
         request.scan_session_id = Some(session_id);
         request.ticket_id = Some(ticket_id);
@@ -351,6 +358,7 @@ fn decode_request(row: &SqliteRow) -> Result<ScanRequest, VoomError> {
         status,
         reason: row.try_get("reason").map_err(database)?,
         attempts: 0,
+        retry_reason: None,
         scan_session_id: None,
         ticket_id: None,
         membership_session_id: None,
@@ -412,7 +420,7 @@ fn validate_outcome(
     ticket: &Ticket,
     attempt: &SqliteRow,
     current: bool,
-) -> Result<(), VoomError> {
+) -> Result<bool, VoomError> {
     let routing = match checked_u32(attempt, "failed_by_routing")? {
         0 => false,
         1 => true,
@@ -464,7 +472,7 @@ fn validate_outcome(
     } else {
         retryable
     };
-    if valid { Ok(()) } else { Err(invalid()) }
+    if valid { Ok(retryable) } else { Err(invalid()) }
 }
 
 /// The active link used within a transition. A terminal change must be
@@ -701,7 +709,7 @@ fn validate_predecessor(
         &[]
     };
     SqliteScanSessionRepo::check_scan_lease(leases, &ticket, pin.lease_id, false)?;
-    validate_outcome(&retry.request, &first, &ticket, row, false)
+    validate_outcome(&retry.request, &first, &ticket, row, false).map(|_| ())
 }
 
 pub(super) async fn check_prior_dispatches(

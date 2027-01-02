@@ -4962,6 +4962,30 @@ mod batch_publication {
             .unwrap();
         let stale = cp.inventory_page(f.root_id, None, 1).await.unwrap();
         assert!(stale[0].stale_root && stale[0].verified_at.is_none());
+        let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!(
+            (
+                report.stale,
+                report.ungrouped,
+                report.verified,
+                report.pending_bytes
+            ),
+            (1, 0, 0, 0)
+        );
+        assert_eq!(
+            cp.inventory_listing(f.root_id, None, 1, None, Some("stale"))
+                .await
+                .unwrap()[0]
+                .entry
+                .id,
+            id
+        );
+        assert!(
+            cp.inventory_listing(f.root_id, None, 1, None, Some("ungrouped"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(matches!(
             cp.request_inventory_verification(id, 30).await,
             Err(voom_core::VoomError::Conflict(_))
@@ -9115,6 +9139,25 @@ mod batch_publication {
         publish_inventory(&f, &["b"], vec![]).await;
         let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
         assert!(entries[0].missing && !entries[1].missing);
+        let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!(
+            (
+                report.total,
+                report.verified,
+                report.missing,
+                report.pending,
+                report.pending_bytes
+            ),
+            (2, 0, 1, 1, 3)
+        );
+        assert_eq!(
+            cp.inventory_listing(f.root_id, None, 1, None, Some("missing"))
+                .await
+                .unwrap()[0]
+                .entry
+                .id,
+            entries[0].id
+        );
         publish_inventory(&f, &["a"], vec![]).await;
         assert!(
             cp.inventory_page(f.root_id, None, 2)
@@ -9133,6 +9176,15 @@ mod batch_publication {
         let f = fixture().await;
         let revision = publish_inventory(&f, &["a"], vec![]).await;
         whole_scan(&f, vec![seen("a.mkv", 'a', None)]).await;
+        let report = f.cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!((report.ungrouped, report.pending_bytes), (1, 0));
+        assert_eq!(
+            f.cp.inventory_listing(f.root_id, None, 1, None, Some("ungrouped"))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(
             f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
                 .membership_session_id
@@ -9593,6 +9645,17 @@ mod batch_publication {
             whole_scan(&f, vec![file]).await;
             for n in [1, expected] {
                 assert_eq!(
+                    cp.inventory_coverage(f.root_id).await.unwrap().verified,
+                    u64::try_from(n).unwrap()
+                );
+                assert_eq!(
+                    cp.inventory_listing(f.root_id, None, 32, None, Some("verified"))
+                        .await
+                        .unwrap()
+                        .len(),
+                    n
+                );
+                assert_eq!(
                     cp.inventory_page(f.root_id, None, 32)
                         .await
                         .unwrap()
@@ -9770,6 +9833,126 @@ mod batch_publication {
             .await
             .unwrap();
         reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_counts_wide_costs_and_filters_before_pagination() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let (id, lease) = start_reinventory(&f).await;
+        let mut large = seen("x%.mkv", 'a', None);
+        large.size_bytes = u64::try_from(i64::MAX).unwrap();
+        cp.accept_scan_observation_batch(batch_of(
+            &f,
+            id,
+            0,
+            "sizes",
+            vec![large, seen("y.mkv", 'b', None)],
+        ))
+        .await
+        .unwrap();
+        cp.complete_scoped_scan_session(complete_input(&f, id, "sizes-done", Some(0), 2), Some(0))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), T0).await.unwrap();
+        let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!(report.pending_bytes, 27_670_116_110_564_327_424);
+        let data = serde_json::to_value(report).unwrap();
+        assert_eq!(data["pending_bytes"], "27670116110564327424");
+        assert_eq!(data["measured_network_bytes"], json!(null));
+        let first = cp
+            .inventory_listing(f.root_id, None, 1, Some("%"), Some("pending"))
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        let second = cp
+            .inventory_listing(f.root_id, Some(first[0].entry.id), 1, None, Some("pending"))
+            .await
+            .unwrap();
+        assert_eq!(second[0].entry.provider_relative_locator.as_str(), "y.mkv");
+        assert!(
+            cp.inventory_listing(f.root_id, None, 1, None, Some("typo"))
+                .await
+                .is_err()
+        );
+        cp.remote_recover(T0).await.unwrap();
+        assert_eq!(session_count(cp).await, 1);
+        // A bounded listing can stop without decoding a later corrupt entry.
+        sqlx::query("UPDATE inventory_entries SET verified_at='bad-time' WHERE provider_relative_locator='y.mkv'").execute(cp.pool_for_test()).await.unwrap();
+        assert_eq!(
+            cp.inventory_listing(f.root_id, None, 1, None, None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(matches!(
+            cp.inventory_listing(f.root_id, None, 2, None, Some("verified"))
+                .await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert!(matches!(
+            cp.inventory_coverage(f.root_id).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_preserves_age_across_cancelled_refresh() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        publish_inventory(&f, &["a", "b"], vec![keyed_group()]).await;
+        verify_keyed_group(&f).await;
+        f.clock.advance(Duration::seconds(5));
+        cp.remote_recover(cp.clock().now()).await.unwrap();
+        assert_eq!(
+            session_count(cp).await,
+            2,
+            "already verified group was not selected"
+        );
+        let entries = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+        cp.request_inventory_verification(entries[1].id, 30)
+            .await
+            .unwrap();
+        let ScanRunOutcome::Queued(request) = cp
+            .request_inventory_verification(entries[0].id, 30)
+            .await
+            .unwrap()
+        else {
+            panic!("second request must wait for the active group")
+        };
+        let queued = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!((queued.waiting, queued.active), (1, 1));
+        let waiting = cp
+            .inventory_listing(f.root_id, None, 1, None, Some("waiting"))
+            .await
+            .unwrap();
+        assert_eq!(waiting[0].entry.id, entries[0].id);
+        assert_eq!(
+            waiting[0].request.as_ref().unwrap().request_id,
+            request.request_id
+        );
+        assert_eq!(
+            (queued.pending, queued.pending_bytes),
+            (1, 4),
+            "a refresh reserves bytes without discarding proof"
+        );
+        cp.cancel_scan_request(request.request_id).await.unwrap();
+        let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!(
+            (report.verified, report.oldest_verification_age_seconds),
+            (1, Some(5))
+        );
+        assert_eq!(report.pending_bytes, 0);
+        for state in ["verified", "cancelled"] {
+            assert_eq!(
+                cp.inventory_listing(f.root_id, None, 1, None, Some(state))
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
     }
 
     async fn request_state(f: &Fixture, entry: voom_core::InventoryEntryId) -> (i64, String, i64) {
@@ -10180,6 +10363,21 @@ mod batch_publication {
         f.clock.advance(Duration::seconds(6));
         cp.remote_recover(cp.clock().now()).await.unwrap();
         assert_eq!(request_state(&f, entry).await.2, 2);
+        let items = cp
+            .inventory_listing(f.root_id, None, 1, None, Some("admitted"))
+            .await
+            .unwrap();
+        let request = items[0].request.as_ref().unwrap();
+        assert_eq!(request.attempts, 2);
+        let interrupted = cp
+            .scan_session(first)
+            .await
+            .unwrap()
+            .terminal_reason
+            .unwrap();
+        assert_eq!(request.retry_reason.as_deref(), Some(interrupted.as_str()));
+        assert!(request.reason.is_none());
+
         assert!(
             cp.accept_scan_observation_batch(batch_of(
                 &f,
@@ -10245,6 +10443,16 @@ mod batch_publication {
         cp.remote_recover(cp.clock().now()).await.unwrap();
         let (old, status, count) = request_state(&f, entry).await;
         assert_eq!((status.as_str(), count), ("failed", 1));
+        let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!(
+            (report.verified, report.failed, report.pending_bytes),
+            (1, 1, 0)
+        );
+        let failed = cp
+            .inventory_listing(f.root_id, None, 1, None, Some("failed"))
+            .await
+            .unwrap();
+        assert!(failed[0].verification_age_seconds.is_some());
         assert_eq!(published(cp).await, before);
         cp.request_inventory_verification(entry, 30).await.unwrap();
         assert_ne!(request_state(&f, entry).await.0, old);
@@ -10518,6 +10726,14 @@ mod batch_publication {
             .unwrap();
         let retry = cp.scan_request(id).await.unwrap();
         assert_eq!(retry.status, voom_core::ScanRequestStatus::Retry);
+        let items = cp
+            .inventory_listing(f.root_id, None, 1, None, Some("retry"))
+            .await
+            .unwrap();
+        let request = items[0].request.as_ref().unwrap();
+        assert!(request.retry_reason.is_some());
+        assert_eq!(request.retry_reason, retry.retry_reason);
+
         assert_eq!(retry.waiting_for_session_id, Some(scan));
         cp.fail_scan_session(fail_input(&f, scan, "failed-walk"))
             .await
@@ -10525,6 +10741,13 @@ mod batch_publication {
         cp.remote_recover(cp.clock().now()).await.unwrap();
         let blocked = cp.scan_request(id).await.unwrap();
         assert_eq!(blocked.status, voom_core::ScanRequestStatus::Blocked);
+        let report = cp.inventory_coverage(f.root_id).await.unwrap();
+        assert_eq!((report.blocked, report.pending_bytes), (1, 3));
+        let items = cp
+            .inventory_listing(f.root_id, None, 1, None, Some("blocked"))
+            .await
+            .unwrap();
+        assert_eq!(items[0].request.as_ref().unwrap().reason, blocked.reason);
         assert_eq!(
             (blocked.attempts, blocked.scan_session_id),
             (1, Some(first))
@@ -10587,6 +10810,15 @@ mod batch_publication {
             .execute(cp.pool_for_test())
             .await
             .unwrap();
+        assert!(matches!(
+            cp.inventory_coverage(f.root_id).await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
+        assert!(matches!(
+            cp.inventory_listing(f.root_id, None, 1, None, Some("verified"))
+                .await,
+            Err(voom_core::VoomError::Database { .. })
+        ));
         assert!(matches!(
             cp.scan_request(id).await,
             Err(voom_core::VoomError::Database { .. })

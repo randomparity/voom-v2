@@ -572,13 +572,51 @@ starts on that root, even interrupted scans and verifications. A
 higher earlier watermark can show that an unmoved replacement already
 occupied the destination. Preserve movement history and later retirements
 there. A replacement that moved in afterward can be valid.
-Coverage and filters follow in #1464, scheduling in #1463.
+
+#### Check verification coverage
+
+```
+voom inventory coverage --root 7
+voom inventory list --root 7 --state pending --path 'Films/' --limit 20
+voom inventory list --root 7 --state retry
+```
+
+Run these after the inventory above, using your own root ID.
+Each command reads one catalog snapshot. Neither starts verification. The
+reporting phase of ADR 0193 keeps verification explicit. Issue #1463
+tracks scheduling and root limits.
+
+- `verified` includes full-scan evidence. A later inventory retains
+  verification only while sightings and membership agree. Check
+  `oldest_verification_age_seconds` and per-entry `verification_age_seconds`.
+  Ages are whole seconds, zero for future timestamps and null if unknown.
+- `pending` selects current groups lacking verification, including active
+  work. `missing`, `stale` (changed root epoch) and `ungrouped` (other
+  entries without current membership) explain exclusions. States can
+  overlap. `active` counts admitted and running requests. A latest `request` status such as `failed`, `retry` or
+  `cancelled` can coexist with older verification. Check `attempts`,
+  `reason` and, after interruption, `retry_reason` on that request.
+- `pending_bytes` sums per-entry `logical_bytes` for unverified current
+  groups and queued refreshes or retries once each, excluding active
+  reads. One attempt estimates three primary lengths (hash plus two
+  probe rechecks) and one length per sidecar. Values above the unsigned
+  64-bit range are decimal strings. Actual hash, tool and network bytes
+  are null when unmeasured. Additional tool reads and file growth can
+  change actual use. This estimate cannot predict SMB traffic.
+
+Filter by a literal case-sensitive path substring and one state or
+request status. Repeat both filters with `--after-id` set to
+`next_cursor` until that field disappears. Each page can see newer
+data. If the catalog contradicts a publication or membership record,
+preserve the catalog and logs for diagnosis. Avoid editing timestamps
+or session references by hand.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug
 binaries, run `python3 scripts/inventory-membership.py`. It generates 5,463
 primaries under the checkout's test temp root. Linux access watches count
 unique paths, with no measurement of read volume or SMB traffic. Local
-elapsed times cover the inventory and full scan commands through completion
+elapsed times cover coverage and a complete pending listing with no
+observed directory or payload reads, the inventory and full scan commands
 and the first verification request through observed session success.
 The fixture also changes interior bytes while restoring the original
 mtime and checks that explicit verification publishes a different hash.
