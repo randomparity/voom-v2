@@ -73,6 +73,20 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > also needs a move into the path. Charging that move for an unrelated
 > discovery change would incorrectly rule out an unread walk.
 
+> Amendment for #1475. Check an attributed retirement at the held
+> file’s final root and path even when a full sighting carries the hold.
+> Require a unique retiree there, matching full completion, count and
+> watermark, and respect observed primaries and named sidecars even
+> without an inventory entry. Share the retiring root’s earlier starts
+> and the address’s later retirements across a page. Reject an unmoved
+> successor already allocated by that retirement. A later move can fit.
+>
+> **Use only the retiring watermark for successors.** verified: the
+> [falling watermark example](https://github.com/randomparity/voom-v2/issues/1473#issuecomment-8295486151)
+> shows that an earlier mark of 3 proves allocation of location 2
+> despite the drop to 1. The retiring walk’s own mark still bounds
+> which files it can retire.
+
 ## Context
 
 Operators can select a movie while another request occupies the root.
