@@ -6825,8 +6825,7 @@ mod batch_publication {
         }
     }
 
-    #[tokio::test]
-    async fn inventory_gap_retirement_cannot_name_the_retiree_as_a_sidecar() {
+    async fn retirement_with_other_sidecar() -> Fixture {
         let f = fixture().await;
         publish_inventory(&f, &["a"], vec![keyed_group()]).await;
         verify_keyed_group(&f).await;
@@ -6840,6 +6839,54 @@ mod batch_publication {
         )
         .await;
         relist_and_select_b(&f).await;
+        f
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_checks_sidecars_before_matching_retirements() {
+        for (change, valid) in [
+            ("evidence_json", true),
+            ("json_remove(evidence_json,'$.sidecars')", true),
+            ("json_set(evidence_json,'$.sidecars',json('[]'))", true),
+            (
+                "json_set(evidence_json,'$.sidecars[0]',json_array('a.mkv','trailer',lower(hex(zeroblob(32))),1))",
+                false,
+            ),
+            ("json_set(evidence_json,'$.sidecars',json('{}'))", false),
+            ("json_set(evidence_json,'$.sidecars',NULL)", false),
+            ("json_array(evidence_json)", false),
+            ("json_set(evidence_json,'$.sidecars[0]',NULL)", false),
+            (
+                "json_remove(evidence_json,'$.sidecars[0].provider_relative_locator')",
+                false,
+            ),
+            (
+                "json_set(evidence_json,'$.sidecars[0].provider_relative_locator',NULL)",
+                false,
+            ),
+            (
+                "json_set(evidence_json,'$.sidecars[0].provider_relative_locator',42)",
+                false,
+            ),
+        ] {
+            let f = retirement_with_other_sidecar().await;
+            // The only sidecar belongs to a different observation, outside
+            // A's page. SQL NULL there prevents every retirement in the walk.
+            let changed = sqlx::query(&format!(
+                "UPDATE scan_observations SET evidence_json={change}
+                 WHERE provider_relative_locator='other.mkv'"
+            ))
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            check_a_alone(&f, None, valid).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_gap_retirement_cannot_name_the_retiree_as_a_sidecar() {
+        let f = retirement_with_other_sidecar().await;
         let named = sqlx::query(
             "UPDATE scan_observations SET evidence_json=json_set(
                 evidence_json,'$.sidecars[0].provider_relative_locator','a.mkv')

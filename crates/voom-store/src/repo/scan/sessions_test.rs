@@ -7376,6 +7376,80 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_projection_unmatched_sidecar_can_prevent_retirement() {
+        let mut w = Walks::new().await;
+        w.legacy(film(1), false).await;
+        let full = w.start(ScanScope::Full).await;
+        w.record(
+            full,
+            vec![with_sidecars("other.mkv", &["other.srt".to_owned()])],
+            false,
+        )
+        .await
+        .unwrap();
+        w.finish(full).await;
+        w.legacy(film(1), false).await;
+        let id = voom_core::InventoryEntryId(1);
+        SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, id)
+            .await
+            .unwrap();
+        // Dropping the only locator still prevents retiring film.mkv,
+        // even though the sidecar has no inventory entry of its own.
+        let changed = sqlx::query(
+            "UPDATE scan_observations SET evidence_json=json_remove(
+              evidence_json,'$.sidecars[0].provider_relative_locator')
+             WHERE provider_relative_locator='other.mkv'",
+        )
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        let selection = SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, id).await;
+        w.tx.commit().await.unwrap();
+        let listing = w.repo.inventory_page(w.root, None, 1).await;
+        assert!(matches!(selection, Err(VoomError::Database { .. })));
+        assert!(matches!(listing, Err(VoomError::Database { .. })));
+    }
+
+    async fn retiring_walk_steps(unrelated: usize) -> [usize; 2] {
+        let mut w = Walks::new().await;
+        for movie in movies() {
+            w.alias(movie.provider_relative_locator.as_str()).await;
+        }
+        let first = w.start(ScanScope::Inventory).await;
+        w.record(first, movies(), false).await.unwrap();
+        w.finish(first).await;
+        let mut files: Vec<_> = (0..unrelated)
+            .map(|i| with_sidecars(&format!("other-{i}.mkv"), &[format!("other-{i}.srt")]))
+            .collect();
+        // One match at the end requires checking the whole walk.
+        // None of the 24 retiring movies are protected.
+        files.push(with_sidecars("last.mkv", &["extra.srt".to_owned()]));
+        let full = w.start(ScanScope::Full).await;
+        w.record(full, files, false).await.unwrap();
+        w.finish(full).await;
+        let current = w.start(ScanScope::Inventory).await;
+        let mut entries = movies();
+        entries.push(observation("extra.srt"));
+        w.record(current, entries, false).await.unwrap();
+        w.finish(current).await;
+        SIDECAR_PAGES.set((0, 0));
+        let costs = listing_costs(&mut w).await;
+        assert_eq!(SIDECAR_PAGES.get(), (2, 1), "one payload per listing");
+        costs
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_shares_retiring_walk_checks_across_movies() {
+        let [one, page] = retiring_walk_steps(1).await;
+        let [wide, shared] = retiring_walk_steps(999).await;
+        assert!(
+            wide > one && shared > page && shared - page <= 2 * (wide - one) + 2,
+            "thousands of steps: {one} -> {wide}, {page} -> {shared}"
+        );
+    }
+
+    #[tokio::test]
     async fn inventory_projection_shares_the_retiring_walks_sidecar_page() {
         let mut w = Walks::new().await;
         w.alias("second.mkv").await;

@@ -469,6 +469,31 @@ impl PublicationPage {
         scan: ScanSessionId,
     ) -> Result<(), VoomError> {
         if self.checked_sidecars.insert(scan) {
+            // The completion writer uses NOT IN. A NULL sidecar name
+            // anywhere in the walk prevents every retirement, even if
+            // the inventory join below would discard that observation.
+            let invalid: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM scan_observations o
+                    WHERE o.scan_session_id=? AND o.evidence_json IS NOT NULL AND (
+                        json_type(o.evidence_json) IS NOT 'object' OR
+                        coalesce(json_type(o.evidence_json,'$.sidecars'),'array') <> 'array' OR
+                        EXISTS (
+                            SELECT 1 FROM json_each(o.evidence_json,'$.sidecars') s
+                            WHERE CASE WHEN s.type='object'
+                                THEN json_type(s.value,'$.provider_relative_locator') IS NOT 'text'
+                                ELSE 1 END
+                        )
+                    )
+                )",
+            )
+            .bind(i64_from_u64(scan.0, "retiring inventory walk")?)
+            .fetch_one(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("check retiring walk sidecars", e))?;
+            if invalid != 0 {
+                return Err(invalid_publication());
+            }
             History::read_sidecars(tx, root, [scan], &mut self.sidecars)
                 .await
                 .map_err(ledger_error)?;

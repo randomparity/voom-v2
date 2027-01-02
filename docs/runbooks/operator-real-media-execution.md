@@ -544,7 +544,9 @@ and location history along with the affected entries when investigating.
 For a retirement at the original path, preserve the full walk, its
 completion time and count, its observations and the earlier start
 watermarks. A walk cannot retire its observed primary or named
-sidecar. Two files cannot retire at one address in the same walk.
+sidecar. Preserve sidecar evidence for the entire walk. One missing
+locator can prevent retirement even at unrelated paths.
+Two files cannot retire at one address in the same walk.
 Even across scans, an exact start may show the next retiree already
 occupied that address before the previous retirement. A later arrival
 or a spare rename can still explain a replacement. Contradictory
