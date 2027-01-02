@@ -7903,6 +7903,54 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_projection_missing_hold_needs_a_return_after_another_retirement() {
+        for history in ["departure", "undated", "return", "one move"] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            let file = seed_rooted_location(cp, f.root_id, "a.mkv").await;
+            seed_rooted_location(cp, f.root_id, "higher.mkv").await;
+            publish_inventory(&f, &["b"], vec![]).await;
+            let retired = seed_rooted_location(cp, f.root_id, "other.mkv").await;
+            unread_full_walk(&f).await;
+            match history {
+                "undated" => retire_without_scan(&f, file).await,
+                "departure" => {
+                    let away = create_root(cp, f.node_id, "away").await;
+                    move_between_roots(&f, file, away).await;
+                }
+                _ => {
+                    sqlx::query("UPDATE file_locations SET epoch=? WHERE id=?")
+                        .bind(if history == "return" { 2_i64 } else { 1 })
+                        .bind(i64::try_from(file).unwrap())
+                        .execute(cp.pool_for_test())
+                        .await
+                        .unwrap();
+                }
+            }
+            publish_inventory(&f, &["b"], vec![]).await;
+            let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            select_entry(&f, page[1].id).await;
+            // The first omission already acquired A. To be live there
+            // again after another file's retirement takes two moves.
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='a.mkv' WHERE id=?")
+                .bind(i64::try_from(retired).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            if history == "one move" {
+                reject_bad_proof(&f).await;
+            } else {
+                assert!(cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].missing);
+                assert!(matches!(
+                    cp.request_inventory_verification(page[0].id, 30).await,
+                    Err(voom_core::VoomError::Conflict(_))
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_gap_missing_after_retirement() {
         let f = relisted_after_retirement(true).await;
         // The later omission repeated the live lookup. It cannot have

@@ -458,6 +458,7 @@ struct PublicationPage {
     witnesses: BTreeMap<String, BTreeMap<ScanSessionId, (FileLocationId, u64)>>,
     checked_sidecars: BTreeSet<ScanSessionId>,
     named_retirees: BTreeSet<FileLocationId>,
+    successors: BTreeMap<(StorageRootId, String), Successors>,
     sidecars: BTreeSet<(ScanSessionId, InventoryEntryId)>,
     primaries: Option<Primaries>,
 }
@@ -559,16 +560,11 @@ pub(super) const INHERITANCE_WALKS: &str = "SELECT s.id AS incoming_ordinal,o.*,
  WHERE s.storage_root_id=?1 AND s.scope IN ('inventory','full')
     AND s.id>=?3 AND s.id<=?4 ORDER BY s.id LIMIT 32";
 
-// The retiring address may have no inventory row. Seek both a live
-// successor and any stationary retiree already there. Local walks
-// carry the bound forward instead of searching each remaining suffix.
+// The retiring address may have no inventory row. Seek the actual
+// retirement and any live successor at that address.
 pub(super) const RETIREMENT_AT_ADDRESS: &str = "SELECT r.id, r.retired_at, r.epoch,
         r.address_state, r.legacy_kind IS NULL AND r.legacy_locator IS NULL AS complete,
         live.id AS survivor, live.epoch AS survivor_epoch,
-        EXISTS (SELECT 1 FROM file_locations WHERE ?4 IS NOT NULL
-                AND storage_root_id=?1 AND provider_relative_locator=?2
-                AND retired_by_scan_session_id>?3
-                AND (typeof(epoch)<>'integer' OR epoch<1 OR (epoch=1 AND id<=?4))) AS invalid_successor,
         EXISTS (SELECT 1 FROM scan_observations
                 WHERE scan_session_id=?3 AND provider_relative_locator=?2) AS seen
      FROM file_locations r
@@ -576,6 +572,77 @@ pub(super) const RETIREMENT_AT_ADDRESS: &str = "SELECT r.id, r.retired_at, r.epo
         AND live.address_state='rooted' AND live.retired_at IS NULL
      WHERE r.storage_root_id=?1 AND r.provider_relative_locator=?2
        AND r.retired_by_scan_session_id=?3 LIMIT 2";
+
+// A page can hold many files moved to the same destination. Read
+// disjoint ranges backwards, keeping the lowest stationary ID from
+// each retirement onward. Local walks carry this bound forward instead.
+pub(super) const STATIONARY_SUCCESSORS: &str =
+    "SELECT retired_by_scan_session_id AS scan, min(id) AS file,
+            max(typeof(epoch)<>'integer' OR epoch<1) AS invalid
+     FROM file_locations WHERE storage_root_id=?1 AND provider_relative_locator=?2
+       AND retired_by_scan_session_id>?3 AND retired_by_scan_session_id<=?4
+       AND (typeof(epoch)<>'integer' OR epoch<=1)
+     GROUP BY retired_by_scan_session_id ORDER BY retired_by_scan_session_id DESC LIMIT ?5";
+
+#[derive(Default)]
+struct Successors {
+    since: Option<ScanSessionId>,
+    lowest: BTreeMap<ScanSessionId, FileLocationId>,
+}
+
+impl Successors {
+    async fn lowest_after(
+        &mut self,
+        tx: &mut StoreTx<'_>,
+        root: StorageRootId,
+        path: &str,
+        end: ScanSessionId,
+    ) -> Result<Option<FileLocationId>, VoomError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        if self.since.is_none_or(|since| end < since) {
+            let mut through = self
+                .since
+                .map(|id| i64_from_u64(id.0, "successor scan"))
+                .transpose()?
+                .unwrap_or(i64::MAX);
+            loop {
+                let rows = sqlx::query(STATIONARY_SUCCESSORS)
+                    .bind(i64_from_u64(root.0, "successor root")?)
+                    .bind(path)
+                    .bind(i64_from_u64(end.0, "retirement session")?)
+                    .bind(through)
+                    .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
+                    .fetch_all(tx.raw_conn())
+                    .await
+                    .map_err(|e| VoomError::database_context("retirement successors", e))?;
+                for row in &rows {
+                    if checked_u64(row, "invalid")? != 0 {
+                        return Err(invalid_publication());
+                    }
+                    let scan = ScanSessionId(checked_u64(row, "scan")?);
+                    let file = FileLocationId(checked_u64(row, "file")?);
+                    let lowest = self
+                        .lowest
+                        .first_key_value()
+                        .map_or(file, |(_, &id)| file.min(id));
+                    self.lowest.insert(scan, lowest);
+                    through = i64_from_u64(scan.0, "successor scan")?
+                        .checked_sub(1)
+                        .ok_or_else(invalid_publication)?;
+                }
+                if i64::try_from(rows.len()).is_ok_and(|n| n < super::COMPLETION_LEDGER_PAGE_SIZE) {
+                    break;
+                }
+            }
+            self.since = Some(end);
+        }
+        Ok(self
+            .lowest
+            .range((Excluded(end), Unbounded))
+            .next()
+            .map(|(_, &file)| file))
+    }
+}
 
 struct DirectSource<'a> {
     session: &'a ScanSession,
@@ -815,6 +882,7 @@ impl<'a> Inheritance<'a> {
 
     fn retire(
         &mut self,
+        scan: ScanSessionId,
         file: FileLocationId,
         occupant: Option<(FileLocationId, u64)>,
         tail: bool,
@@ -824,6 +892,16 @@ impl<'a> Inheritance<'a> {
         }
         let lookup = self.lookup.as_mut().ok_or_else(invalid_publication)?;
         if let Some(held) = &lookup.held {
+            // A missing hold that must end here after this retirement
+            // needs a round trip. A departure or an earlier end does not.
+            if tail
+                && !lookup.moved
+                && lookup.local_end
+                && lookup.acquire_before.is_none_or(|end| scan < end)
+                && lookup.acquired.is_some_and(|cost| held.moves < cost + 2)
+            {
+                lookup.acquired = None;
+            }
             // A prior hold may already have left. A later acquisition
             // needs room for an arrival as well as the final departure.
             if held.file != file && Some(held.file) <= self.high && held.fixed(lookup.moved) {
@@ -1452,7 +1530,7 @@ impl PublicationPage {
                         let file = self
                             .check_retirement(tx, walk.storage_root_id, &path, id, false)
                             .await?;
-                        state.retire(file, occupant, tail)?;
+                        state.retire(id, file, occupant, tail)?;
                     } else {
                         self.omission(tx, &walk, entry, &mut state, occupant, tail)
                             .await?;
@@ -1570,13 +1648,6 @@ impl PublicationPage {
             .bind(i64_from_u64(root.0, "retirement root")?)
             .bind(path)
             .bind(i64_from_u64(end.0, "retirement session")?)
-            .bind(
-                start
-                    .mark
-                    .filter(|_| check_successors)
-                    .map(|id| i64_from_u64(id.0, "retirement watermark"))
-                    .transpose()?,
-            )
             .fetch_all(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("inventory retirement", e))?;
@@ -1589,12 +1660,22 @@ impl PublicationPage {
             || publication_value(timestamp_column(retired, "retired_at"))? != completed
             || checked_u64(retired, "seen")? != 0
             || checked_u64(retired, "complete")? != 1
-            || checked_u64(retired, "invalid_successor")? != 0
         {
             return Err(invalid_publication());
         }
         if let Some(other) = super::optional_file_location_id(retired, "survivor")?
             && checked_u64(retired, "survivor_epoch")? == 0
+            && Some(other) <= start.mark
+        {
+            return Err(invalid_publication());
+        }
+        if check_successors
+            && let Some(other) = self
+                .successors
+                .entry((root, path.to_owned()))
+                .or_default()
+                .lowest_after(tx, root, path, end)
+                .await?
             && Some(other) <= start.mark
         {
             return Err(invalid_publication());
