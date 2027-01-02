@@ -9923,6 +9923,15 @@ mod batch_publication {
         };
         let queued = cp.inventory_coverage(f.root_id).await.unwrap();
         assert_eq!((queued.waiting, queued.active), (1, 1));
+        let pending = cp
+            .inventory_listing(f.root_id, None, 1, None, Some("pending"))
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].entry.id, entries[1].id,
+            "the verified refresh must not consume the pending page limit"
+        );
         let waiting = cp
             .inventory_listing(f.root_id, None, 1, None, Some("waiting"))
             .await
