@@ -11,7 +11,7 @@ setup:
     @echo "==> Installing cargo tools (idempotent)"
     # prek is pinned to the last release whose MSRV (1.95) fits rust-toolchain.toml;
     # 0.5.x requires rustc 1.96. Raise the pin together with the toolchain channel.
-    cargo install --locked cargo-audit cargo-deny prek@0.4.14 cargo-llvm-cov ast-grep \
+    cargo install --locked cargo-audit cargo-deny prek@0.4.14 cargo-llvm-cov ast-grep@0.51.4 \
         cargo-nextest@0.9.152
     @echo "==> Verifying uv + Python 3.13"
     @command -v uv >/dev/null || { echo "Install uv: https://docs.astral.sh/uv/"; exit 1; }
