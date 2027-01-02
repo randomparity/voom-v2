@@ -1,9 +1,199 @@
 use super::*;
 
 thread_local! {
+    static ROUTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Evidence {
+    Empty,
+    Exact,
+    Higher,
+    Occupied,
+    ExactOccupied,
+    Retirement,
+}
+
+// Independently enumerate legal positions at each instant. The prefix
+// can begin anywhere. The lookup splits it from the suffix at the path.
+fn least_moves(events: &[Evidence], from: Option<HeldPosition>, end: HeldPosition) -> u64 {
+    use HeldPosition::{Away, OtherLocal, Path};
+    let charge = |to| u64::from(from.is_some_and(|place| place != to));
+    let Some((event, rest)) = events.split_first() else {
+        return charge(end);
+    };
+    [Path, OtherLocal, Away]
+        .into_iter()
+        .filter(|&position| match event {
+            Evidence::Empty => position == Away,
+            Evidence::Exact => position != Away,
+            Evidence::Higher => true,
+            Evidence::Occupied | Evidence::Retirement => position != Path,
+            Evidence::ExactOccupied => position == OtherLocal,
+        })
+        .map(|position| charge(position) + least_moves(rest, Some(position), end))
+        .min()
+        .unwrap()
+}
+
+fn route_lookup(undated: bool) -> Lookup {
+    Lookup {
+        live: None,
+        held: Some(Held {
+            file: FileLocationId(2),
+            moves: 100,
+            size: 1,
+        }),
+        readable: None,
+        destination: HeldPosition::Path,
+        local_end: !undated,
+        acquire_before: None,
+        fresh: Route::default(),
+        acquired: None,
+    }
+}
+
+#[test]
+fn inventory_projection_route_matches_exhaustive_acquisition_choices() {
+    use Evidence::{Empty, Exact, ExactOccupied, Higher, Occupied, Retirement};
+    use HeldPosition::{Away, OtherLocal, Path};
+    let evidence = [Empty, Exact, Higher, Occupied, ExactOccupied, Retirement];
+    for history in 0..evidence.len().pow(3) {
+        let events = [1, 6, 36].map(|place| evidence[history / place % 6]);
+        let last = events
+            .iter()
+            .rposition(|e| matches!(e, Exact | ExactOccupied));
+        let exact = last.map(|n| ScanSessionId(u64::try_from(n).unwrap()));
+        for undated in [false, true] {
+            for choices in 1..16 {
+                let eligible = |slot: usize| choices & (1 << slot) != 0;
+                let mut lookup = route_lookup(undated);
+                if eligible(0) {
+                    lookup.acquire(false);
+                }
+                for (i, event) in events.iter().enumerate() {
+                    let id = ScanSessionId(u64::try_from(i).unwrap());
+                    let high = Some(FileLocationId(3));
+                    if matches!(event, Retirement) {
+                        lookup.competing_retirement(id, FileLocationId(1), high, exact);
+                    } else {
+                        let mark = match event {
+                            Empty => None,
+                            Exact | ExactOccupied => Some(FileLocationId(2)),
+                            _ => high,
+                        };
+                        let other =
+                            matches!(event, Occupied | ExactOccupied).then_some(FileLocationId(1));
+                        lookup.start(id, mark, high, exact, other);
+                    }
+                    if eligible(i + 1) {
+                        lookup.acquire(false);
+                    }
+                }
+                for end in [Path, OtherLocal, Away] {
+                    let expected = (0..=events.len())
+                        .filter(|&slot| eligible(slot))
+                        .map(|slot| {
+                            let until = if undated {
+                                last.map_or(slot, |n| slot.max(n + 1))
+                            } else {
+                                events.len()
+                            };
+                            least_moves(&events[..slot], None, Path)
+                                + least_moves(&events[slot..until], Some(Path), end)
+                        })
+                        .min()
+                        .unwrap();
+                    assert_eq!(
+                        lookup.acquired.as_ref().unwrap().cost(end),
+                        expected,
+                        "{events:?} slots {choices:b} undated {undated} end {end:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn inventory_projection_route_charges_only_a_required_readable_gap() {
+    use Evidence::{Empty, Exact, Higher, Occupied};
+    use HeldPosition::{Away, OtherLocal, Path};
+    // Three walks each have a start and a potentially readable completion.
+    // Compare every combination of unprotected and protected omissions
+    // with an explicit choice of one readable walk, or an independent change.
+    for history in 0..27 {
+        let starts = [1, 3, 9].map(|n| [Empty, Exact, Higher][history / n % 3]);
+        for exclusions in 0..8 {
+            let blocked = |i| exclusions & (1 << i) != 0;
+            for independent in [false, true] {
+                let mut lookup = route_lookup(false);
+                let mut events = Vec::new();
+                for (i, start) in starts.into_iter().enumerate() {
+                    let mark = match start {
+                        Empty => None,
+                        Exact => Some(FileLocationId(2)),
+                        _ => Some(FileLocationId(3)),
+                    };
+                    lookup.start(
+                        ScanSessionId(u64::try_from(i).unwrap()),
+                        mark,
+                        Some(FileLocationId(3)),
+                        None,
+                        None,
+                    );
+                    lookup.mark_readable(blocked(i));
+                    events.extend([start, Higher]);
+                }
+                lookup.acquire(!independent);
+                for end in [Path, OtherLocal, Away] {
+                    let entry = (0..3)
+                        .map(|i| {
+                            let mut path = events.clone();
+                            if !independent && blocked(i) {
+                                path[2 * i + 1] = Occupied;
+                            }
+                            least_moves(&path, None, Path)
+                        })
+                        .min()
+                        .unwrap();
+                    assert_eq!(
+                        lookup.acquired.unwrap().cost(end),
+                        entry + u64::from(end != Path),
+                        "{starts:?} exclusions={exclusions:b}, independent={independent}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn inventory_projection_route_updates_are_linear_in_events() {
+    for length in [512, 1024] {
+        let mut lookup = route_lookup(false);
+        let high = Some(FileLocationId(3));
+        ROUTES.set(0);
+        lookup.acquire(false);
+        for i in 1..=length {
+            lookup.start(ScanSessionId(i), high, high, None, None);
+            lookup.mark_readable(true);
+        }
+        lookup.acquire(true);
+        // At most three routes per start and one new readable candidate.
+        let updates = ROUTES.get();
+        assert!(
+            (1..=4 * usize::try_from(length).unwrap()).contains(&updates),
+            "{updates}"
+        );
+    }
+}
+
+pub(super) fn count_route() {
+    ROUTES.set(ROUTES.get() + 1);
 }
 
 pub(super) fn count_visit() {

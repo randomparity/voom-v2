@@ -60,6 +60,19 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > verified: this drops an earlier arrival that used the last move.
 > See `inventory_projection_retirement_checks_an_arrival_before_the_previous_page_ended`.
 
+> Amendment for #1476. Check the live lookup at the first possible
+> readable omission for a missing movie. Later omissions leave it alone.
+> An unread path preserves verification. A survivor within the full walk’s
+> retirement watermark needs sidecar or primary protection. When a matching
+> relist needs a readable gap, count the cost of arriving after that gap
+> together with later moves. Keep earlier viable holds and independent
+> changes. Impossible histories stop listing and selection before queuing.
+>
+> **Count only moves after lookup.** verified: the
+> [two-move example](https://github.com/randomparity/voom-v2/issues/1473#issuecomment-8297602440)
+> also needs a move into the path. Charging that move for an unrelated
+> discovery change would incorrectly rule out an unread walk.
+
 ## Context
 
 Operators can select a movie while another request occupies the root.

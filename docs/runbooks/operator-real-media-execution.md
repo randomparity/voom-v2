@@ -551,8 +551,20 @@ Even across scans, an exact start may show the next retiree already
 occupied that address before the previous retirement. A later arrival
 or a spare rename can still explain a replacement. Contradictory
 retirements stop both listing and selection with a database error.
-Checks for omissions, survivor protection and missing holds follow in
-#1476 and checks at the held file’s final address in #1475.
+
+A readable omission marks a movie missing and records the live file
+at that point, if present. Later omissions leave this hold alone.
+A full walk retires unprotected files within its start watermark before
+the lookup. Preserve the walk’s named sidecars and the history of any
+protecting primary, including its retirement. An unread path keeps the
+previous discovery and verification.
+
+If an unchanged relist loses verification, check whether a readable
+omission could explain the new lookup. The file may have needed a move
+into the path after that walk. A subsequent departure and return would
+then need two more moves. Keep intervening starts, competing retirements
+and evidence of independent changes to the file or its group.
+Checks at the held file’s final address follow in #1475.
 Coverage and filters follow in #1464, scheduling in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug

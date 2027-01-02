@@ -353,13 +353,11 @@ async fn validate_publication(
     {
         return Err(invalid_publication());
     }
-    // Even a missing entry can have a fixed live occupant today.
-    // Its held file was acquired separately after the final sighting.
+    // A missing lookup can supersede even a direct publication.
     let lookup = if !missing && direct == Some(last.id) {
         None
     } else {
-        let inherited = held.filter(|_| !missing);
-        Some(publication_value(Lookup::read(row, last, inherited))?)
+        Some(publication_value(Lookup::read(row, last, held))?)
     };
     let Some(id) = direct else {
         return page.check_inheritance(tx, row, last, lookup, None).await;
@@ -459,6 +457,7 @@ struct PublicationPage {
     witnesses: BTreeMap<String, BTreeMap<ScanSessionId, (FileLocationId, u64)>>,
     checked_sidecars: BTreeSet<ScanSessionId>,
     sidecars: BTreeSet<(ScanSessionId, InventoryEntryId)>,
+    primaries: Option<Primaries>,
 }
 
 impl PublicationPage {
@@ -499,6 +498,36 @@ impl PublicationPage {
                 .map_err(ledger_error)?;
         }
         Ok(())
+    }
+
+    async fn protected(
+        &mut self,
+        tx: &mut StoreTx<'_>,
+        walk: &ScanSession,
+        entry: InventoryEntryId,
+        id: FileLocationId,
+    ) -> Result<bool, VoomError> {
+        self.sidecar_walk(tx, walk.storage_root_id, walk.id).await?;
+        if self.sidecars.contains(&(walk.id, entry)) {
+            return Ok(true);
+        }
+        // The shared primary lookup also dates later active holds and
+        // retirements. Read through the end of this snapshot.
+        if self.primaries.is_none() {
+            let last = self.latest.as_ref().ok_or_else(invalid_publication)?;
+            let mut chronology = Watermarks::default();
+            let primaries = Primaries::load(tx, last, &mut chronology)
+                .await
+                .map_err(ledger_error)?;
+            validate_watermarks(tx, last, &mut chronology)
+                .await
+                .map_err(ledger_error)?;
+            self.primaries = Some(primaries);
+        }
+        Ok(self
+            .primaries
+            .as_ref()
+            .is_some_and(|p| p.protects(walk.id, entry, id)))
     }
 }
 
@@ -645,19 +674,14 @@ impl VisitBound {
         }
     }
 
-    // A lookup ending elsewhere must reserve the last move to leave.
-    // A required arrival without a witness can still happen later.
-    fn fixed(&self, leaves: bool) -> bool {
-        (self.arrival == 0 || self.witnessed) && self.moves == self.arrival + u64::from(leaves)
-    }
-
     // Until its required arrival is witnessed a file can still arrive
     // later. Callers check when a zero-move file was allocated.
     fn occupant(&self, size: u64) -> Result<Option<(FileLocationId, u64)>, VoomError> {
         if self.moves < self.arrival {
             return Err(invalid_publication());
         }
-        Ok(self.fixed(false).then_some((self.file, size)))
+        let fixed = self.moves == self.arrival && (self.arrival == 0 || self.witnessed);
+        Ok(fixed.then_some((self.file, size)))
     }
 
     fn observe(&mut self, mark: Option<FileLocationId>, high: Option<FileLocationId>) {
@@ -677,18 +701,80 @@ impl VisitBound {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldPosition {
+    Path,
+    OtherLocal,
+    Away,
+}
+
+// Minimum moves to each possible position after applying the latest
+// evidence. Default means any position is possible at allocation.
+#[derive(Clone, Copy, Default)]
+struct Route {
+    path: u64,
+    local: u64,
+    away: u64,
+}
+
+impl Route {
+    fn cost(&self, destination: HeldPosition) -> u64 {
+        match destination {
+            HeldPosition::Path => self.path,
+            HeldPosition::OtherLocal => self.local,
+            HeldPosition::Away => self.away,
+        }
+    }
+
+    fn include(self, alternatives: &mut Option<Self>) {
+        if let Some(best) = alternatives {
+            best.path = best.path.min(self.path);
+            best.local = best.local.min(self.local);
+            best.away = best.away.min(self.away);
+        } else {
+            *alternatives = Some(self);
+        }
+    }
+
+    // Apply simultaneous constraints before allowing a move. Staying
+    // costs nothing, every other position is one move from the cheapest.
+    fn constrain(&mut self, on_root: Option<bool>, occupied: bool) {
+        #[cfg(test)]
+        tests::count_route();
+        if occupied || on_root == Some(false) {
+            self.path = u64::MAX;
+        }
+        if on_root == Some(false) {
+            self.local = u64::MAX;
+        } else if on_root == Some(true) {
+            self.away = u64::MAX;
+        }
+        let moved = self.path.min(self.local).min(self.away).saturating_add(1);
+        self.path = self.path.min(moved);
+        self.local = self.local.min(moved);
+        self.away = self.away.min(moved);
+    }
+}
+
+struct Held {
+    file: FileLocationId,
+    moves: u64,
+    size: u64,
+}
+
 struct Lookup {
     live: Option<(VisitBound, u64)>,
-    held: Option<VisitBound>,
-    held_size: Option<u64>,
+    held: Option<Held>,
     // Upper bound for a fresh local lookup. Reaching this bound
     // leaves the validity of an earlier acquisition unchanged.
     acquire_before: Option<ScanSessionId>,
-    moved: bool,
+    destination: HeldPosition,
     local_end: bool,
-    displaced: bool,
-    // Cheapest surviving explanation for the inherited hold.
-    acquired: Option<u64>,
+    // Costs before lookup, before lookup with a readable gap since
+    // the last sighting, and after a viable acquisition respectively.
+    fresh: Route,
+    readable: Option<Route>,
+    acquired: Option<Route>,
 }
 
 impl Lookup {
@@ -710,9 +796,8 @@ impl Lookup {
             None => None,
         };
         let mut acquire_before = None;
-        let mut moved = false;
+        let mut destination = HeldPosition::Path;
         let mut local_end = false;
-        let mut held_size = None;
         let held = if let Some(file) = held {
             let root =
                 super::optional_u64_column(row, "held_root")?.ok_or_else(invalid_publication)?;
@@ -720,29 +805,38 @@ impl Lookup {
             ProviderRelativeLocator::parse_database("held location", &path)?;
             let here = root == last.storage_root_id.0;
             let retired = optional_timestamp_column(row, "held_retired")?.is_some();
-            moved = !here || path != string_column(row, "provider_relative_locator")?;
+            if !here {
+                destination = HeldPosition::Away;
+            } else if path != string_column(row, "provider_relative_locator")? {
+                destination = HeldPosition::OtherLocal;
+            }
             let end = super::optional_scan_session_id(row, "held_retirement")?;
             let epoch = checked_u64(row, "held_epoch")?;
-            if epoch < u64::from(retired) + u64::from(moved) || end.is_some() && !retired {
+            if epoch < u64::from(retired) + u64::from(destination != HeldPosition::Path)
+                || end.is_some() && !retired
+            {
                 return Err(invalid_publication());
             }
             // A foreign retirement can overlap a local scan. Only a
             // local end directly dates the last possible acquisition.
             acquire_before = end.filter(|_| here);
             local_end = here && (!retired || end.is_some());
-            held_size = Some(required_version_size(row, "held_size")?);
-            Some(VisitBound::new(file, epoch - u64::from(retired)))
+            Some(Held {
+                file,
+                moves: epoch - u64::from(retired),
+                size: required_version_size(row, "held_size")?,
+            })
         } else {
             None
         };
         Ok(Self {
             live,
             held,
-            held_size,
             acquire_before,
-            moved,
+            destination,
             local_end,
-            displaced: false,
+            fresh: Route::default(),
+            readable: None,
             acquired: None,
         })
     }
@@ -755,13 +849,11 @@ impl Lookup {
         occupant: Option<(FileLocationId, u64)>,
         first: Option<u64>,
     ) -> bool {
-        if self.displaced
-            || self.acquire_before.is_some_and(|end| end <= walk.id)
+        if self.acquire_before.is_some_and(|end| end <= walk.id)
             || self
                 .held
                 .as_ref()
-                .is_some_and(|held| held.moves < held.arrival + u64::from(self.moved))
-            || (first.is_some() && first == self.held_size)
+                .is_some_and(|held| first == Some(held.size))
         {
             return false;
         }
@@ -780,34 +872,95 @@ impl Lookup {
         live.occupant(*size)
     }
 
-    // An excluding start can charge both sides of a lookup. An
-    // already allocated file must enter for a new lookup. An earlier
-    // acquisition ending locally needs a departure and return instead,
-    // in addition to whatever it cost to reach that earlier lookup.
+    // An unread completion is still possible on both earlier routes.
+    // Only this new explanation requires the file to survive this walk.
+    fn mark_readable(&mut self, excluded: bool) {
+        let mut candidate = self.fresh;
+        if excluded {
+            candidate.constrain(None, true);
+        }
+        candidate.include(&mut self.readable);
+    }
+
+    fn acquire(&mut self, needs_gap: bool) {
+        let entry = if needs_gap {
+            let Some(route) = self.readable else { return };
+            route.path
+        } else {
+            self.fresh.path
+        };
+        let leave = entry.saturating_add(1);
+        let candidate = Route {
+            path: entry,
+            local: leave,
+            away: leave,
+        };
+        candidate.include(&mut self.acquired);
+    }
+
+    fn feasible(&self) -> bool {
+        self.acquired.as_ref().is_some_and(|route| {
+            self.held
+                .as_ref()
+                .is_none_or(|held| route.cost(self.destination) <= held.moves)
+        })
+    }
+
     fn start(
         &mut self,
         id: ScanSessionId,
         mark: Option<FileLocationId>,
         high: Option<FileLocationId>,
         last_exact: Option<ScanSessionId>,
+        occupant: Option<FileLocationId>,
     ) {
-        if let Some((live, _)) = &mut self.live {
-            live.observe(mark, high);
-        }
-        let Some(held) = &mut self.held else {
-            return;
+        let Some(held) = &self.held else { return };
+        let on_root = match mark.cmp(&Some(held.file)) {
+            std::cmp::Ordering::Less => Some(false),
+            std::cmp::Ordering::Equal => Some(true),
+            std::cmp::Ordering::Greater => None,
         };
-        held.observe(mark, high);
-        if Some(held.file) <= mark || self.acquire_before.is_some_and(|end| end < id) {
+        let other = occupant.filter(|&file| file != held.file);
+        if Some(held.file) <= high {
+            let occupied = other.is_some_and(|file| Some(file) <= high);
+            self.fresh.constrain(on_root, occupied);
+            if let Some(route) = &mut self.readable {
+                route.constrain(on_root, occupied);
+            }
+        }
+        // An attributed retirement follows its own start. An undated
+        // end can follow the last exact witness immediately.
+        if self.acquire_before.is_none_or(|end| id <= end)
+            && (self.local_end || Some(id) <= last_exact)
+            && let Some(route) = &mut self.acquired
+        {
+            let allocated = high.max(Some(held.file));
+            route.constrain(on_root, other.is_some_and(|file| Some(file) <= allocated));
+        }
+    }
+
+    fn competing_retirement(
+        &mut self,
+        id: ScanSessionId,
+        file: FileLocationId,
+        high: Option<FileLocationId>,
+        last_exact: Option<ScanSessionId>,
+    ) {
+        let Some(held) = &self.held else { return };
+        if file == held.file {
             return;
         }
-        // Even an undated retirement has to follow the last start
-        // that named this file. An earlier witness permits retirement
-        // before this exclusion without any return.
-        if (self.local_end || Some(id) < last_exact)
-            && self.acquired.is_some_and(|cost| held.moves < cost + 2)
+        if Some(held.file) <= high {
+            self.fresh.constrain(None, true);
+            if let Some(route) = &mut self.readable {
+                route.constrain(None, true);
+            }
+        }
+        if self.acquire_before.is_none_or(|end| id < end)
+            && (self.local_end || Some(id) < last_exact)
+            && let Some(route) = &mut self.acquired
         {
-            self.acquired = None;
+            route.constrain(None, true);
         }
     }
 }
@@ -841,10 +994,22 @@ impl<'a> Inheritance<'a> {
         }
     }
 
-    fn retire(&mut self, occupant: Option<(FileLocationId, u64)>) -> Result<(), VoomError> {
+    fn retire(
+        &mut self,
+        scan: ScanSessionId,
+        occupant: Option<(FileLocationId, u64)>,
+        tail: bool,
+        last_exact: Option<ScanSessionId>,
+    ) -> Result<(), VoomError> {
         let file = self.retirements.retire(self.high)?;
         if occupant.is_some_and(|(other, _)| other != file && Some(other) <= self.high) {
             return Err(invalid_publication());
+        }
+        let lookup = self.lookup.as_mut().ok_or_else(invalid_publication)?;
+        lookup.competing_retirement(scan, file, self.high, last_exact);
+        if lookup.held.is_none() && tail && self.gap != Gap::Definite {
+            // The lookup follows retirement in the same completion.
+            lookup.acquire(false);
         }
         self.gap = Gap::Definite;
         Ok(())
@@ -866,7 +1031,9 @@ impl<'a> Inheritance<'a> {
         let mut occupant = None;
         for (&id, start) in starts {
             self.high = self.high.max(start.mark);
-            lookup.start(id, start.mark, self.high, last_exact);
+            if let Some((live, _)) = &mut lookup.live {
+                live.observe(start.mark, self.high);
+            }
             self.retirements.observe(start.mark, self.high);
             let retiree = self.retirements.occupant()?;
             let witness = witnesses.and_then(|files| {
@@ -887,28 +1054,20 @@ impl<'a> Inheritance<'a> {
                 return Err(invalid_publication());
             }
             occupant = witness.or(live);
-            if let Some(&(current, _)) = witnesses.and_then(|files| files.get(&id)) {
+            let current = witnesses.and_then(|files| files.get(&id)).copied();
+            if let (Some((file, _)), Some((other, _))) = (occupant, current)
+                && file < other
+            {
                 // The exact ID also proves every smaller ID was allocated.
-                // Two fixed files cannot share this path at the start.
-                if occupant.is_some_and(|(file, _)| file < current) {
-                    return Err(invalid_publication());
-                }
-                if let Some(held) = &lookup.held
-                    && held.file < current
-                    && held.fixed(lookup.moved)
-                {
-                    // A prior acquisition can survive a departure or an
-                    // undated retirement. A new one would require a move
-                    // into this path before any move away from it.
-                    if !lookup.moved
-                        && lookup.local_end
-                        && lookup.acquire_before.is_none_or(|end| end >= id)
-                    {
-                        return Err(invalid_publication());
-                    }
-                    lookup.displaced = true;
-                }
+                return Err(invalid_publication());
             }
+            lookup.start(
+                id,
+                start.mark,
+                self.high,
+                last_exact,
+                current.or(occupant).map(|(file, _)| file),
+            );
             if let Some((file, _)) = occupant
                 && Some(file) > start.mark
                 && Some(file) <= self.high
@@ -924,6 +1083,7 @@ impl<'a> Inheritance<'a> {
         row: &sqlx::sqlite::SqliteRow,
         walk: &ScanSession,
         occupant: Option<(FileLocationId, u64)>,
+        missing: bool,
     ) -> Result<(), VoomError> {
         if walk.scope != ScanScope::Inventory || !super::has_start_bindings(walk) {
             return Err(invalid_publication());
@@ -972,14 +1132,20 @@ impl<'a> Inheritance<'a> {
             if !matches {
                 lookup.acquired = None;
             }
-            let fresh =
-                changed || indexed && (!matches || self.gap == Gap::Possible || unpublished);
-            if lookup.acquired.is_none()
-                && (fresh && lookup.fits(walk, occupant, None)
-                    || !changed && legacy && lookup.fits(walk, occupant, Some(sighting.size_bytes)))
-            {
-                lookup.acquired = Some(lookup.held.as_ref().map_or(0, |bound| bound.arrival));
+            // A missing entry can only have acquired its hold after
+            // the last sighting. Earlier sightings still date moves.
+            if !missing {
+                let independent = changed || indexed && (!matches || unpublished);
+                if independent && lookup.fits(walk, occupant, None)
+                    || !changed && legacy && lookup.fits(walk, occupant, Some(sighting.size_bytes))
+                {
+                    lookup.acquire(false);
+                } else if indexed && self.gap == Gap::Possible && lookup.fits(walk, occupant, None)
+                {
+                    lookup.acquire(true);
+                }
             }
+            lookup.readable = None;
         }
         self.proof &= matches;
         self.epoch = walk.root_epoch;
@@ -1301,6 +1467,54 @@ impl PublicationPage {
         Ok(session)
     }
 
+    // An unread full walk preserves discovery. To explain lost proof
+    // with a readable omission, a forced occupant must have survived.
+    async fn omission(
+        &mut self,
+        tx: &mut StoreTx<'_>,
+        walk: &ScanSession,
+        entry: InventoryEntryId,
+        state: &mut Inheritance<'_>,
+        occupant: Option<(FileLocationId, u64)>,
+        tail: bool,
+    ) -> Result<(), VoomError> {
+        if walk.status != voom_core::ScanSessionStatus::Succeeded || state.gap == Gap::Definite {
+            return Ok(());
+        }
+        let lookup = state.lookup.as_mut().ok_or_else(invalid_publication)?;
+        if walk.scope == ScanScope::Full {
+            if let Some((file, _)) = occupant
+                && Some(file) <= state.high
+                && !self.protected(tx, walk, entry, file).await?
+            {
+                return Ok(());
+            }
+            // A missing lookup must find the survivor immediately.
+            // A later relist may instead pay to enter after completion.
+            let excluded = if let Some(held) = &lookup.held
+                && Some(held.file) <= walk.location_high_watermark_id
+                && occupant.is_none_or(|(id, _)| id != held.file)
+            {
+                !self.protected(tx, walk, entry, held.file).await?
+            } else {
+                false
+            };
+            if tail && excluded {
+                return Ok(());
+            }
+            if !tail {
+                lookup.mark_readable(excluded);
+            }
+            state.gap = Gap::Possible;
+        } else {
+            state.gap = Gap::Definite;
+        }
+        if tail && lookup.fits(walk, occupant, None) {
+            lookup.acquire(false);
+        }
+        Ok(())
+    }
+
     fn local_walk(&self, row: &sqlx::sqlite::SqliteRow) -> Result<ScanSession, VoomError> {
         let id = ScanSessionId(checked_u64(row, "incoming_ordinal")?);
         self.checked
@@ -1341,6 +1555,7 @@ impl PublicationPage {
         use std::ops::Bound::{Excluded, Included};
         let path = string_column(row, "provider_relative_locator")?;
         let root = i64_from_u64(last.storage_root_id.0, "inventory root")?;
+        let missing = entry_state(row)?.0;
         let entry = InventoryEntryId(checked_u64(row, "incoming_ordinal")?);
         let prior_starts = self.checked.len();
         let (lower_bound, mut starts_after) = self
@@ -1400,22 +1615,19 @@ impl PublicationPage {
                     }
                     self.batch(tx, row, &walk).await?;
                     self.check_baseline(tx, last, row, lower_bound).await?;
-                    publication_value(state.sighting(row, &walk, occupant))?;
-                } else if retired {
+                    publication_value(state.sighting(row, &walk, occupant, missing))?;
+                } else if id <= last.id || missing {
                     self.coverage(tx, id).await?;
-                    self.sidecar_walk(tx, walk.storage_root_id, id).await?;
-                    if self.sidecars.contains(&(id, entry)) {
-                        return Err(invalid_publication());
-                    }
-                    state.retire(occupant)?;
-                } else if id <= last.id {
-                    self.coverage(tx, id).await?;
-                    if walk.status == voom_core::ScanSessionStatus::Succeeded {
-                        if walk.scope == ScanScope::Inventory {
-                            state.gap = Gap::Definite;
-                        } else if state.gap == Gap::None {
-                            state.gap = Gap::Possible;
+                    let tail = id > last.id;
+                    if retired {
+                        self.sidecar_walk(tx, walk.storage_root_id, id).await?;
+                        if self.sidecars.contains(&(id, entry)) {
+                            return Err(invalid_publication());
                         }
+                        state.retire(id, occupant, tail, last_exact)?;
+                    } else {
+                        self.omission(tx, &walk, entry, &mut state, occupant, tail)
+                            .await?;
                     }
                 }
             }
@@ -1430,12 +1642,23 @@ impl PublicationPage {
             last_exact,
             self.witnesses.get(&path),
         )?;
-        // Only a direct publisher can be the last sighting without
-        // another observation in the open interval after that publisher.
         if state.previous.is_none() && lower_bound != last.id {
             return Err(invalid_publication());
         }
         self.finish_inheritance(row, &state, prior_starts)
+    }
+
+    // A missing flag alone is a membership conflict. Without a withheld
+    // ID or a subsequent successful walk there is no omission lookup to
+    // contradict, even during verification.
+    fn has_later_completion(&self, last: ScanSessionId) -> bool {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.checked
+            .range((Excluded(last), Unbounded))
+            .any(|(_, walk)| {
+                matches!(walk.scope, ScanScope::Inventory | ScanScope::Full)
+                    && walk.status == voom_core::ScanSessionStatus::Succeeded
+            })
     }
 
     fn finish_inheritance(
@@ -1466,11 +1689,14 @@ impl PublicationPage {
             )?;
         }
         let (missing, verified) = entry_state(row)?;
+        let bare_missing = missing
+            && held_location(row, verified)?.is_none()
+            && !self.has_later_completion(ScanSessionId(checked_u64(row, "last_session_id")?));
         if !state.retirements.order.is_empty()
             || (verified.is_some() && !state.proof)
-            || (!missing
+            || (!bare_missing
                 && verified.is_none()
-                && state.lookup.as_ref().is_none_or(|l| l.acquired.is_none()))
+                && state.lookup.as_ref().is_none_or(|l| !l.feasible()))
         {
             return Err(invalid_publication());
         }
