@@ -7396,6 +7396,56 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_projection_missing_return_depends_on_the_last_exact_start() {
+        for (witness, moves, departed, valid) in [
+            (false, 0, false, true),
+            (true, 2, false, true),
+            (true, 1, true, true),
+            (true, 1, false, false),
+        ] {
+            let mut w = Walks::new().await;
+            w.legacy(film(1), false).await;
+            w.legacy(observation("b.mkv"), false).await;
+            let other = w.alias("other.mkv").await;
+            w.skip_film().await;
+            if witness {
+                // Even an interrupted walk proves the held file lived
+                // past the retirement of its replacement.
+                let id = w.start(ScanScope::Inventory).await;
+                w.interrupt(id).await;
+            }
+            w.retire(w.location).await;
+            sqlx::query(
+                "UPDATE file_locations SET epoch=epoch+?,provider_relative_locator=? WHERE id=?",
+            )
+            .bind(moves)
+            .bind(if departed { "away.mkv" } else { "film.mkv" })
+            .bind(w.location)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='film.mkv' WHERE id=?",
+            )
+            .bind(other)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            let id = voom_core::InventoryEntryId(1);
+            let selection = SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, id).await;
+            w.tx.commit().await.unwrap();
+            let listing = w.repo.inventory_page(w.root, None, 1).await;
+            if valid {
+                assert!(selection.unwrap().0.missing);
+                assert!(listing.unwrap()[0].missing);
+            } else {
+                assert!(matches!(selection, Err(VoomError::Database { .. })));
+                assert!(matches!(listing, Err(VoomError::Database { .. })));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_projection_requires_protection_for_a_surviving_held_location() {
         for renamed in [true, false] {
             let mut w = Walks::new().await;

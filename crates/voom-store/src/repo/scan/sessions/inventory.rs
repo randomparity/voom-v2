@@ -721,6 +721,21 @@ impl Lookup {
         Ok(live.fixed(false).then_some((live.file, *size)))
     }
 
+    // An attributed local retirement follows its own start. An undated
+    // retirement can precede a competing occupant unless a strictly
+    // later exact watermark proves that this file still lived.
+    fn survives_start(&self, id: ScanSessionId, last_exact: Option<ScanSessionId>) -> bool {
+        self.acquire_before.is_none_or(|end| id <= end) && (self.local_end || Some(id) < last_exact)
+    }
+
+    fn require_return(&mut self) {
+        if let (Some(held), Some(cost)) = (&self.held, self.acquired)
+            && held.moves < cost + 2
+        {
+            self.acquired = None;
+        }
+    }
+
     // An excluding start can charge both sides of a lookup. An
     // already allocated file must enter for a new lookup. An earlier
     // acquisition ending locally needs a departure and return instead,
@@ -739,16 +754,8 @@ impl Lookup {
             return;
         };
         held.observe(mark, high);
-        if Some(held.file) <= mark || self.acquire_before.is_some_and(|end| end < id) {
-            return;
-        }
-        // Even an undated retirement has to follow the last start
-        // that named this file. An earlier witness permits retirement
-        // before this exclusion without any return.
-        if (self.local_end || Some(id) < last_exact)
-            && self.acquired.is_some_and(|cost| held.moves < cost + 2)
-        {
-            self.acquired = None;
+        if Some(held.file) > mark && self.survives_start(id, last_exact) {
+            self.require_return();
         }
     }
 }
@@ -787,23 +794,23 @@ impl<'a> Inheritance<'a> {
         scan: ScanSessionId,
         occupant: Option<(FileLocationId, u64)>,
         tail: bool,
+        last_exact: Option<ScanSessionId>,
     ) -> Result<(), VoomError> {
         let file = self.retirement.take().ok_or_else(invalid_publication)?.file;
         if occupant.is_some_and(|(other, _)| other != file && Some(other) <= self.high) {
             return Err(invalid_publication());
         }
         let lookup = self.lookup.as_mut().ok_or_else(invalid_publication)?;
+        // A competing retirement requires a round trip only when the
+        // hold ends here and survives the completion itself.
+        if tail
+            && !lookup.moved
+            && lookup.acquire_before != Some(scan)
+            && lookup.survives_start(scan, last_exact)
+        {
+            lookup.require_return();
+        }
         if let Some(held) = &lookup.held {
-            // A missing hold that must end here after this retirement
-            // needs a round trip. A departure or an earlier end does not.
-            if tail
-                && !lookup.moved
-                && lookup.local_end
-                && lookup.acquire_before.is_none_or(|end| scan < end)
-                && lookup.acquired.is_some_and(|cost| held.moves < cost + 2)
-            {
-                lookup.acquired = None;
-            }
             // A prior hold may already have left. A later acquisition
             // needs room for an arrival as well as the final departure.
             if held.file != file && Some(held.file) <= self.high && held.fixed(lookup.moved) {
@@ -864,18 +871,17 @@ impl<'a> Inheritance<'a> {
                 }
                 if let Some(held) = &lookup.held
                     && held.file < current
-                    && held.fixed(lookup.moved)
                 {
-                    // A prior acquisition can survive a departure or an
-                    // undated retirement. A new one would require a move
-                    // into this path before any move away from it.
-                    if !lookup.moved
-                        && lookup.local_end
-                        && lookup.acquire_before.is_none_or(|end| end >= id)
-                    {
-                        return Err(invalid_publication());
+                    let returns = !lookup.moved && lookup.survives_start(id, last_exact);
+                    if held.fixed(lookup.moved) {
+                        if returns {
+                            return Err(invalid_publication());
+                        }
+                        lookup.displaced = true;
                     }
-                    lookup.displaced = true;
+                    if returns {
+                        lookup.require_return();
+                    }
                 }
             }
             if let Some((file, _)) = occupant
@@ -1425,7 +1431,7 @@ impl PublicationPage {
                         if self.sidecars.contains(&(id, entry)) {
                             return Err(invalid_publication());
                         }
-                        state.retire(id, occupant, tail)?;
+                        state.retire(id, occupant, tail, last_exact)?;
                         state.retirement = self
                             .next_retirement(tx, walk.storage_root_id, &path, id, state.high)
                             .await?;

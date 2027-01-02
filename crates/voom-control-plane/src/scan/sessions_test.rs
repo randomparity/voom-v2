@@ -7718,6 +7718,59 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_projection_later_exact_start_dates_the_return_of_a_missing_hold() {
+        for (retiring_walk, moves, valid) in [
+            (true, 2, true),
+            (false, 2, true),
+            (true, 1, false),
+            (false, 1, false),
+        ] {
+            let f = fixture().await;
+            let cp = &f.cp;
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            let held = seed_rooted_location(cp, f.root_id, "a.mkv").await;
+            publish_inventory(&f, &["b"], vec![]).await;
+            let other = seed_rooted_location(cp, f.root_id, "other.mkv").await;
+            if retiring_walk {
+                // Only the retirement places the other file. A higher
+                // watermark prevents the start from naming it directly.
+                seed_rooted_location(cp, f.root_id, "higher.mkv").await;
+                unread_full_walk(&f).await;
+            } else {
+                // The exact start alone places the stationary file.
+                publish_inventory(&f, &["b"], vec![]).await;
+                retire_without_scan(&f, other).await;
+            }
+            publish_inventory(&f, &["b"], vec![]).await;
+            let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            select_entry(&f, page[1].id).await;
+            // The later starts name the held file. Its undated end can
+            // no longer precede the competing occupant at A.
+            retire_without_scan(&f, held).await;
+            sqlx::query("UPDATE file_locations SET epoch=epoch+? WHERE id=?")
+                .bind(moves)
+                .bind(i64::try_from(held).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='a.mkv' WHERE id=?")
+                .bind(i64::try_from(other).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            if valid {
+                assert!(cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].missing);
+                assert!(matches!(
+                    cp.request_inventory_verification(page[0].id, 30).await,
+                    Err(voom_core::VoomError::Conflict(_))
+                ));
+            } else {
+                reject_bad_proof(&f).await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_projection_missing_hold_needs_a_return_after_another_retirement() {
         for history in ["departure", "undated", "return", "one move"] {
             let f = fixture().await;
