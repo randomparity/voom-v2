@@ -2,11 +2,13 @@
 
 ## Scope
 
-For #1473 extend the shared store projection in
+For #1473 check the original inventory address in the shared projection of
 [ADR 0193](../../adr/0193-inventory-drains.md). Listing and waiting
 selection already check publication and inheritance inside one snapshot.
 Keep the validation there. Replaying the completion writer would need
 historical filesystem state and would risk changing full scans.
+#1475 owns separate retirement checks at a held file’s final address,
+including carried holds, unlisted destinations and successor bounds.
 
 ## Global Constraints
 
@@ -49,27 +51,30 @@ no held file and no later completed lookup.
 ## Retirement evidence (C2)
 
 Seek the next retirement at the address, including the current walk.
+Cover the intervals between local walks. A retirement after the
+publisher or after another retirement can name a scan on a different
+root even when the next local walk contains no retirement.
 An immobile retiree occupied the path from allocation through that
 walk's start. Reconcile exact starts, other fixed occupants and previous
 retirements across pages. A later immobile successor already allocated
 at the preceding retirement cannot also have occupied the address.
 Keep later arrivals and moved successors possible.
 
-Check the actual root and locator of a held file even after a rename or
-transfer, including destinations with no inventory row. Require a unique
-retiree there for the attributed successful full scan, matching time,
-count and watermark, with no observation or named sidecar protection.
-Even a moved retiree cannot share its destination at retirement with an
-immobile live or later retired file already allocated at that start.
-Keep foreign starts separate from the local ordering. Do not infer a
-retirement scan from an undated legacy end.
+Use the local walk’s validated root, time, count and watermark.
+An attributed retirement needs a unique rooted file at the original
+path. Reject an observation there by the retiring publisher or any
+later retiring walk. Check named protection using the inventory entry.
+A different retiree can prevent a fresh hold if the only move must
+follow acquisition. An already acquired missing hold that must still
+end here needs a departure and return around a competing retirement.
+A file that left or retired earlier may keep its original acquisition.
 
 ## Success (C3)
 
 Exercise C1 and C2 through listing and waiting selection. Contradictions
 return database errors before classification with unchanged request and
 event counts on a busy root. Share scan and protection reads per page,
-seek retirements by address and measure the work in tests. Exercise the
+seek retirements at the original path and measure the work in tests. Exercise the
 generated membership fixture and document operator diagnostics.
 
 ## Failure model

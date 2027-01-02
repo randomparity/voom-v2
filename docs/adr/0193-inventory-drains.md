@@ -50,8 +50,8 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > matching relist only if the file it requires could survive. A later
 > rename can use up the only move. An unread path preserves the entry.
 > For a missing entry, check the first feasible lookup after retirement.
-> Check attributed retirements at the actual address, even without an
-> inventory entry there. An impossible history stops listing and selection
+> Check retirements at the original inventory address. #1475 covers
+> held files at their final address. Impossible history stops both readers
 > before a waiting request or event can be written.
 >
 > **Treat each full omission as optional without checking survival.**
