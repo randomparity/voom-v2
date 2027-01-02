@@ -541,8 +541,18 @@ A contradiction in that entry's lookup or movement history returns a
 database error. These checks cannot establish whether one location could
 have served several entries at the same completion. Preserve the scan
 and location history along with the affected entries when investigating.
-Checks for missing acquisitions, unread paths, survivor protection and
-retirement history follow in #1473.
+For a retirement at the original path, preserve the full walk, its
+completion time and count, its observations and the earlier start
+watermarks. A walk cannot retire its observed primary or named
+sidecar. Preserve sidecar evidence for the entire walk. One missing
+locator can prevent retirement even at unrelated paths.
+Two files cannot retire at one address in the same walk.
+Even across scans, an exact start may show the next retiree already
+occupied that address before the previous retirement. A later arrival
+or a spare rename can still explain a replacement. Contradictory
+retirements stop both listing and selection with a database error.
+Checks for omissions, survivor protection and missing holds follow in
+#1476 and checks at the held file’s final address in #1475.
 Coverage and filters follow in #1464, scheduling in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug

@@ -6522,6 +6522,10 @@ mod batch_publication {
     }
 
     async fn unread_full_walk(f: &Fixture) -> ScanSessionId {
+        full_walk_except(f, "a.mkv").await
+    }
+
+    async fn full_walk_except(f: &Fixture, path: &str) -> ScanSessionId {
         let id = request(f).await.id;
         f.cp.start_scan_session(start_input(f, id, &format!("start-{id}")))
             .await
@@ -6529,7 +6533,7 @@ mod batch_publication {
         let mut input = complete_input(f, id, &format!("unread-{id}"), None, 0);
         input
             .unread
-            .push(ProviderRelativeLocator::new("a.mkv".into()).unwrap());
+            .push(ProviderRelativeLocator::new(path.into()).unwrap());
         f.cp.complete_scan_session(input).await.unwrap();
         id
     }
@@ -6708,6 +6712,352 @@ mod batch_publication {
         f.cp.request_inventory_verification(id, 30).await.unwrap();
         let (_, status, attempts) = request_state(&f, id).await;
         assert_eq!((status.as_str(), attempts), ("waiting", 0));
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_retirement_needs_one_file_per_address() {
+        let f = fixture().await;
+        for path in ["a.mkv", "c.mkv", "higher.mkv"] {
+            seed_rooted_location(&f.cp, f.root_id, path).await;
+        }
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        let scan = full_walk_except(&f, "higher.mkv").await;
+        relist_and_select_b(&f).await;
+        // The total, timestamps and higher start remain correct. Only
+        // the number of retired files at this address changes.
+        let changed = sqlx::query(
+            "UPDATE file_locations SET provider_relative_locator='a.mkv'
+             WHERE provider_relative_locator='c.mkv' AND retired_by_scan_session_id=?",
+        )
+        .bind(i64::try_from(scan.0).unwrap())
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_gap_retirement_cannot_share_a_survivors_address() {
+        let f = fixture().await;
+        verify_then_omit(&f, "retirement").await;
+        let occupant = seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
+        relist_and_select_b(&f).await;
+        // Even with a matching hold, the replacement cannot have occupied
+        // this same address before the other location's retirement.
+        sqlx::query("UPDATE scan_sessions SET location_high_watermark_id=? WHERE scope='full'")
+            .bind(i64::try_from(occupant).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_publisher_cannot_retire_its_observed_path() {
+        let f = fixture().await;
+        let retired = seed_rooted_location(&f.cp, f.root_id, "old.mkv").await;
+        seed_rooted_location(&f.cp, f.root_id, "higher.mkv").await;
+        assert_eq!(
+            whole_scan(&f, vec![seen("a.mkv", 'a', Some("film"))]).await,
+            2
+        );
+        relist_and_select_b(&f).await;
+        // The changed group can explain losing proof. It cannot explain
+        // the publisher retiring an observed path below its watermark.
+        sqlx::query("UPDATE file_locations SET provider_relative_locator='a.mkv' WHERE id=?")
+            .bind(i64::try_from(retired).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_successive_retirements_require_disjoint_occupancy() {
+        for history in ["arrival", "rename", "overlap"] {
+            let f = fixture().await;
+            seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
+            publish_inventory(&f, &["a"], vec![]).await;
+            // Put the first retirement at the end of a 32-walk page.
+            for _ in 0..30 {
+                unread_full_walk(&f).await;
+            }
+            if history == "rename" {
+                seed_rooted_location(&f.cp, f.root_id, "other.mkv").await;
+            }
+            let first = full_walk_except(&f, "other.mkv").await;
+            if history == "rename" {
+                // Already allocated, but free to move into the vacated address.
+                sqlx::query(
+                    "UPDATE file_locations SET provider_relative_locator='a.mkv',epoch=epoch+1
+                     WHERE provider_relative_locator='other.mkv'",
+                )
+                .execute(f.cp.pool_for_test())
+                .await
+                .unwrap();
+            } else {
+                seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
+            }
+            full_walk_except(&f, "other.mkv").await;
+            let retired: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM file_locations WHERE provider_relative_locator='a.mkv'
+                 AND retired_by_scan_session_id IS NOT NULL",
+            )
+            .fetch_one(f.cp.pool_for_test())
+            .await
+            .unwrap();
+            assert_eq!(retired, 2);
+            relist_and_select_b(&f).await;
+            if history == "overlap" {
+                // Only the first start changes. Both occupants are now
+                // immobile and already allocated at that retirement.
+                sqlx::query(
+                    "UPDATE scan_sessions SET location_high_watermark_id=(
+                       SELECT max(id) FROM file_locations) WHERE id=?",
+                )
+                .bind(i64::try_from(first.0).unwrap())
+                .execute(f.cp.pool_for_test())
+                .await
+                .unwrap();
+            }
+            check_a_alone(&f, None, history != "overlap").await;
+        }
+    }
+
+    async fn retirement_with_other_sidecar() -> Fixture {
+        let f = fixture().await;
+        publish_inventory(&f, &["a"], vec![keyed_group()]).await;
+        verify_keyed_group(&f).await;
+        whole_scan(
+            &f,
+            vec![with_sidecar(
+                seen("other.mkv", 'b', Some("movie")),
+                "other.srt",
+                '5',
+            )],
+        )
+        .await;
+        relist_and_select_b(&f).await;
+        f
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_checks_sidecars_before_matching_retirements() {
+        for (change, valid) in [
+            ("evidence_json", true),
+            ("json_remove(evidence_json,'$.sidecars')", true),
+            ("json_set(evidence_json,'$.sidecars',json('[]'))", true),
+            (
+                "json_set(evidence_json,'$.sidecars[0]',json_array('a.mkv','trailer',lower(hex(zeroblob(32))),1))",
+                false,
+            ),
+            ("json_set(evidence_json,'$.sidecars',json('{}'))", false),
+            ("json_set(evidence_json,'$.sidecars',NULL)", false),
+            ("json_array(evidence_json)", false),
+            ("json_set(evidence_json,'$.sidecars[0]',NULL)", false),
+            (
+                "json_remove(evidence_json,'$.sidecars[0].provider_relative_locator')",
+                false,
+            ),
+            (
+                "json_set(evidence_json,'$.sidecars[0].provider_relative_locator',NULL)",
+                false,
+            ),
+            (
+                "json_set(evidence_json,'$.sidecars[0].provider_relative_locator',42)",
+                false,
+            ),
+        ] {
+            let f = retirement_with_other_sidecar().await;
+            // The only sidecar belongs to a different observation, outside
+            // A's page. SQL NULL there prevents every retirement in the walk.
+            let changed = sqlx::query(&format!(
+                "UPDATE scan_observations SET evidence_json={change}
+                 WHERE provider_relative_locator='other.mkv'"
+            ))
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            check_a_alone(&f, None, valid).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_gap_retirement_cannot_name_the_retiree_as_a_sidecar() {
+        let f = retirement_with_other_sidecar().await;
+        let named = sqlx::query(
+            "UPDATE scan_observations SET evidence_json=json_set(
+                evidence_json,'$.sidecars[0].provider_relative_locator','a.mkv')
+             WHERE provider_relative_locator='other.mkv'",
+        )
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        assert_eq!(named.rows_affected(), 1);
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_retirement_checks_an_arrival_before_the_previous_page_ended() {
+        let (f, file, _) = before_required_arrival("c.mkv").await;
+        for _ in 0..28 {
+            unread_full_walk(&f).await;
+        }
+        move_between_roots(&f, file, f.root_id).await;
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
+        full_walk_except(&f, "c.mkv").await;
+        // At the end of the first page A became vacant. C still
+        // needs a rename after the earlier exact start on this root.
+        sqlx::query(
+            "UPDATE file_locations SET provider_relative_locator='a.mkv',epoch=epoch+1 WHERE id=?",
+        )
+        .bind(i64::try_from(file).unwrap())
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        full_walk_except(&f, "other.mkv").await;
+        relist_and_select_b(&f).await;
+        f.cp.inventory_page(f.root_id, None, 1).await.unwrap();
+        sqlx::query("UPDATE file_locations SET epoch=epoch-1 WHERE id=?")
+            .bind(i64::try_from(file).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_next_retiree_must_belong_to_a_local_walk() {
+        for after in ["inventory", "retirement", "publisher"] {
+            let mut f = fixture().await;
+            let original = f.root_id;
+            let other = create_root(&f.cp, f.node_id, "other").await;
+            let file = seed_rooted_location(&f.cp, other, "a.mkv").await;
+            seed_rooted_location(&f.cp, other, "higher.mkv").await;
+            if after == "retirement" {
+                seed_rooted_location(&f.cp, original, "a.mkv").await;
+            }
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            if after == "publisher" {
+                whole_scan(&f, vec![seen("a.mkv", 'a', None)]).await;
+            } else if after == "retirement" {
+                assert_eq!(whole_scan(&f, vec![seen("other.mkv", 'b', None)]).await, 1);
+            }
+            f.root_id = other;
+            full_walk_except(&f, "higher.mkv").await;
+            f.root_id = original;
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            let page = f.cp.inventory_page(original, None, 2).await.unwrap();
+            select_entry(&f, page[1].id).await;
+            // No hold points to this file. A publisher or retirement
+            // immediately before the foreign scan cannot hide it.
+            let changed = sqlx::query(
+                "UPDATE file_locations SET storage_root_id=?
+                 WHERE id=? AND retired_by_scan_session_id IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM inventory_entries WHERE withheld_location_id=?)",
+            )
+            .bind(i64::try_from(original.0).unwrap())
+            .bind(i64::try_from(file).unwrap())
+            .bind(i64::try_from(file).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            reject_bad_proof(&f).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_requires_a_possible_retirement_before_queueing() {
+        for damage in [
+            "UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE scope='full'",
+            "UPDATE scan_sessions SET retired_location_count=0 WHERE scope='full'",
+            "UPDATE file_locations SET retired_at='2001-01-01T00:00:00Z' WHERE retired_by_scan_session_id IS NOT NULL",
+            "UPDATE file_locations SET epoch=0 WHERE retired_by_scan_session_id IS NOT NULL",
+        ] {
+            let f = relisted_after_retirement().await;
+            let changed = sqlx::query(damage)
+                .execute(f.cp.pool_for_test())
+                .await
+                .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            reject_bad_proof(&f).await;
+        }
+        // A real retirement explains the lost proof after a matching relist.
+        let f = relisted_after_retirement().await;
+        let id = f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].id;
+        f.cp.request_inventory_verification(id, 30).await.unwrap();
+        let (_, status, attempts) = request_state(&f, id).await;
+        assert_eq!((status.as_str(), attempts), ("waiting", 0));
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_distinguishes_retirement_from_a_full_unread_gap() {
+        let f = fixture().await;
+        whole_scan(&f, vec![seen("a.mkv", 'a', Some("movie"))]).await;
+        unread_full_walk(&f).await;
+        assert!(
+            f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0]
+                .verified_at
+                .is_some()
+        );
+        assert_eq!(
+            whole_scan(&f, vec![seen("b.mkv", 'b', Some("other"))]).await,
+            1
+        );
+        assert!(f.cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].missing);
+        sqlx::query(
+            "UPDATE inventory_entries SET missing=0,
+            verified_at=(SELECT accepted_at FROM scan_observation_batches WHERE scan_session_id=1),
+            verified_session_id=1 WHERE provider_relative_locator='a.mkv'",
+        )
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_gap_retiree_at_start() {
+        let f = fixture().await;
+        let cp = &f.cp;
+        let a = seed_rooted_location(cp, f.root_id, "a.mkv").await;
+        seed_rooted_location(cp, f.root_id, "higher.mkv").await;
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        // The higher ID dates A, but is no longer the live maximum.
+        sqlx::query("UPDATE file_locations SET retired_at=observed_at, epoch=1 WHERE provider_relative_locator='higher.mkv'")
+            .execute(cp.pool_for_test()).await.unwrap();
+        let b = cp.inventory_page(f.root_id, None, 2).await.unwrap()[1].id;
+        let (start, lease) = select_entry(&f, b).await;
+        cp.fail_scan_session(fail_input(&f, start, "before-retirement"))
+            .await
+            .unwrap();
+        cp.release_lease(lease.id, json!({}), cp.clock().now())
+            .await
+            .unwrap();
+        assert_eq!(whole_scan(&f, vec![seen("other.mkv", 'c', None)]).await, 1);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM scan_sessions WHERE location_high_watermark_id=?",
+        )
+        .bind(i64::try_from(a).unwrap())
+        .fetch_one(cp.pool_for_test())
+        .await
+        .unwrap();
+        assert_eq!(count, 2);
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        cp.inventory_page(f.root_id, None, 3).await.unwrap();
+        select_entry(&f, b).await;
+        // Only A's later retirement proves that the intervening start
+        // was not empty. The higher watermark has no dated retirement.
+        sqlx::query("UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE id=?")
+            .bind(i64::try_from(start.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
     }
 
     async fn relisted_after_retirement() -> Fixture {

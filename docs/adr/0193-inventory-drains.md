@@ -46,6 +46,20 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > `sessions/membership.rs` and the earlier-lookup regression
 > `inventory_projection_verification_excludes_an_earlier_acquisition`.
 
+> Amendment for #1473. Check retired files at the original address
+> from the publisher or first discovery through the latest local scan.
+> A retirement must match its full walk and exclude observed primaries
+> and named sidecars. Check sidecar structure before matching paths.
+> A missing locator blocks all retirement through SQL NULL in
+> `COMPLETION_CANDIDATES_SQL`. Date each retiree’s visits at earlier
+> starts. Two files cannot occupy one path at the same time. Share
+> these checks between listing and selection. #1476 covers omissions,
+> surviving files and missing holds. #1475 covers held destinations.
+>
+> **Start checking each file after the previous retirement.**
+> verified: this drops an earlier arrival that used the last move.
+> See `inventory_projection_retirement_checks_an_arrival_before_the_previous_page_ended`.
+
 ## Context
 
 Operators can select a movie while another request occupies the root.

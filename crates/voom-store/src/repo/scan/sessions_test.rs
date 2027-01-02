@@ -7357,6 +7357,169 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_projection_seeks_the_next_retirement_at_the_original_address() {
+        let mut w = Walks::new().await;
+        let sql = super::super::inventory::NEXT_RETIREMENT;
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .bind(i64::try_from(w.root.0).unwrap())
+                .bind("film.mkv")
+                .bind(2_i64)
+                .fetch_all(w.tx.raw_conn())
+                .await
+                .unwrap();
+        assert!(
+            plan.iter().any(|(_, _, _, step)| step.contains("inventory_retirements")
+                && step.contains("storage_root_id=? AND provider_relative_locator=? AND retired_by_scan_session_id>?")),
+            "{plan:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_unmatched_sidecar_can_prevent_retirement() {
+        let mut w = Walks::new().await;
+        w.legacy(film(1), false).await;
+        let full = w.start(ScanScope::Full).await;
+        w.record(
+            full,
+            vec![with_sidecars("other.mkv", &["other.srt".to_owned()])],
+            false,
+        )
+        .await
+        .unwrap();
+        w.finish(full).await;
+        w.legacy(film(1), false).await;
+        let id = voom_core::InventoryEntryId(1);
+        SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, id)
+            .await
+            .unwrap();
+        // Dropping the only locator still prevents retiring film.mkv,
+        // even though the sidecar has no inventory entry of its own.
+        let changed = sqlx::query(
+            "UPDATE scan_observations SET evidence_json=json_remove(
+              evidence_json,'$.sidecars[0].provider_relative_locator')
+             WHERE provider_relative_locator='other.mkv'",
+        )
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        let selection = SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, id).await;
+        w.tx.commit().await.unwrap();
+        let listing = w.repo.inventory_page(w.root, None, 1).await;
+        assert!(matches!(selection, Err(VoomError::Database { .. })));
+        assert!(matches!(listing, Err(VoomError::Database { .. })));
+    }
+
+    async fn retiring_walk_steps(unrelated: usize) -> [usize; 2] {
+        let mut w = Walks::new().await;
+        for movie in movies() {
+            w.alias(movie.provider_relative_locator.as_str()).await;
+        }
+        let first = w.start(ScanScope::Inventory).await;
+        w.record(first, movies(), false).await.unwrap();
+        w.finish(first).await;
+        let mut files: Vec<_> = (0..unrelated)
+            .map(|i| with_sidecars(&format!("other-{i}.mkv"), &[format!("other-{i}.srt")]))
+            .collect();
+        // One match at the end requires checking the whole walk.
+        // None of the 24 retiring movies are protected.
+        files.push(with_sidecars("last.mkv", &["extra.srt".to_owned()]));
+        let full = w.start(ScanScope::Full).await;
+        w.record(full, files, false).await.unwrap();
+        w.finish(full).await;
+        let current = w.start(ScanScope::Inventory).await;
+        let mut entries = movies();
+        entries.push(observation("extra.srt"));
+        w.record(current, entries, false).await.unwrap();
+        w.finish(current).await;
+        SIDECAR_PAGES.set((0, 0));
+        let costs = listing_costs(&mut w).await;
+        assert_eq!(SIDECAR_PAGES.get(), (2, 1), "one payload per listing");
+        costs
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_shares_retiring_walk_checks_across_movies() {
+        let [one, page] = retiring_walk_steps(1).await;
+        let [wide, shared] = retiring_walk_steps(999).await;
+        assert!(
+            wide > one && shared > page && shared - page <= 2 * (wide - one) + 2,
+            "thousands of steps: {one} -> {wide}, {page} -> {shared}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_shares_the_retiring_walks_sidecar_page() {
+        let mut w = Walks::new().await;
+        w.alias("second.mkv").await;
+        for path in ["film.mkv", "second.mkv"] {
+            let mut item = full(1);
+            item.provider_relative_locator = observation(path).provider_relative_locator;
+            let id = w
+                .start(ScanScope::Verify(item.provider_relative_locator.clone()))
+                .await;
+            w.record(id, vec![item], true).await.unwrap();
+            w.finish(id).await;
+        }
+        let gap = w.start(ScanScope::Full).await;
+        w.record(
+            gap,
+            vec![with_sidecars("other.mkv", &["extra.srt".to_owned()])],
+            false,
+        )
+        .await
+        .unwrap();
+        w.finish(gap).await;
+        let current = w.start(ScanScope::Inventory).await;
+        w.record(
+            current,
+            vec![film(1), observation("second.mkv"), observation("extra.srt")],
+            false,
+        )
+        .await
+        .unwrap();
+        w.finish(current).await;
+        w.tx.commit().await.unwrap();
+        SIDECAR_PAGES.set((0, 0));
+        let page = w.repo.inventory_page(w.root, None, 2).await.unwrap();
+        assert_eq!(page.len(), 2);
+        assert!(page.iter().all(|e| !e.missing && e.verified_at.is_none()));
+        assert_eq!(
+            SIDECAR_PAGES.get(),
+            (1, 1),
+            "check the walk once per listing page"
+        );
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_retirement_after_the_last_direct_sighting() {
+        let mut w = Walks::new().await;
+        w.selected().await;
+        w.omit(ScanScope::Full).await;
+        let id = voom_core::InventoryEntryId(1);
+        let (entry, _) = SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, id)
+            .await
+            .unwrap();
+        assert!(entry.missing);
+        // A missing entry with no inherited sighting still needs a
+        // valid retirement at its original address.
+        let changed = sqlx::query(
+            "UPDATE file_locations SET retired_at='2001-01-01T00:00:00Z'
+             WHERE retired_by_scan_session_id IS NOT NULL",
+        )
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        let selection = SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, id).await;
+        w.tx.commit().await.unwrap();
+        let listing = w.repo.inventory_page(w.root, None, 1).await;
+        assert!(matches!(selection, Err(VoomError::Database { .. })));
+        assert!(matches!(listing, Err(VoomError::Database { .. })));
+    }
+
+    #[tokio::test]
     async fn inventory_projection_first_legacy_listing_can_follow_a_retirement() {
         let mut w = Walks::new().await;
         let source = w.start(ScanScope::Full).await;
