@@ -564,7 +564,14 @@ omission could explain the new lookup. The file may have needed a move
 into the path after that walk. A subsequent departure and return would
 then need two more moves. Keep intervening starts, competing retirements
 and evidence of independent changes to the file or its group.
-Checks at the held file’s final address follow in #1475.
+A full sighting can carry a hold after the original file moved.
+For a retirement, preserve the final root and path, even without an
+inventory entry there. Keep the retiring walk’s observations, named
+sidecars, completion time, count and start watermark. Include earlier
+starts on that root, even interrupted scans and verifications. A
+higher earlier watermark can show that an unmoved replacement already
+occupied the destination. Preserve movement history and later retirements
+there. A replacement that moved in afterward can be valid.
 Coverage and filters follow in #1464, scheduling in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug
