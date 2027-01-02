@@ -46,22 +46,17 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > `sessions/membership.rs` and the earlier-lookup regression
 > `inventory_projection_verification_excludes_an_earlier_acquisition`.
 
-> Amendment for #1473. A readable full omission can explain a
-> matching relist only if the file it requires could survive. A later
-> rename can use up the only move. An unread path preserves the entry.
-> For a missing entry, check the first feasible lookup after retirement.
-> Apply the same arrival cost to live, held and retiring files at
-> the original address. A later retirement cannot erase an exact
-> arrival that spent the last move before the first omission.
-> After acquisition, count moves on one possible route. An exact
-> return to the root can leave no moves for a later rename.
-> #1475 covers held files at their final address. Impossible history
-> stops both readers before a waiting request or event can be written.
+> Amendment for #1473. Check retired files at the original address
+> from the publisher or first discovery through the latest local scan.
+> A retirement must match its full walk and exclude observed primaries
+> and named sidecars. Date each retiree’s required visits at earlier
+> starts. Two files cannot occupy one path at the same time. Share
+> these checks between listing and selection. #1476 covers omissions,
+> surviving files and missing holds. #1475 covers held destinations.
 >
-> **Treat each full omission as optional without checking survival.**
-> verified: the [#1471 example](https://github.com/randomparity/voom-v2/issues/1471#issuecomment-8290863975)
-> requires both a surviving unprotected file and a readable omission.
-> The completion writer retires the file before the missing lookup.
+> **Start checking each file after the previous retirement.**
+> verified: this drops an earlier arrival that used the last move.
+> See `inventory_projection_retirement_checks_an_arrival_before_the_previous_page_ended`.
 
 ## Context
 
