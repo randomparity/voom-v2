@@ -7641,6 +7641,59 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_projection_full_batch_carries_a_retired_hold() {
+        for destination in ["renamed", "transferred", "concurrent"] {
+            for damaged in [false, true] {
+                let mut f = fixture().await;
+                let original = f.root_id;
+                let file = seed_rooted_location(&f.cp, original, "a.mkv").await;
+                seed_rooted_location(&f.cp, original, "higher.mkv").await;
+                publish_inventory(&f, &["a"], vec![]).await;
+                publish_inventory(&f, &["a"], vec![inventory_group("a")]).await;
+                if destination == "concurrent" {
+                    find(&f, vec![seen("a.mkv", 'a', None)]).await;
+                }
+                if destination == "renamed" {
+                    sqlx::query(
+                        "UPDATE file_locations SET provider_relative_locator='away.mkv',
+                                  epoch=epoch+1 WHERE id=?",
+                    )
+                    .bind(i64::try_from(file).unwrap())
+                    .execute(f.cp.pool_for_test())
+                    .await
+                    .unwrap();
+                    unread_full_walk(&f).await;
+                } else {
+                    let other = create_root(&f.cp, f.node_id, "destination").await;
+                    move_between_roots(&f, file, other).await;
+                    seed_rooted_location(&f.cp, other, "mark.mkv").await;
+                    f.root_id = other;
+                    full_walk_except(&f, "mark.mkv").await;
+                    f.root_id = original;
+                }
+                // A presence-only batch preserves the existing hold even
+                // when the original file retired before this walk began.
+                if destination != "concurrent" {
+                    find(&f, vec![seen("a.mkv", 'a', None)]).await;
+                }
+                if damaged {
+                    let changed = sqlx::query(
+                        "UPDATE file_locations SET retired_at='2001-01-01T00:00:00Z'
+                         WHERE retired_by_scan_session_id IS NOT NULL AND id=(
+                            SELECT withheld_location_id FROM inventory_entries
+                            WHERE provider_relative_locator='a.mkv')",
+                    )
+                    .execute(f.cp.pool_for_test())
+                    .await
+                    .unwrap();
+                    assert_eq!(changed.rows_affected(), 1);
+                }
+                check_a_alone(&f, None, !damaged).await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_projection_held_retirement_belongs_to_the_destination() {
         let f = retired_on_another_root(true).await;
         let id = f.cp.inventory_page(f.root_id, None, 2).await.unwrap()[0].id;

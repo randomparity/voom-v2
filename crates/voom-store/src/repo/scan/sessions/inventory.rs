@@ -355,7 +355,7 @@ async fn validate_publication(
     }
     // Missing entries repeat the lookup after the final sighting,
     // including when a direct publisher was the last to see the file.
-    let lookup = if !missing && direct == Some(last.id) {
+    let lookup = if held.is_none() && !missing && direct == Some(last.id) {
         None
     } else {
         Some(publication_value(Lookup::read(row, last, held))?)
@@ -1119,6 +1119,9 @@ impl PublicationPage {
             .await
             .map_err(ledger_error)?
         {
+            if walk.storage_root_id != last.storage_root_id {
+                return Err(invalid_publication());
+            }
             if walk.id != last.id {
                 super::requests::check_evidence_binding(tx, &walk).await?;
             }
@@ -1409,14 +1412,19 @@ impl PublicationPage {
         &mut self,
         tx: &mut StoreTx<'_>,
         row: &sqlx::sqlite::SqliteRow,
+        last: &ScanSession,
+        end: ScanSessionId,
     ) -> Result<(), VoomError> {
-        if let Some(end) = super::optional_scan_session_id(row, "held_retirement")? {
-            let root = StorageRootId(checked_u64(row, "held_root")?);
-            let path = string_column(row, "held_locator")?;
-            let held = FileLocationId(checked_u64(row, "withheld_location_id")?);
-            if self.check_retirement(tx, root, &path, end, true).await? != held {
-                return Err(invalid_publication());
-            }
+        let root = StorageRootId(checked_u64(row, "held_root")?);
+        let path = string_column(row, "held_locator")?;
+        let held = FileLocationId(checked_u64(row, "withheld_location_id")?);
+        let endpoint = self.latest_session(tx, last).await?;
+        // A carried hold can predate the entire inheritance window.
+        if root == endpoint.storage_root_id {
+            self.walks(tx, &endpoint, &[end]).await?;
+        }
+        if self.check_retirement(tx, root, &path, end, true).await? != held {
+            return Err(invalid_publication());
         }
         Ok(())
     }
@@ -1472,7 +1480,6 @@ impl PublicationPage {
         let endpoint = self.latest_session(tx, last).await?;
         let latest = i64_from_u64(endpoint.id.0, "latest session")?;
         self.starts(tx, &endpoint, starts_after).await?;
-        self.held_retirement(tx, row).await?;
         let last_exact = lookup
             .as_ref()
             .and_then(|l| l.held.as_ref())
@@ -1978,6 +1985,11 @@ async fn entry(
         page,
     ))
     .await?;
+    // An unpublished full batch carries an existing hold without a
+    // fresh acquisition. Its retirement still needs independent proof.
+    if let Some(end) = session_id("held_retirement")? {
+        Box::pin(page.held_retirement(tx, row, &last, end)).await?;
+    }
     let stale = last.root_epoch != publication_value(checked_u64(row, "current_epoch"))?;
     let revision = session_id("membership_session_id")?;
     let latest = session_id("latest_inventory")?;
