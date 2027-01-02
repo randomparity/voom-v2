@@ -33,6 +33,24 @@ Current bundle roles alone cannot establish protection through another
 primary at an earlier completion. Share the scan and sidecar reads
 across entries on a page.
 
+### Sidecar evidence
+
+A SQL NULL in the writer’s list of excluded sidecars prevents every
+retirement. Filtering to matching inventory paths first loses that fact.
+For each retiring walk check evidence structure before selecting matches.
+An observation may lack evidence. Evidence must be an object and may
+omit the sidecar list. A present list must be an array whose members
+are objects with named text locators. Reject positional, absent or
+null locators even on observations with no matching inventory entry.
+
+Use one scan of that walk’s observations per listing page or selection.
+Only the scalar validity result crosses the database boundary for this
+check. Keep the existing paged match query and typed checks on matching
+payloads. An unrelated valid sidecar still allows retirement. Leave
+completion candidates and the completion caller of the shared lookup
+unchanged. Measure how work grows with unrelated observations for one
+entry and a shared page, including the cost of a later match.
+
 ## Occupancy (C2)
 
 Reserve one epoch increment for retirement. An immobile file occupies

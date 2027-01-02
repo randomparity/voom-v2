@@ -49,7 +49,9 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > Amendment for #1473. Check retired files at the original address
 > from the publisher or first discovery through the latest local scan.
 > A retirement must match its full walk and exclude observed primaries
-> and named sidecars. Date each retiree’s required visits at earlier
+> and named sidecars. Check sidecar structure before matching paths.
+> A missing locator blocks all retirement through SQL NULL in
+> `COMPLETION_CANDIDATES_SQL`. Date each retiree’s visits at earlier
 > starts. Two files cannot occupy one path at the same time. Share
 > these checks between listing and selection. #1476 covers omissions,
 > surviving files and missing holds. #1475 covers held destinations.
