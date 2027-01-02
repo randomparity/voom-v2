@@ -139,9 +139,9 @@ const SELECT_ENTRY: &str =
     o.provider_relative_locator, o.size_bytes, o.modified_at, r.root_epoch AS current_epoch
     FROM inventory_entries i
     LEFT JOIN file_locations h ON h.id=i.withheld_location_id
+    LEFT JOIN library_roots hr ON hr.id=h.storage_root_id
         AND h.address_state='rooted' AND h.provider_relative_locator IS NOT NULL
         AND h.legacy_kind IS NULL AND h.legacy_locator IS NULL
-    LEFT JOIN library_roots hr ON hr.id=h.storage_root_id
     LEFT JOIN file_versions hv ON hv.id=h.file_version_id
     LEFT JOIN file_locations live ON live.storage_root_id=i.storage_root_id
         AND live.provider_relative_locator=i.provider_relative_locator
@@ -455,6 +455,8 @@ struct PublicationPage {
     batches: CheckedBatches,
     latest: Option<ScanSession>,
     witnesses: BTreeMap<String, BTreeMap<ScanSessionId, (FileLocationId, u64)>>,
+    allocations: BTreeMap<StorageRootId, Allocations>,
+    successors: BTreeMap<(StorageRootId, String), Successors>,
     checked_sidecars: BTreeSet<ScanSessionId>,
     sidecars: BTreeSet<(ScanSessionId, InventoryEntryId)>,
     primaries: Option<Primaries>,
@@ -474,19 +476,26 @@ impl PublicationPage {
             let invalid: i64 = sqlx::query_scalar(
                 "SELECT EXISTS(
                     SELECT 1 FROM scan_observations o
-                    WHERE o.scan_session_id=? AND o.evidence_json IS NOT NULL AND (
+                    WHERE o.scan_session_id=?1 AND o.evidence_json IS NOT NULL AND (
                         json_type(o.evidence_json) IS NOT 'object' OR
                         coalesce(json_type(o.evidence_json,'$.sidecars'),'array') <> 'array' OR
                         EXISTS (
                             SELECT 1 FROM json_each(o.evidence_json,'$.sidecars') s
                             WHERE CASE WHEN s.type='object'
                                 THEN json_type(s.value,'$.provider_relative_locator') IS NOT 'text'
+                                  OR EXISTS (
+                                      SELECT 1 FROM file_locations r
+                                      WHERE r.storage_root_id=?2
+                                        AND r.provider_relative_locator=json_extract(s.value,'$.provider_relative_locator')
+                                        AND r.retired_by_scan_session_id=?1
+                                  )
                                 ELSE 1 END
                         )
                     )
                 )",
             )
             .bind(i64_from_u64(scan.0, "retiring inventory walk")?)
+            .bind(i64_from_u64(root.0, "retiring inventory root")?)
             .fetch_one(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("check retiring walk sidecars", e))?;
@@ -643,6 +652,157 @@ impl Retirements {
             return Err(invalid_publication());
         }
         Ok(file)
+    }
+}
+
+// The retiring address may have no inventory row. Seek the actual
+// retirement and any live successor at that address.
+const RETIREMENT_AT_ADDRESS: &str = "SELECT r.id,
+        live.legacy_kind IS NULL AND live.legacy_locator IS NULL
+        AND live.retired_by_scan_session_id IS NULL AS live_complete,
+        live.id AS survivor, live.epoch AS survivor_epoch,
+        EXISTS (SELECT 1 FROM scan_observations
+                WHERE scan_session_id=?3 AND provider_relative_locator=?2) AS seen
+     FROM file_locations r
+     LEFT JOIN file_locations live ON live.storage_root_id=?1 AND live.provider_relative_locator=?2
+        AND live.address_state='rooted' AND live.retired_at IS NULL
+     WHERE r.storage_root_id=?1 AND r.provider_relative_locator=?2
+       AND r.retired_by_scan_session_id=?3 LIMIT 2";
+
+// A page can hold many files moved to the same destination. Read
+// disjoint ranges backwards, keeping the lowest stationary ID from
+// each retirement onward. Local walks carry this bound forward instead.
+const STATIONARY_SUCCESSORS: &str =
+    "SELECT retired_by_scan_session_id AS scan, min(id) AS file, min(epoch) AS epoch,
+            count(*) AS occupants
+     FROM file_locations WHERE storage_root_id=?1 AND provider_relative_locator=?2
+       AND retired_by_scan_session_id>?3 AND retired_by_scan_session_id<=?4
+     GROUP BY retired_by_scan_session_id ORDER BY retired_by_scan_session_id DESC LIMIT ?5";
+
+#[derive(Default)]
+struct Successors {
+    since: Option<ScanSessionId>,
+    lowest: BTreeMap<ScanSessionId, FileLocationId>,
+}
+
+impl Successors {
+    async fn lowest_after(
+        &mut self,
+        tx: &mut StoreTx<'_>,
+        root: StorageRootId,
+        path: &str,
+        end: ScanSessionId,
+    ) -> Result<Option<FileLocationId>, VoomError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        if self.since.is_none_or(|since| end < since) {
+            let mut through = self
+                .since
+                .map(|id| i64_from_u64(id.0, "successor scan"))
+                .transpose()?
+                .unwrap_or(i64::MAX);
+            loop {
+                let rows = sqlx::query(STATIONARY_SUCCESSORS)
+                    .bind(i64_from_u64(root.0, "successor root")?)
+                    .bind(path)
+                    .bind(i64_from_u64(end.0, "retirement session")?)
+                    .bind(through)
+                    .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
+                    .fetch_all(tx.raw_conn())
+                    .await
+                    .map_err(|e| VoomError::database_context("retirement successors", e))?;
+                for row in &rows {
+                    let epoch = checked_u64(row, "epoch")?;
+                    if checked_u64(row, "occupants")? != 1 || epoch == 0 {
+                        return Err(invalid_publication());
+                    }
+                    let scan = ScanSessionId(checked_u64(row, "scan")?);
+                    let file = FileLocationId(checked_u64(row, "file")?);
+                    if epoch == 1 {
+                        let lowest = self
+                            .lowest
+                            .first_key_value()
+                            .map_or(file, |(_, &id)| file.min(id));
+                        self.lowest.insert(scan, lowest);
+                    }
+                    through = i64_from_u64(scan.0, "successor scan")?
+                        .checked_sub(1)
+                        .ok_or_else(invalid_publication)?;
+                }
+                if i64::try_from(rows.len()).is_ok_and(|n| n < super::COMPLETION_LEDGER_PAGE_SIZE) {
+                    break;
+                }
+            }
+            self.since = Some(end);
+        }
+        Ok(self
+            .lowest
+            .range((Excluded(end), Unbounded))
+            .next()
+            .map(|(_, &file)| file))
+    }
+}
+
+// Each root has its own scan order. A falling mark can follow an
+// undated retirement, but cannot undo the allocation of lower IDs.
+#[derive(Default)]
+struct Allocations(BTreeMap<ScanSessionId, Allocation>);
+
+struct Allocation {
+    high: Option<FileLocationId>,
+    full_completion: Option<OffsetDateTime>,
+}
+
+impl Allocations {
+    async fn through(
+        &mut self,
+        tx: &mut StoreTx<'_>,
+        endpoint: &ScanSession,
+        root: StorageRootId,
+        end: ScanSessionId,
+    ) -> Result<&Allocation, VoomError> {
+        let through = i64_from_u64(end.0, "retirement session")?;
+        // Seek by ID as in Starts::load. The walk index omits verification.
+        while self.0.last_key_value().is_none_or(|(&id, _)| id < end) {
+            let (first, mut high) = match self.0.last_key_value() {
+                Some((&id, prior)) => (i64_from_u64(id.0, "allocation cursor")? + 1, prior.high),
+                None => (i64::MIN, None),
+            };
+            let rows = sqlx::query(
+                "SELECT id FROM scan_sessions NOT INDEXED
+                 WHERE storage_root_id=? AND id>=? AND id<=? ORDER BY id LIMIT ?",
+            )
+            .bind(i64_from_u64(root.0, "retirement root")?)
+            .bind(first)
+            .bind(through)
+            .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
+            .fetch_all(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("read retirement starts", e))?;
+            if rows.is_empty() {
+                return Err(invalid_publication());
+            }
+            let ids = rows
+                .iter()
+                .map(|row| checked_u64(row, "id").map(ScanSessionId))
+                .collect::<Result<Vec<_>, _>>()?;
+            for (walk, start) in Watermarks::default()
+                .read_page(tx, endpoint, &ids)
+                .await
+                .map_err(ledger_error)?
+            {
+                if start.started {
+                    high = high.max(start.mark);
+                }
+                self.0.insert(
+                    walk.id,
+                    Allocation {
+                        high,
+                        full_completion: start.full_completion,
+                    },
+                );
+            }
+        }
+        self.0.get(&end).ok_or_else(invalid_publication)
     }
 }
 
@@ -1703,6 +1863,64 @@ impl PublicationPage {
         Ok(())
     }
 
+    async fn held_retirement(
+        &mut self,
+        tx: &mut StoreTx<'_>,
+        row: &sqlx::sqlite::SqliteRow,
+        last: &ScanSession,
+        end: ScanSessionId,
+    ) -> Result<(), VoomError> {
+        let root = StorageRootId(checked_u64(row, "held_root")?);
+        let path = string_column(row, "held_locator")?;
+        ProviderRelativeLocator::parse_database("held location", &path)?;
+        let file = FileLocationId(checked_u64(row, "withheld_location_id")?);
+        let moved = root != last.storage_root_id
+            || path != string_column(row, "provider_relative_locator")?;
+        let endpoint = self.latest_session(tx, last).await?;
+        let allocation = self
+            .allocations
+            .entry(root)
+            .or_default()
+            .through(tx, &endpoint, root, end)
+            .await?;
+        let completed = allocation.full_completion.ok_or_else(invalid_publication)?;
+        let high = allocation.high;
+        let rows = sqlx::query(RETIREMENT_AT_ADDRESS)
+            .bind(i64_from_u64(root.0, "retirement root")?)
+            .bind(&path)
+            .bind(i64_from_u64(end.0, "retirement session")?)
+            .fetch_all(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("inventory retirement", e))?;
+        let [retired] = rows.as_slice() else {
+            return Err(invalid_publication());
+        };
+        if FileLocationId(checked_u64(retired, "id")?) != file
+            || checked_u64(row, "held_epoch")? <= u64::from(moved)
+            || timestamp_column(row, "held_retired")? != completed
+            || checked_u64(retired, "seen")? != 0
+        {
+            return Err(invalid_publication());
+        }
+        if let Some(other) = super::optional_file_location_id(retired, "survivor")?
+            && (checked_u64(retired, "live_complete")? != 1
+                || checked_u64(retired, "survivor_epoch")? == 0 && Some(other) <= high)
+        {
+            return Err(invalid_publication());
+        }
+        if let Some(other) = self
+            .successors
+            .entry((root, path.clone()))
+            .or_default()
+            .lowest_after(tx, root, &path, end)
+            .await?
+            && Some(other) <= high
+        {
+            return Err(invalid_publication());
+        }
+        self.sidecar_walk(tx, root, end).await
+    }
+
     async fn retirements(
         &self,
         tx: &mut StoreTx<'_>,
@@ -2037,6 +2255,12 @@ async fn entry(
         page,
     ))
     .await?;
+    // A full sighting can carry a hold without replaying acquisition.
+    if let Some(end) = session_id("held_retirement")? {
+        Box::pin(page.held_retirement(tx, row, &last, end))
+            .await
+            .map_err(ledger_error)?;
+    }
     let stale = last.root_epoch != publication_value(checked_u64(row, "current_epoch"))?;
     let revision = session_id("membership_session_id")?;
     let latest = session_id("latest_inventory")?;

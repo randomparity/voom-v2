@@ -7376,6 +7376,81 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_projection_destination_reuses_successor_ranges() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.tx.commit().await.unwrap();
+        let other = seed_second_root(&pool).await;
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        let original = w.root;
+        let mut files = Vec::new();
+        let mut listings = Vec::new();
+        for i in 0..512 {
+            let path = format!("{i}.mkv");
+            files.push(w.alias(&path).await);
+            let mut item = observation(&path);
+            item.size_bytes = 2;
+            listings.push(item);
+        }
+        w.alias("mark.mkv").await;
+        let first = w.start(ScanScope::Inventory).await;
+        w.record(first, listings, false).await.unwrap();
+        w.finish(first).await;
+        // List newest retirement first, so a larger page has both more
+        // holds to check and a longer history at the same destination.
+        w.root = other;
+        let late = files[256];
+        let oldest = files[511];
+        for file in files.into_iter().rev() {
+            sqlx::query(
+                "UPDATE file_locations SET storage_root_id=?,epoch=1,
+                 provider_relative_locator='same.mkv' WHERE id=?",
+            )
+            .bind(i64::try_from(other.0).unwrap())
+            .bind(file)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            let full = w.start(ScanScope::Full).await;
+            w.finish(full).await;
+        }
+        let mut steps = Vec::new();
+        for width in [128_u32, 256, 512] {
+            let calls = w.count_steps().await;
+            let entries =
+                SqliteScanSessionRepo::inventory_page_in_tx(&mut w.tx, original, None, width)
+                    .await
+                    .unwrap();
+            assert_eq!(entries.len(), usize::try_from(width).unwrap());
+            steps.push(calls.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        assert!(steps[2] < steps[0] * 5, "thousands of steps: {steps:?}");
+        // A stationary successor beyond the first page of retirements
+        // conflicts even if all the intervening occupants could move.
+        sqlx::query("UPDATE file_locations SET epoch=1 WHERE id=?")
+            .bind(late)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let entry: i64 =
+            sqlx::query_scalar("SELECT id FROM inventory_entries WHERE withheld_location_id=?")
+                .bind(oldest)
+                .fetch_one(w.tx.raw_conn())
+                .await
+                .unwrap();
+        assert!(matches!(
+            SqliteScanSessionRepo::inventory_selection_in_tx(
+                &mut w.tx,
+                voom_core::InventoryEntryId(u64::try_from(entry).unwrap())
+            )
+            .await,
+            Err(VoomError::Database { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn inventory_projection_unmatched_sidecar_can_prevent_retirement() {
         let mut w = Walks::new().await;
         w.legacy(film(1), false).await;
