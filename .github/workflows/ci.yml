@@ -33,7 +33,7 @@ jobs:
       - name: Install ast-grep
         uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df  # v2.91.4
         with:
-          tool: ast-grep
+          tool: ast-grep@0.51.4
       - name: Install workflow analyzers
         run: just setup-workflow-tools
       - name: Source checks
