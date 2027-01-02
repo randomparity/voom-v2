@@ -541,23 +541,16 @@ A contradiction in that entry's lookup or movement history returns a
 database error. These checks cannot establish whether one location could
 have served several entries at the same completion. Preserve the scan
 and location history along with the affected entries when investigating.
-
-The first readable omission marks a movie missing and records the live
-file at that point, if present. A full walk retires unprotected files
-before that lookup. An unread path preserves the entry. A named sidecar
-or a file protected through its primary can survive even when its entry
-becomes missing. Later omissions leave that first hold alone.
-
-A matching relist can lose verification only if the catalog allows a
-change such as a readable omission. A subsequent rename can rule out
-that explanation when it uses the file's only move. For a database error,
-also preserve the retiring scans and earlier start watermarks at the
-original address. An exact start can date a file’s last move before
-the first omission, even if a later scan retired it. A spare rename can
-allow the file to arrive at that address later. Preserve intervening
-starts as well. A return to the root and a later rename can require
-separate moves even for a file now at its old path. Checks at a held file’s
-final address follow in #1475.
+For a retirement at the original path, preserve the full walk, its
+completion time and count, its observations and the earlier start
+watermarks. A walk cannot retire its observed primary or named
+sidecar. Two files cannot retire at one address in the same walk.
+Even across scans, an exact start may show the next retiree already
+occupied that address before the previous retirement. A later arrival
+or a spare rename can still explain a replacement. Contradictory
+retirements stop both listing and selection with a database error.
+Checks for omissions, survivor protection and missing holds follow in
+#1476 and checks at the held file’s final address in #1475.
 Coverage and filters follow in #1464, scheduling in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug
