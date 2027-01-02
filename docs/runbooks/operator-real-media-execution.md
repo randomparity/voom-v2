@@ -551,8 +551,8 @@ becomes missing. Later omissions leave that first hold alone.
 A matching relist can lose verification only if the catalog allows a
 change such as a readable omission. A subsequent rename can rule out
 that explanation when it uses the file's only move. For a database error,
-also preserve the retiring scan and the location history at the actual
-destination, including a different root or an address without a listing.
+also preserve the retiring scans and earlier start watermarks at the
+original address. Checks at a held file’s final address follow in #1475.
 Coverage and filters follow in #1464, scheduling in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug

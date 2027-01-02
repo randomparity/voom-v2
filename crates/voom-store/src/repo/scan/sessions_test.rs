@@ -6988,18 +6988,15 @@ mod inventory {
                 .fetch_all(w.tx.raw_conn())
                 .await
                 .unwrap();
-        for index in [
-            "inventory_walks",
-            "inventory_completed",
-            "inventory_retirements",
-        ] {
+        assert!(
+            plan.iter().any(|(_, _, _, step)| step.contains("inventory_retirements")
+                && step.contains("storage_root_id=? AND provider_relative_locator=? AND retired_by_scan_session_id=?")),
+            "{plan:#?}"
+        );
+        for index in ["inventory_walks", "inventory_completed"] {
             assert!(
                 plan.iter().any(|(_, _, _, step)| step.contains(index)
                     && step.contains("storage_root_id=?")
-                    && (index != "inventory_retirements"
-                        || step.contains(
-                            "provider_relative_locator=? AND retired_by_scan_session_id>?"
-                        ))
                     && (index != "inventory_walks" || step.contains("id>? AND id<?"))),
                 "{plan:#?}"
             );
@@ -7007,36 +7004,22 @@ mod inventory {
     }
 
     #[tokio::test]
-    async fn inventory_projection_seeks_retirement_at_either_address() {
-        use super::super::inventory::{RETIREMENT_AT_ADDRESS, STATIONARY_SUCCESSORS};
+    async fn inventory_projection_seeks_the_next_retirement_at_the_original_address() {
         let mut w = Walks::new().await;
-        for (sql, bound) in [
-            (RETIREMENT_AT_ADDRESS, "retired_by_scan_session_id=?"),
-            (
-                STATIONARY_SUCCESSORS,
-                "retired_by_scan_session_id>? AND retired_by_scan_session_id<?",
-            ),
-        ] {
-            let explain = format!("EXPLAIN QUERY PLAN {sql}");
-            let mut query = sqlx::query_as(&explain)
+        let sql = super::super::inventory::NEXT_RETIREMENT;
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .bind(i64::try_from(w.root.0).unwrap())
                 .bind("film.mkv")
-                .bind(2_i64);
-            if sql == STATIONARY_SUCCESSORS {
-                query = query
-                    .bind(3_i64)
-                    .bind(super::super::COMPLETION_LEDGER_PAGE_SIZE);
-            }
-            let plan: Vec<(i64, i64, i64, String)> =
-                query.fetch_all(w.tx.raw_conn()).await.unwrap();
-            assert!(
-                plan.iter()
-                    .any(|(_, _, _, step)| step.contains("inventory_retirements")
-                        && step.contains("storage_root_id=? AND provider_relative_locator=?")
-                        && step.contains(bound)),
-                "{plan:#?}"
-            );
-        }
+                .bind(2_i64)
+                .fetch_all(w.tx.raw_conn())
+                .await
+                .unwrap();
+        assert!(
+            plan.iter().any(|(_, _, _, step)| step.contains("inventory_retirements")
+                && step.contains("storage_root_id=? AND provider_relative_locator=? AND retired_by_scan_session_id>?")),
+            "{plan:#?}"
+        );
     }
 
     #[tokio::test]
@@ -7535,131 +7518,6 @@ mod inventory {
             (1, 1),
             "check the walk once per listing page"
         );
-    }
-
-    #[tokio::test]
-    async fn inventory_projection_shares_successors_at_a_reused_destination() {
-        let (pool, db) = fresh_pool().await;
-        let mut w = Walks::from_database(pool.clone(), db).await;
-        w.tx.commit().await.unwrap();
-        let other = seed_second_root(&pool).await;
-        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
-            .await
-            .unwrap();
-        let original = w.root;
-        let mut files = Vec::new();
-        let mut listings = Vec::new();
-        for i in 0..512 {
-            let path = format!("{i}.mkv");
-            files.push(w.alias(&path).await);
-            let mut item = observation(&path);
-            item.size_bytes = 2;
-            listings.push(item);
-        }
-        w.alias("mark.mkv").await;
-        let first = w.start(ScanScope::Inventory).await;
-        w.record(first, listings, false).await.unwrap();
-        w.finish(first).await;
-        // List newest retirement first, so a larger page has both more
-        // holds to check and a longer history at the same destination.
-        w.root = other;
-        for file in files.into_iter().rev() {
-            sqlx::query(
-                "UPDATE file_locations SET storage_root_id=?,epoch=1,
-                 provider_relative_locator='same.mkv' WHERE id=?",
-            )
-            .bind(i64::try_from(other.0).unwrap())
-            .bind(file)
-            .execute(w.tx.raw_conn())
-            .await
-            .unwrap();
-            let full = w.start(ScanScope::Full).await;
-            w.finish(full).await;
-        }
-        let mut steps = Vec::new();
-        for width in [128_u32, 256, 512] {
-            let calls = w.count_steps().await;
-            let entries =
-                SqliteScanSessionRepo::inventory_page_in_tx(&mut w.tx, original, None, width)
-                    .await
-                    .unwrap();
-            assert_eq!(entries.len(), usize::try_from(width).unwrap());
-            steps.push(calls.load(std::sync::atomic::Ordering::Relaxed));
-        }
-        assert!(steps[2] < steps[0] * 5, "thousands of steps: {steps:?}");
-    }
-
-    #[tokio::test]
-    async fn inventory_projection_moved_holds_share_destination_sidecar_pages() {
-        let (pool, db) = fresh_pool().await;
-        let mut w = Walks::from_database(pool.clone(), db).await;
-        w.tx.commit().await.unwrap();
-        let other = seed_second_root(&pool).await;
-        let root = w.root;
-        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
-            .await
-            .unwrap();
-        let second = w.alias("second.mkv").await;
-        w.alias("higher.mkv").await;
-        let mut pair = vec![film(2), observation("second.mkv")];
-        pair[1].size_bytes = 2;
-        let first = w.start(ScanScope::Inventory).await;
-        w.record(first, pair.clone(), false).await.unwrap();
-        w.finish(first).await;
-        sqlx::query("UPDATE file_locations SET storage_root_id=?,epoch=1 WHERE id IN (?,?)")
-            .bind(i64::try_from(other.0).unwrap())
-            .bind(w.location)
-            .bind(second)
-            .execute(w.tx.raw_conn())
-            .await
-            .unwrap();
-        w.root = other;
-        let page = usize::try_from(super::super::COMPLETION_LEDGER_PAGE_SIZE).unwrap();
-        let paths: Vec<_> = (0..=page).map(|n| format!("part-{n}.srt")).collect();
-        let index = w.start(ScanScope::Inventory).await;
-        w.record(index, paths.iter().map(|p| observation(p)).collect(), false)
-            .await
-            .unwrap();
-        w.finish(index).await;
-        let full = w.start(ScanScope::Full).await;
-        let items = paths
-            .iter()
-            .enumerate()
-            .map(|(i, path)| with_sidecars(&format!("main-{i}.mkv"), std::slice::from_ref(path)))
-            .collect();
-        w.record(full, items, false).await.unwrap();
-        w.finish(full).await;
-        w.root = root;
-        let current = w.start(ScanScope::Inventory).await;
-        w.record(current, pair, false).await.unwrap();
-        w.finish(current).await;
-        w.tx.commit().await.unwrap();
-        SIDECAR_PAGES.set((0, 0));
-        let entries = w.repo.inventory_page(root, None, 2).await.unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(
-            SIDECAR_PAGES.get(),
-            (page + 1, page),
-            "two moved holds share one bounded pass over the retiring walk"
-        );
-
-        // A duplicate at the actual retirement address must fail even
-        // when no destination inventory entry names either retired file.
-        sqlx::query("UPDATE file_locations SET provider_relative_locator='film.mkv' WHERE id=?")
-            .bind(second)
-            .execute(&pool)
-            .await
-            .unwrap();
-        let listed = w.repo.inventory_page(root, None, 2).await.unwrap_err();
-        let mut tx = crate::test_support::begin_test_immediate_tx(&pool)
-            .await
-            .unwrap();
-        let selected = SqliteScanSessionRepo::inventory_selection_in_tx(&mut tx, entries[0].id)
-            .await
-            .unwrap_err();
-        for error in [listed, selected] {
-            assert!(matches!(error, VoomError::Database { .. }));
-        }
     }
 
     #[tokio::test]

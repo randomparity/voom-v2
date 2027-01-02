@@ -7527,282 +7527,44 @@ mod batch_publication {
         }
     }
 
-    fn other_with_sidecar() -> ScanObservation {
-        with_sidecar(seen("other.mkv", 'b', Some("movie")), "other.srt", '5')
-    }
-
-    async fn reject_named_retirement(f: &Fixture, retired: &str) {
-        // The destination had no inventory entry. Its named sidecar
-        // still had to survive, even when the hold points elsewhere.
-        let entries: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM inventory_entries i JOIN file_locations l
-             ON i.storage_root_id=l.storage_root_id AND i.provider_relative_locator=l.provider_relative_locator
-             WHERE l.provider_relative_locator=? AND l.retired_at IS NOT NULL",
-        ).bind(retired).fetch_one(f.cp.pool_for_test()).await.unwrap();
-        assert_eq!(entries, 0);
-        let named = sqlx::query(
-            "UPDATE scan_observations SET evidence_json=json_set(
-                evidence_json,'$.sidecars[0].provider_relative_locator',?)
-             WHERE provider_relative_locator='other.mkv'",
-        )
-        .bind(retired)
-        .execute(f.cp.pool_for_test())
-        .await
-        .unwrap();
-        assert_eq!(named.rows_affected(), 1);
-        reject_bad_proof(f).await;
-    }
-
     #[tokio::test]
-    async fn inventory_projection_moved_hold_cannot_retire_a_named_sidecar() {
-        let f = retired_on_another_root(true).await;
-        reject_named_retirement(&f, "a.mkv").await;
-    }
-
-    #[tokio::test]
-    async fn inventory_projection_renamed_hold_cannot_retire_a_named_sidecar() {
-        for damaged in [false, true] {
-            let f = fixture().await;
-            let cp = &f.cp;
-            seed_rooted_location(cp, f.root_id, "a.mkv").await;
-            publish_inventory(&f, &["a", "b"], vec![]).await;
-            let group = inventory_group("a");
-            publish_inventory(&f, &["a", "b"], vec![group.clone()]).await;
-            sqlx::query(
-                "UPDATE file_locations SET provider_relative_locator='renamed.mkv',epoch=1
-                         WHERE provider_relative_locator='a.mkv'",
-            )
-            .execute(cp.pool_for_test())
-            .await
-            .unwrap();
-            let walk = find(&f, vec![other_with_sidecar()]).await;
-            let mut input = complete_input(&f, walk, "done-rename", Some(0), 1);
-            // The original path was unread, so its hold survives this
-            // walk even though the renamed location was retired.
-            input
-                .unread
-                .push(ProviderRelativeLocator::new("a.mkv".into()).unwrap());
-            assert_eq!(
-                cp.complete_scan_session(input)
-                    .await
-                    .unwrap()
-                    .retired_location_count,
-                1
-            );
-            publish_inventory(&f, &["a", "b"], vec![group]).await;
-            let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
-            select_entry(&f, page[1].id).await;
-            if damaged {
-                reject_named_retirement(&f, "renamed.mkv").await;
-            } else {
-                cp.request_inventory_verification(page[0].id, 30)
-                    .await
-                    .unwrap();
-                assert_eq!(request_state(&f, page[0].id).await.1, "waiting");
+    async fn inventory_projection_next_retiree_must_belong_to_a_local_walk() {
+        for after in ["inventory", "retirement", "publisher"] {
+            let mut f = fixture().await;
+            let original = f.root_id;
+            let other = create_root(&f.cp, f.node_id, "other").await;
+            let file = seed_rooted_location(&f.cp, other, "a.mkv").await;
+            seed_rooted_location(&f.cp, other, "higher.mkv").await;
+            if after == "retirement" {
+                seed_rooted_location(&f.cp, original, "a.mkv").await;
             }
-        }
-    }
-
-    // A higher mark leaves A free to move. Its destination's full scan
-    // retires it before an unchanged relist on the original root.
-    async fn retired_on_another_root(held: bool) -> Fixture {
-        let mut f = fixture().await;
-        let original = f.root_id;
-        let other = create_root(&f.cp, f.node_id, "destination").await;
-        let file = seed_rooted_location(&f.cp, original, "a.mkv").await;
-        seed_rooted_location(&f.cp, original, "higher.mkv").await;
-        publish_inventory(&f, &["a", "b"], vec![]).await;
-        let groups = if held {
-            vec![inventory_group("a")]
-        } else {
-            vec![]
-        };
-        if held {
-            publish_inventory(&f, &["a", "b"], groups.clone()).await;
-        }
-        sqlx::query("UPDATE file_locations SET storage_root_id=?,epoch=1 WHERE id=?")
-            .bind(i64::try_from(other.0).unwrap())
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            if after == "publisher" {
+                whole_scan(&f, vec![seen("a.mkv", 'a', None)]).await;
+            } else if after == "retirement" {
+                assert_eq!(whole_scan(&f, vec![seen("other.mkv", 'b', None)]).await, 1);
+            }
+            f.root_id = other;
+            full_walk_except(&f, "higher.mkv").await;
+            f.root_id = original;
+            publish_inventory(&f, &["a", "b"], vec![]).await;
+            let page = f.cp.inventory_page(original, None, 2).await.unwrap();
+            select_entry(&f, page[1].id).await;
+            // No hold points to this file. A publisher or retirement
+            // immediately before the foreign scan cannot hide it.
+            let changed = sqlx::query(
+                "UPDATE file_locations SET storage_root_id=?
+                 WHERE id=? AND retired_by_scan_session_id IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM inventory_entries WHERE withheld_location_id=?)",
+            )
+            .bind(i64::try_from(original.0).unwrap())
+            .bind(i64::try_from(file).unwrap())
             .bind(i64::try_from(file).unwrap())
             .execute(f.cp.pool_for_test())
             .await
             .unwrap();
-        // Both exact watermarks belong to unrelated locations.
-        seed_rooted_location(&f.cp, other, "destination-mark.mkv").await;
-        f.root_id = other;
-        assert_eq!(whole_scan(&f, vec![other_with_sidecar()]).await, 2);
-        f.root_id = original;
-        publish_inventory(&f, &["a", "b"], groups).await;
-        let stored: Option<i64> = sqlx::query_scalar("SELECT withheld_location_id FROM inventory_entries WHERE provider_relative_locator='a.mkv'")
-            .fetch_one(f.cp.pool_for_test()).await.unwrap();
-        assert_eq!(stored, held.then(|| i64::try_from(file).unwrap()));
-        let page = f.cp.inventory_page(original, None, 2).await.unwrap();
-        select_entry(&f, page[1].id).await;
-        f
-    }
-
-    #[tokio::test]
-    async fn inventory_projection_full_batch_carries_a_retired_hold() {
-        for destination in ["renamed", "transferred", "concurrent"] {
-            for damaged in [false, true] {
-                let mut f = fixture().await;
-                let original = f.root_id;
-                let file = seed_rooted_location(&f.cp, original, "a.mkv").await;
-                seed_rooted_location(&f.cp, original, "higher.mkv").await;
-                publish_inventory(&f, &["a"], vec![]).await;
-                publish_inventory(&f, &["a"], vec![inventory_group("a")]).await;
-                if destination == "concurrent" {
-                    find(&f, vec![seen("a.mkv", 'a', None)]).await;
-                }
-                if destination == "renamed" {
-                    sqlx::query(
-                        "UPDATE file_locations SET provider_relative_locator='away.mkv',
-                                  epoch=epoch+1 WHERE id=?",
-                    )
-                    .bind(i64::try_from(file).unwrap())
-                    .execute(f.cp.pool_for_test())
-                    .await
-                    .unwrap();
-                    unread_full_walk(&f).await;
-                } else {
-                    let other = create_root(&f.cp, f.node_id, "destination").await;
-                    move_between_roots(&f, file, other).await;
-                    seed_rooted_location(&f.cp, other, "mark.mkv").await;
-                    f.root_id = other;
-                    full_walk_except(&f, "mark.mkv").await;
-                    f.root_id = original;
-                }
-                // A presence-only batch preserves the existing hold even
-                // when the original file retired before this walk began.
-                if destination != "concurrent" {
-                    find(&f, vec![seen("a.mkv", 'a', None)]).await;
-                }
-                if damaged {
-                    let changed = sqlx::query(
-                        "UPDATE file_locations SET retired_at='2001-01-01T00:00:00Z'
-                         WHERE retired_by_scan_session_id IS NOT NULL AND id=(
-                            SELECT withheld_location_id FROM inventory_entries
-                            WHERE provider_relative_locator='a.mkv')",
-                    )
-                    .execute(f.cp.pool_for_test())
-                    .await
-                    .unwrap();
-                    assert_eq!(changed.rows_affected(), 1);
-                }
-                check_a_alone(&f, None, !damaged).await;
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn inventory_projection_held_retirement_belongs_to_the_destination() {
-        let f = retired_on_another_root(true).await;
-        let id = f.cp.inventory_page(f.root_id, None, 2).await.unwrap()[0].id;
-        f.cp.request_inventory_verification(id, 30).await.unwrap();
-        assert_eq!(request_state(&f, id).await.1, "waiting");
-
-        for damage in [
-            // The count and mark still agree, but both files could not
-            // occupy one destination immediately before retirement.
-            "UPDATE file_locations SET provider_relative_locator='a.mkv' WHERE provider_relative_locator='destination-mark.mkv'",
-            "UPDATE file_locations SET provider_relative_locator='away.mkv', storage_root_id=(SELECT storage_root_id FROM inventory_entries WHERE provider_relative_locator='a.mkv') WHERE provider_relative_locator='a.mkv'",
-            "UPDATE file_locations SET retired_at='2001-01-01T00:00:00Z' WHERE provider_relative_locator='a.mkv'",
-            "UPDATE scan_sessions SET retired_location_count=0 WHERE scope='full'",
-            "UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE scope='full'",
-        ] {
-            let f = retired_on_another_root(true).await;
-            let changed = sqlx::query(damage)
-                .execute(f.cp.pool_for_test())
-                .await
-                .unwrap();
             assert_eq!(changed.rows_affected(), 1);
             reject_bad_proof(&f).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn inventory_projection_next_retiree_must_belong_to_a_local_walk() {
-        let f = retired_on_another_root(false).await;
-        // No hold points to this file. Only the address seek encounters
-        // the attribution to a walk outside the local start history.
-        let changed = sqlx::query(
-            "UPDATE file_locations SET storage_root_id=?, epoch=1 WHERE provider_relative_locator='a.mkv'",
-        )
-        .bind(i64::try_from(f.root_id.0).unwrap())
-        .execute(f.cp.pool_for_test())
-        .await
-        .unwrap();
-        assert_eq!(changed.rows_affected(), 1);
-        reject_bad_proof(&f).await;
-    }
-
-    #[tokio::test]
-    async fn inventory_projection_moved_retiree_needs_room_at_the_destination() {
-        for overlap in [false, true] {
-            let f = retired_on_another_root(true).await;
-            let cp = &f.cp;
-            let destination: i64 = sqlx::query_scalar(
-                "SELECT storage_root_id FROM file_locations WHERE provider_relative_locator='a.mkv'",
-            ).fetch_one(cp.pool_for_test()).await.unwrap();
-            let root = StorageRootId(u64::try_from(destination).unwrap());
-            let successor = seed_rooted_location(cp, root, "a.mkv").await;
-            if overlap {
-                // The successor never moved. If the retiring walk's start
-                // already saw it, both files occupied the unlisted address.
-                let changed = sqlx::query(
-                    "UPDATE scan_sessions SET location_high_watermark_id=?
-                     WHERE storage_root_id=? AND scope='full'",
-                )
-                .bind(i64::try_from(successor).unwrap())
-                .bind(destination)
-                .execute(cp.pool_for_test())
-                .await
-                .unwrap();
-                assert_eq!(changed.rows_affected(), 1);
-            }
-            check_a_alone(&f, None, !overlap).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn inventory_projection_moved_successor_cannot_hide_a_stationary_retiree() {
-        for history in ["arrival", "overlap", "invalid"] {
-            let mut f = retired_on_another_root(true).await;
-            let original = f.root_id;
-            let (destination, first): (i64, i64) = sqlx::query_as(
-                "SELECT storage_root_id,retired_by_scan_session_id FROM file_locations
-                 WHERE provider_relative_locator='a.mkv'",
-            )
-            .fetch_one(f.cp.pool_for_test())
-            .await
-            .unwrap();
-            f.root_id = StorageRootId(u64::try_from(destination).unwrap());
-            let moved = seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
-            sqlx::query("UPDATE file_locations SET epoch=1 WHERE id=?")
-                .bind(i64::try_from(moved).unwrap())
-                .execute(f.cp.pool_for_test())
-                .await
-                .unwrap();
-            full_walk_except(&f, "other.mkv").await;
-            seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
-            let mark = seed_rooted_location(&f.cp, f.root_id, "highest.mkv").await;
-            full_walk_except(&f, "highest.mkv").await;
-            f.root_id = original;
-            if history == "overlap" {
-                // The first two occupants can move, the third cannot.
-                sqlx::query("UPDATE scan_sessions SET location_high_watermark_id=? WHERE id=?")
-                    .bind(i64::try_from(mark).unwrap())
-                    .bind(first)
-                    .execute(f.cp.pool_for_test())
-                    .await
-                    .unwrap();
-            } else if history == "invalid" {
-                sqlx::query("UPDATE file_locations SET epoch=0 WHERE id=?")
-                    .bind(i64::try_from(moved).unwrap())
-                    .execute(f.cp.pool_for_test())
-                    .await
-                    .unwrap();
-            }
-            check_a_alone(&f, None, history == "arrival").await;
         }
     }
 
