@@ -87,6 +87,17 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > despite the drop to 1. The retiring walk’s own mark still bounds
 > which files it can retire.
 
+> Amendment for #1464. Listing and coverage share one checked entry
+> projection. Count published evidence independently of the latest
+> request. Include its retry history. Price outstanding reads from
+> current groups, including queued refreshes, and keep estimates
+> separate from measured usage. Apply filters before pagination.
+> These catalog reads grant no authority to access media.
+>
+> **Use only request outcomes.** verified: [#1464](https://github.com/randomparity/voom-v2/issues/1464)
+> describes failure after publication. A failed request can leave
+> the movie verified.
+
 ## Context
 
 Operators can select a movie while another request occupies the root.

@@ -142,6 +142,10 @@ def exercise(stack, root, db):
                           "AND primary_locator=?", (revision, path)).fetchone()
         return [s["provider_relative_locator"] for s in json.loads(raw)]
 
+    expected_cost = sum(
+        path.stat().st_size * (3 if path.suffix == ".mkv" else 1)
+        for path in root.rglob("*") if path.is_file()
+    )
     fd, folders = watch(root)
     try:
         reads(fd, folders, root)  # Discard watcher setup.
@@ -156,6 +160,34 @@ def exercise(stack, root, db):
         grouped, = db.execute("SELECT count(*) FROM inventory_groups WHERE session_id=? "
                               "AND json_array_length(sidecars_json)>0", (revision,)).fetchone()
         assert grouped == 258, grouped
+        expected_ids = [row[0] for row in db.execute(
+            "SELECT id FROM inventory_entries WHERE storage_root_id=? ORDER BY id", (root_id,))]
+        assert len(expected_ids) == 5463
+        start = time.monotonic()
+        report = stack.voom("inventory", "coverage", "--root", root_id)["data"]
+        timings["coverage"] = time.monotonic() - start
+        assert (report["total"], report["pending"], report["verified"], report["pending_bytes"]) == (
+            5463, 5463, 0, expected_cost), report
+        start = time.monotonic()
+        ids = []
+        cost = 0
+        cursor = []
+        while True:
+            page = stack.voom("inventory", "list", "--root", root_id, "--state", "pending",
+                              "--limit", 1000, *cursor)
+            items = page["data"]
+            assert 0 < len(items) <= 1000
+            ids.extend(item["id"] for item in items)
+            assert ids == expected_ids[:len(ids)]
+            cost += sum(item["logical_bytes"] for item in items)
+            if "next_cursor" not in page:
+                break
+            assert page["next_cursor"] == ids[-1]
+            cursor = ["--after-id", ids[-1]]
+        timings["pending_listing"] = time.monotonic() - start
+        assert ids == expected_ids and cost == expected_cost
+        assert reads(fd, folders, root) == ([], [])
+        assert db.execute("SELECT count(*) FROM scan_requests WHERE entry_id IS NOT NULL").fetchone() == (0,)
         selected = select(PRIMARY, revision)
         dirs, accessed = reads(fd, folders, root)
         assert not dirs and accessed == [PRIMARY, *SIDECARS], (dirs, accessed)

@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use voom_core::{
-    FileAssetId, FileLocationId, InventoryEntryId, ProviderRelativeLocator, ScanScope,
-    ScanSessionId, StorageRootId, VoomError,
+    FileAssetId, FileLocationId, InventoryEntryId, InventoryGroup, ProviderRelativeLocator,
+    ScanScope, ScanSessionId, StorageRootId, VoomError,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -109,7 +109,7 @@ pub(super) async fn finish_in_tx(
     Ok(())
 }
 
-const SELECT_ENTRY: &str =
+pub(super) const SELECT_ENTRY: &str =
     "SELECT i.id AS incoming_ordinal, i.storage_root_id AS entry_root,
     i.last_session_id, i.verified_at, i.missing, i.membership_session_id,
     i.verified_session_id,i.withheld_location_id,
@@ -339,11 +339,10 @@ async fn validate_publication(
     tx: &mut StoreTx<'_>,
     row: &sqlx::sqlite::SqliteRow,
     last: &ScanSession,
-    state: (bool, Option<OffsetDateTime>),
+    (missing, verified_at): (bool, Option<OffsetDateTime>),
     page: &mut PublicationPage,
-) -> Result<(), VoomError> {
+) -> Result<Option<InventoryGroup>, VoomError> {
     let latest_pin = super::requests::check_evidence_binding(tx, last).await?;
-    let (missing, verified_at) = state;
     let held = publication_value(held_location(row, verified_at))?;
     let publisher = publication_value(super::optional_scan_session_id(row, "verified_session_id"))?;
     let direct = publication_value(super::optional_scan_session_id(row, "direct_id"))?;
@@ -360,7 +359,8 @@ async fn validate_publication(
         Some(publication_value(Lookup::read(row, last, held))?)
     };
     let Some(id) = direct else {
-        return page.check_inheritance(tx, row, last, lookup, None).await;
+        page.check_inheritance(tx, row, last, lookup, None).await?;
+        return Ok(None);
     };
     let source = publication_row(tx, row, last.storage_root_id, id).await?;
     let prior;
@@ -381,6 +381,7 @@ async fn validate_publication(
     }
     let selected = matches!(session.scope, ScanScope::Verify(_));
     let indexed = publication_value(super::published_at_acceptance(&source))?;
+    let mut selected_group = None;
     let (published, agrees) = if indexed {
         let current = id == last.id && !missing;
         let agrees = publication_value(supports_discovery(
@@ -404,7 +405,8 @@ async fn validate_publication(
             validate_published_streams(&proof.probe_snapshot)?;
         }
         if selected {
-            validate_selected_proof(tx, session, &observed, pin.as_ref(), &source).await?;
+            selected_group =
+                validate_selected_proof(tx, session, &observed, pin.as_ref(), &source).await?;
         }
         (if selected { Some(true) } else { publication }, agrees)
     } else {
@@ -441,11 +443,11 @@ async fn validate_publication(
         page.check_inheritance(tx, row, last, lookup, Some(source))
             .await?;
     }
-    Ok(())
+    Ok(selected_group)
 }
 
 #[derive(Default)]
-struct PublicationPage {
+pub(super) struct PublicationPage {
     legacy_through: Option<BatchPosition>,
     indexed_from: Option<BatchPosition>,
     checked: BTreeMap<ScanSessionId, ScanSession>,
@@ -1985,7 +1987,7 @@ async fn validate_selected_proof(
     observed: &super::ScanObservation,
     pin: Option<&super::VerificationPin>,
     live: &sqlx::sqlite::SqliteRow,
-) -> Result<(), VoomError> {
+) -> Result<Option<InventoryGroup>, VoomError> {
     let Some(pin) = pin else {
         // Before 0066 selection walked the tree. An earlier pin proves
         // this catalog already required one, even before 0067 requests.
@@ -2009,7 +2011,7 @@ async fn validate_selected_proof(
         return if checked_u64(&previous, "pinned")? != 0 {
             Err(invalid_publication())
         } else {
-            Ok(())
+            Ok(None)
         };
     };
     let revision = evidence_session(tx, pin.inventory_session_id).await?;
@@ -2048,7 +2050,8 @@ async fn validate_selected_proof(
     if displaced != 0 {
         return Err(invalid_publication());
     }
-    check_prior_selections(tx, session, pin, &group, live).await
+    check_prior_selections(tx, session, pin, &group, live).await?;
+    Ok(Some(group))
 }
 
 // An interrupted inventory still changes the latest selection key.
@@ -2207,11 +2210,11 @@ async fn check_prior_selections(
     }
 }
 
-async fn entry(
+pub(super) async fn entry(
     tx: &mut StoreTx<'_>,
     row: &sqlx::sqlite::SqliteRow,
     page: &mut PublicationPage,
-) -> Result<InventoryEntry, VoomError> {
+) -> Result<(InventoryEntry, Option<InventoryGroup>), VoomError> {
     // A pending walk can be a waiting key, but only a started session
     // with an accepted batch can supply the current sighting.
     let last = publication_value(super::row_to_mutation_session(row))?;
@@ -2247,7 +2250,7 @@ async fn entry(
         ));
     }
     // Keep the historical walk off the nested scan admission future.
-    Box::pin(validate_publication(
+    let selected_group = Box::pin(validate_publication(
         tx,
         row,
         &last,
@@ -2302,25 +2305,43 @@ async fn entry(
     };
     let membership_session_id =
         revision.filter(|id| !stale && !missing && Some(*id) == latest && Some(*id) == source);
-    // A selected sighting has already proved its assignment and digest.
-    if membership_session_id == Some(last.id) {
-        let group = super::membership::historical_group_in_tx(tx, &last, &locator, true).await?;
-        let digest = super::group_digest(last.id, &group)?;
-        super::membership::already_assigned(tx, last.id, &locator, &digest).await?;
-    }
+    let group = current_group(tx, &last, &locator, membership_session_id, selected_group).await?;
     let verified_at = publication_value(verified_at.map(iso8601).transpose())?;
-    Ok(InventoryEntry {
-        membership_session_id,
-        id: InventoryEntryId(publication_value(checked_u64(row, "incoming_ordinal"))?),
-        storage_root_id: root,
-        provider_relative_locator: locator,
-        size_bytes: publication_value(checked_u64(row, "size_bytes"))?,
-        modified_at: publication_value(timestamp_column(row, "modified_at").and_then(iso8601))?,
-        last_session_id,
-        verified_at: if stale { None } else { verified_at },
-        missing,
-        stale_root: stale,
-    })
+    Ok((
+        InventoryEntry {
+            membership_session_id,
+            id: InventoryEntryId(publication_value(checked_u64(row, "incoming_ordinal"))?),
+            storage_root_id: root,
+            provider_relative_locator: locator,
+            size_bytes: publication_value(checked_u64(row, "size_bytes"))?,
+            modified_at: publication_value(timestamp_column(row, "modified_at").and_then(iso8601))?,
+            last_session_id,
+            verified_at: if stale { None } else { verified_at },
+            missing,
+            stale_root: stale,
+        },
+        group,
+    ))
+}
+
+async fn current_group(
+    tx: &mut StoreTx<'_>,
+    last: &ScanSession,
+    locator: &ProviderRelativeLocator,
+    membership: Option<ScanSessionId>,
+    selected_group: Option<InventoryGroup>,
+) -> Result<Option<InventoryGroup>, VoomError> {
+    let Some(id) = membership else {
+        return Ok(None);
+    };
+    // A selected sighting has already proved its assignment and digest.
+    if id != last.id {
+        return Ok(selected_group);
+    }
+    let group = super::membership::historical_group_in_tx(tx, last, locator, true).await?;
+    let digest = super::group_digest(last.id, &group)?;
+    super::membership::already_assigned(tx, last.id, locator, &digest).await?;
+    Ok(Some(group))
 }
 
 /// A previous indexed sighting came from a started session. One active
@@ -7089,7 +7110,7 @@ impl SqliteScanSessionRepo {
         let mut entries = Vec::with_capacity(rows.len());
         let mut page = PublicationPage::default();
         for row in &rows {
-            entries.push(entry(tx, row, &mut page).await?);
+            entries.push(entry(tx, row, &mut page).await?.0);
         }
         Ok(entries)
     }
@@ -7112,7 +7133,7 @@ impl SqliteScanSessionRepo {
             .await
             .map_err(|e| VoomError::database_context("inspect inventory", e))?
             .ok_or_else(not_found)?;
-        let item = entry(tx, &row, &mut PublicationPage::default()).await?;
+        let (item, _) = entry(tx, &row, &mut PublicationPage::default()).await?;
         Ok((
             item,
             super::optional_scan_session_id(&row, "membership_session_id")?,

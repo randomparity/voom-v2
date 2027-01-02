@@ -1,3 +1,5 @@
+mod reporting;
+pub use reporting::{InventoryCoverage, InventoryFilter, InventoryItem, LogicalBytes};
 mod inventory;
 mod membership;
 mod requests;
