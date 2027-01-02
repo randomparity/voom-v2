@@ -7432,6 +7432,52 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_projection_route_needs_one_more_move_after_an_exact_return() {
+        let mut w = Walks::new().await;
+        let higher = w.alias("higher.mkv").await;
+        w.legacy(film(1), false).await;
+        w.omit(ScanScope::Inventory).await;
+        w.retire(higher).await;
+        let away = w.start(ScanScope::Inventory).await;
+        w.interrupt(away).await;
+        let back = w.start(ScanScope::Inventory).await;
+        w.interrupt(back).await;
+        let other = w.alias("other.mkv").await;
+        w.skip_film().await;
+        sqlx::query("UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE id=?")
+            .bind(i64::try_from(away.0).unwrap())
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE file_locations SET provider_relative_locator='film.mkv' WHERE id=?")
+            .bind(other)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let id = voom_core::InventoryEntryId(1);
+        for moves in [3, 2] {
+            // Leave the root, return to a different address by the
+            // interrupted start, then rename after the competing file.
+            sqlx::query("UPDATE file_locations SET epoch=? WHERE id=?")
+                .bind(moves)
+                .bind(w.location)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            let selection = SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, id).await;
+            let listing =
+                SqliteScanSessionRepo::inventory_page_in_tx(&mut w.tx, w.root, None, 1).await;
+            if moves == 3 {
+                assert!(selection.unwrap().0.missing);
+                assert!(listing.unwrap()[0].missing);
+            } else {
+                assert!(matches!(selection, Err(VoomError::Database { .. })));
+                assert!(matches!(listing, Err(VoomError::Database { .. })));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_projection_missing_return_depends_on_the_last_exact_start() {
         for (witness, moves, departed, valid) in [
             (false, 0, false, true),

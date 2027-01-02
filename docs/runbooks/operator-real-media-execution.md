@@ -554,7 +554,9 @@ that explanation when it uses the file's only move. For a database error,
 also preserve the retiring scans and earlier start watermarks at the
 original address. An exact start can date a file’s last move before
 the first omission, even if a later scan retired it. A spare rename can
-allow the file to arrive at that address later. Checks at a held file’s
+allow the file to arrive at that address later. Preserve intervening
+starts as well. A return to the root and a later rename can require
+separate moves even for a file now at its old path. Checks at a held file’s
 final address follow in #1475.
 Coverage and filters follow in #1464, scheduling in #1463.
 

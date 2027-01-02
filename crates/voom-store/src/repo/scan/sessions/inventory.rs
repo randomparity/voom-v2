@@ -675,6 +675,51 @@ impl VisitBound {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldPosition {
+    Path,
+    OtherLocal,
+    Away,
+}
+
+// Minimum moves to each possible position after applying the latest
+// evidence. Default means any position is possible at allocation.
+#[derive(Default)]
+struct Route {
+    path: u64,
+    local: u64,
+    away: u64,
+}
+
+impl Route {
+    fn cost(&self, destination: HeldPosition) -> u64 {
+        match destination {
+            HeldPosition::Path => self.path,
+            HeldPosition::OtherLocal => self.local,
+            HeldPosition::Away => self.away,
+        }
+    }
+
+    // Apply simultaneous constraints before allowing a move. Staying
+    // costs nothing, every other position is one move from the cheapest.
+    fn constrain(&mut self, on_root: Option<bool>, occupied: bool) {
+        #[cfg(test)]
+        tests::count_route();
+        if occupied || on_root == Some(false) {
+            self.path = u64::MAX;
+        }
+        if on_root == Some(false) {
+            self.local = u64::MAX;
+        } else if on_root == Some(true) {
+            self.away = u64::MAX;
+        }
+        let moved = self.path.min(self.local).min(self.away).saturating_add(1);
+        self.path = self.path.min(moved);
+        self.local = self.local.min(moved);
+        self.away = self.away.min(moved);
+    }
+}
+
 struct Lookup {
     live: Option<(VisitBound, u64)>,
     held: Option<VisitBound>,
@@ -682,11 +727,10 @@ struct Lookup {
     // Upper bound for a fresh local lookup. Reaching this bound
     // leaves the validity of an earlier acquisition unchanged.
     acquire_before: Option<ScanSessionId>,
-    moved: bool,
+    destination: HeldPosition,
     local_end: bool,
-    displaced: bool,
-    // Cheapest surviving explanation for the inherited hold.
-    acquired: Option<u64>,
+    fresh: Route,
+    acquired: Option<Route>,
 }
 
 impl Lookup {
@@ -708,7 +752,7 @@ impl Lookup {
             None => None,
         };
         let mut acquire_before = None;
-        let mut moved = false;
+        let mut destination = HeldPosition::Path;
         let mut local_end = false;
         let mut held_size = None;
         let held = if let Some(file) = held {
@@ -718,10 +762,16 @@ impl Lookup {
             ProviderRelativeLocator::parse_database("held location", &path)?;
             let here = root == last.storage_root_id.0;
             let retired = optional_timestamp_column(row, "held_retired")?.is_some();
-            moved = !here || path != string_column(row, "provider_relative_locator")?;
+            if !here {
+                destination = HeldPosition::Away;
+            } else if path != string_column(row, "provider_relative_locator")? {
+                destination = HeldPosition::OtherLocal;
+            }
             let end = super::optional_scan_session_id(row, "held_retirement")?;
             let epoch = checked_u64(row, "held_epoch")?;
-            if epoch < u64::from(retired) + u64::from(moved) || end.is_some() && !retired {
+            if epoch < u64::from(retired) + u64::from(destination != HeldPosition::Path)
+                || end.is_some() && !retired
+            {
                 return Err(invalid_publication());
             }
             // A foreign retirement can overlap a local scan. Only a
@@ -738,9 +788,9 @@ impl Lookup {
             held,
             held_size,
             acquire_before,
-            moved,
+            destination,
             local_end,
-            displaced: false,
+            fresh: Route::default(),
             acquired: None,
         })
     }
@@ -753,12 +803,10 @@ impl Lookup {
         occupant: Option<(FileLocationId, u64)>,
         first: Option<u64>,
     ) -> bool {
-        if self.displaced
-            || self.acquire_before.is_some_and(|end| end <= walk.id)
-            || self
-                .held
-                .as_ref()
-                .is_some_and(|held| held.moves < held.arrival + u64::from(self.moved))
+        if self.acquire_before.is_some_and(|end| end <= walk.id)
+            || self.held.as_ref().is_some_and(|held| {
+                held.moves < held.arrival + u64::from(self.destination != HeldPosition::Path)
+            })
             || (first.is_some() && first == self.held_size)
         {
             return false;
@@ -778,41 +826,85 @@ impl Lookup {
         live.occupant(*size)
     }
 
-    // An attributed local retirement follows its own start. An undated
-    // retirement can precede a competing occupant unless a strictly
-    // later exact watermark proves that this file still lived.
-    fn survives_start(&self, id: ScanSessionId, last_exact: Option<ScanSessionId>) -> bool {
-        self.acquire_before.is_none_or(|end| id <= end) && (self.local_end || Some(id) < last_exact)
-    }
-
-    fn require_return(&mut self) {
-        if let (Some(held), Some(cost)) = (&self.held, self.acquired)
-            && held.moves < cost + 2
-        {
-            self.acquired = None;
+    // Seed a fresh acquisition at the path. A previous viable lookup
+    // can still explain the hold when the writer did not require a new one.
+    fn acquire(&mut self) {
+        let entry = self
+            .fresh
+            .path
+            .max(self.held.as_ref().map_or(0, |v| v.arrival));
+        let leave = entry.saturating_add(1);
+        if let Some(route) = &mut self.acquired {
+            route.path = route.path.min(entry);
+            route.local = route.local.min(leave);
+            route.away = route.away.min(leave);
+        } else {
+            self.acquired = Some(Route {
+                path: entry,
+                local: leave,
+                away: leave,
+            });
         }
     }
 
-    // An excluding start can charge both sides of a lookup. An
-    // already allocated file must enter for a new lookup. An earlier
-    // acquisition ending locally needs a departure and return instead,
-    // in addition to whatever it cost to reach that earlier lookup.
+    fn feasible(&self) -> bool {
+        self.acquired.as_ref().is_some_and(|route| {
+            self.held
+                .as_ref()
+                .is_none_or(|held| route.cost(self.destination) <= held.moves)
+        })
+    }
+
     fn start(
         &mut self,
         id: ScanSessionId,
         mark: Option<FileLocationId>,
         high: Option<FileLocationId>,
         last_exact: Option<ScanSessionId>,
+        occupant: Option<FileLocationId>,
     ) {
-        if let Some((live, _)) = &mut self.live {
-            live.observe(mark, high);
-        }
-        let Some(held) = &mut self.held else {
-            return;
-        };
+        let Some(held) = &mut self.held else { return };
         held.observe(mark, high);
-        if Some(held.file) > mark && self.survives_start(id, last_exact) {
-            self.require_return();
+        let on_root = match mark.cmp(&Some(held.file)) {
+            std::cmp::Ordering::Less => Some(false),
+            std::cmp::Ordering::Equal => Some(true),
+            std::cmp::Ordering::Greater => None,
+        };
+        let other = occupant.filter(|&file| file != held.file);
+        if Some(held.file) <= high {
+            self.fresh
+                .constrain(on_root, other.is_some_and(|file| Some(file) <= high));
+        }
+        // An attributed retirement follows its own start. An undated
+        // end can follow the last exact witness immediately.
+        if self.acquire_before.is_none_or(|end| id <= end)
+            && (self.local_end || Some(id) <= last_exact)
+            && let Some(route) = &mut self.acquired
+        {
+            let allocated = high.max(Some(held.file));
+            route.constrain(on_root, other.is_some_and(|file| Some(file) <= allocated));
+        }
+    }
+
+    fn competing_retirement(
+        &mut self,
+        id: ScanSessionId,
+        file: FileLocationId,
+        high: Option<FileLocationId>,
+        last_exact: Option<ScanSessionId>,
+    ) {
+        let Some(held) = &self.held else { return };
+        if file == held.file {
+            return;
+        }
+        if Some(held.file) <= high {
+            self.fresh.constrain(None, true);
+        }
+        if self.acquire_before.is_none_or(|end| id < end)
+            && (self.local_end || Some(id) < last_exact)
+            && let Some(route) = &mut self.acquired
+        {
+            route.constrain(None, true);
         }
     }
 }
@@ -858,24 +950,10 @@ impl<'a> Inheritance<'a> {
             return Err(invalid_publication());
         }
         let lookup = self.lookup.as_mut().ok_or_else(invalid_publication)?;
-        // A competing retirement requires a round trip only when the
-        // hold ends here and survives the completion itself.
-        if tail
-            && !lookup.moved
-            && lookup.acquire_before != Some(scan)
-            && lookup.survives_start(scan, last_exact)
-        {
-            lookup.require_return();
-        }
-        if let Some(held) = &lookup.held {
-            // A prior hold may already have left. A later acquisition
-            // needs room for an arrival as well as the final departure.
-            if held.file != file && Some(held.file) <= self.high && held.fixed(lookup.moved) {
-                lookup.displaced = true;
-            }
-        } else if tail && self.gap != Gap::Definite {
+        lookup.competing_retirement(scan, file, self.high, last_exact);
+        if lookup.held.is_none() && tail && self.gap != Gap::Definite {
             // The lookup follows retirement in the same completion.
-            lookup.acquired = Some(0);
+            lookup.acquire();
         }
         self.gap = Gap::Definite;
         Ok(())
@@ -897,7 +975,9 @@ impl<'a> Inheritance<'a> {
         let mut occupant = None;
         for (&id, start) in starts {
             self.high = self.high.max(start.mark);
-            lookup.start(id, start.mark, self.high, last_exact);
+            if let Some((live, _)) = &mut lookup.live {
+                live.observe(start.mark, self.high);
+            }
             self.retirements.observe(start.mark, self.high);
             let retiree = self.retirements.occupant()?;
             let witness = witnesses.and_then(|files| {
@@ -918,27 +998,20 @@ impl<'a> Inheritance<'a> {
                 return Err(invalid_publication());
             }
             occupant = witness.or(live);
-            if let Some(&(current, _)) = witnesses.and_then(|files| files.get(&id)) {
+            let current = witnesses.and_then(|files| files.get(&id)).copied();
+            if let (Some((file, _)), Some((other, _))) = (occupant, current)
+                && file < other
+            {
                 // The exact ID also proves every smaller ID was allocated.
-                // Two fixed files cannot share this path at the start.
-                if occupant.is_some_and(|(file, _)| file < current) {
-                    return Err(invalid_publication());
-                }
-                if let Some(held) = &lookup.held
-                    && held.file < current
-                {
-                    let returns = !lookup.moved && lookup.survives_start(id, last_exact);
-                    if held.fixed(lookup.moved) {
-                        if returns {
-                            return Err(invalid_publication());
-                        }
-                        lookup.displaced = true;
-                    }
-                    if returns {
-                        lookup.require_return();
-                    }
-                }
+                return Err(invalid_publication());
             }
+            lookup.start(
+                id,
+                start.mark,
+                self.high,
+                last_exact,
+                current.or(occupant).map(|(file, _)| file),
+            );
             if let Some((file, _)) = occupant
                 && Some(file) > start.mark
                 && Some(file) <= self.high
@@ -1004,11 +1077,10 @@ impl<'a> Inheritance<'a> {
             }
             let fresh =
                 changed || indexed && (!matches || self.gap == Gap::Possible || unpublished);
-            if lookup.acquired.is_none()
-                && (fresh && lookup.fits(walk, occupant, None)
-                    || !changed && legacy && lookup.fits(walk, occupant, Some(sighting.size_bytes)))
+            if fresh && lookup.fits(walk, occupant, None)
+                || !changed && legacy && lookup.fits(walk, occupant, Some(sighting.size_bytes))
             {
-                lookup.acquired = Some(lookup.held.as_ref().map_or(0, |bound| bound.arrival));
+                lookup.acquire();
             }
         }
         self.proof &= matches;
@@ -1358,7 +1430,7 @@ impl PublicationPage {
             // rename for after that lookup can pin it here just as firmly.
             if let Some(held) = &lookup.held
                 && Some(held.file) <= walk.location_high_watermark_id
-                && (tail || held.fixed(lookup.moved))
+                && (tail || held.fixed(lookup.destination != HeldPosition::Path))
                 && occupant.is_none_or(|(id, _)| id != held.file)
                 && !self.protected(tx, walk, entry, held.file).await?
             {
@@ -1368,8 +1440,8 @@ impl PublicationPage {
         } else {
             state.gap = Gap::Definite;
         }
-        if tail && lookup.acquired.is_none() && lookup.fits(walk, occupant, None) {
-            lookup.acquired = Some(lookup.held.as_ref().map_or(0, |bound| bound.arrival));
+        if tail && lookup.fits(walk, occupant, None) {
+            lookup.acquire();
         }
         Ok(())
     }
@@ -1560,7 +1632,7 @@ impl PublicationPage {
             || (verified.is_some() && !state.proof)
             || (!bare_missing
                 && verified.is_none()
-                && state.lookup.as_ref().is_none_or(|l| l.acquired.is_none()))
+                && state.lookup.as_ref().is_none_or(|l| !l.feasible()))
         {
             return Err(invalid_publication());
         }
