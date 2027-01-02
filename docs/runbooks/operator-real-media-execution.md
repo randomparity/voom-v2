@@ -552,7 +552,10 @@ A matching relist can lose verification only if the catalog allows a
 change such as a readable omission. A subsequent rename can rule out
 that explanation when it uses the file's only move. For a database error,
 also preserve the retiring scans and earlier start watermarks at the
-original address. Checks at a held file’s final address follow in #1475.
+original address. An exact start can date a file’s last move before
+the first omission, even if a later scan retired it. A spare rename can
+allow the file to arrive at that address later. Checks at a held file’s
+final address follow in #1475.
 Coverage and filters follow in #1464, scheduling in #1463.
 
 To exercise this flow on Linux with FFmpeg, FFprobe and the local debug

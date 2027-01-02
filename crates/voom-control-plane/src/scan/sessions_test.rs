@@ -7428,6 +7428,77 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn inventory_projection_retirement_preserves_a_required_arrival_at_omission() {
+        for history in ["late", "rename", "forced"] {
+            let (f, file, _) = before_required_arrival("a.mkv").await;
+            let cp = &f.cp;
+            if history == "late" {
+                publish_inventory(&f, &["b"], vec![]).await;
+            }
+            move_between_roots(&f, file, f.root_id).await;
+            if history != "late" {
+                publish_inventory(&f, &["b"], vec![]).await;
+            }
+            full_walk_except(&f, "other.mkv").await;
+            publish_inventory(&f, &["b"], vec![]).await;
+            let page = cp.inventory_page(f.root_id, None, 2).await.unwrap();
+            select_entry(&f, page[1].id).await;
+            // A single inbound move dates the final address at the
+            // exact omission start. A spare rename can defer it.
+            if history == "rename" {
+                sqlx::query("UPDATE file_locations SET epoch=epoch+1 WHERE id=?")
+                    .bind(i64::try_from(file).unwrap())
+                    .execute(cp.pool_for_test())
+                    .await
+                    .unwrap();
+            }
+            sqlx::query("UPDATE inventory_entries SET withheld_location_id=NULL WHERE provider_relative_locator='a.mkv'")
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            if history == "forced" {
+                reject_bad_proof(&f).await;
+            } else {
+                assert!(cp.inventory_page(f.root_id, None, 1).await.unwrap()[0].missing);
+                assert!(matches!(
+                    cp.request_inventory_verification(page[0].id, 30).await,
+                    Err(voom_core::VoomError::Conflict(_))
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_projection_retirement_checks_an_arrival_before_the_previous_page_ended() {
+        let (f, file, _) = before_required_arrival("c.mkv").await;
+        for _ in 0..28 {
+            unread_full_walk(&f).await;
+        }
+        move_between_roots(&f, file, f.root_id).await;
+        publish_inventory(&f, &["a", "b"], vec![]).await;
+        seed_rooted_location(&f.cp, f.root_id, "a.mkv").await;
+        full_walk_except(&f, "c.mkv").await;
+        // At the end of the first page A became vacant. C still
+        // needs a rename after the earlier exact start on this root.
+        sqlx::query(
+            "UPDATE file_locations SET provider_relative_locator='a.mkv',epoch=epoch+1 WHERE id=?",
+        )
+        .bind(i64::try_from(file).unwrap())
+        .execute(f.cp.pool_for_test())
+        .await
+        .unwrap();
+        full_walk_except(&f, "other.mkv").await;
+        relist_and_select_b(&f).await;
+        f.cp.inventory_page(f.root_id, None, 1).await.unwrap();
+        sqlx::query("UPDATE file_locations SET epoch=epoch-1 WHERE id=?")
+            .bind(i64::try_from(file).unwrap())
+            .execute(f.cp.pool_for_test())
+            .await
+            .unwrap();
+        reject_bad_proof(&f).await;
+    }
+
+    #[tokio::test]
     async fn inventory_projection_required_arrival_disallows_an_empty_hold() {
         reject_wrong_arrival_hold(false).await;
     }

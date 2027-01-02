@@ -1,8 +1,73 @@
 use super::*;
 
 thread_local! {
+    static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn count_visit() {
+    VISITS.set(VISITS.get() + 1);
+}
+
+fn retiring_files(count: u64) -> Retirements {
+    let mut files = Retirements::default();
+    for id in 1..=count {
+        files.insert(
+            ScanSessionId(id),
+            VisitBound::new(FileLocationId(id), 2 * count + 1),
+            1,
+        );
+    }
+    files
+}
+
+#[test]
+fn inventory_projection_retirement_visits_match_sequential_observations() {
+    // All five-start histories over three distinct IDs and empty starts.
+    for mut history in 0..4_u32.pow(5) {
+        let mut indexed = retiring_files(3);
+        let mut direct = (1..=3)
+            .map(|id| VisitBound::new(FileLocationId(id), 3))
+            .collect::<Vec<_>>();
+        let mut high = None;
+        for _ in 0..5 {
+            let mark = match history % 4 {
+                0 => None,
+                n => Some(FileLocationId(u64::from(n))),
+            };
+            history /= 4;
+            high = high.max(mark);
+            indexed.observe(mark, high);
+            for visit in &mut direct {
+                visit.observe(mark, high);
+                let (actual, _) = &indexed.files[&visit.file];
+                assert_eq!(
+                    (actual.arrival, actual.witnessed),
+                    (visit.arrival, visit.witnessed)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inventory_projection_retirement_work_tracks_starts_and_retirements() {
+    for n in [64, 256, 1024] {
+        let mut files = retiring_files(n);
+        let high = Some(FileLocationId(n));
+        VISITS.set(0);
+        for id in 1..=n {
+            // One low start excludes every pending file. Subsequent
+            // exclusions need only revisit a newly witnessed file.
+            files.observe(None, high);
+            files.observe(high, high);
+            files.retire(high).unwrap();
+            assert_eq!(files.files.len(), usize::try_from(n - id).unwrap());
+        }
+        let updates = u64::try_from(VISITS.get()).unwrap();
+        assert_eq!(updates, 3 * n - 1);
+    }
 }
 
 pub(super) fn count_node() {

@@ -7396,6 +7396,42 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_projection_retirement_dates_the_first_legacy_missing_hold() {
+        let mut w = Walks::new().await;
+        let higher = w.alias("higher.mkv").await;
+        w.legacy(film(1), false).await;
+        w.retire(higher).await;
+        w.legacy(film(1), false).await;
+        w.omit(ScanScope::Inventory).await;
+        w.omit(ScanScope::Full).await;
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        // Mark 2 proves allocation. The empty start then requires
+        // the only move to enter by the omission with mark 1.
+        sqlx::query("UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE id=2")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE file_locations SET epoch=2 WHERE id=?")
+            .bind(w.location)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let id = voom_core::InventoryEntryId(1);
+        SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, id)
+            .await
+            .unwrap();
+        sqlx::query(LOST_HOLD)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let selection = SqliteScanSessionRepo::inventory_selection_in_tx(&mut w.tx, id).await;
+        w.tx.commit().await.unwrap();
+        let listing = w.repo.inventory_page(w.root, None, 1).await;
+        assert!(matches!(selection, Err(VoomError::Database { .. })));
+        assert!(matches!(listing, Err(VoomError::Database { .. })));
+    }
+
+    #[tokio::test]
     async fn inventory_projection_missing_return_depends_on_the_last_exact_start() {
         for (witness, moves, departed, valid) in [
             (false, 0, false, true),

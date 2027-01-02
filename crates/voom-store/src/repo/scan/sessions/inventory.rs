@@ -9,7 +9,7 @@ use crate::{
 };
 use serde::Serialize;
 use sqlx::Row;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use voom_core::{
@@ -557,10 +557,62 @@ pub(super) const NEXT_RETIREMENT: &str =
        AND r.retired_by_scan_session_id>?3
      ORDER BY r.retired_by_scan_session_id LIMIT 1";
 
-struct Retirement {
-    scan: ScanSessionId,
-    file: FileLocationId,
-    fixed_size: Option<u64>,
+// Later retirees may already have spent their last move by the time
+// the preceding retirement vacates this path. Keep their visit costs
+// current while advancing through the starts once.
+#[derive(Default)]
+struct Retirements {
+    order: VecDeque<(ScanSessionId, FileLocationId)>,
+    files: BTreeMap<FileLocationId, (VisitBound, u64)>,
+    pending: BTreeSet<FileLocationId>,
+}
+
+impl Retirements {
+    fn insert(&mut self, scan: ScanSessionId, visit: VisitBound, size: u64) {
+        self.order.push_back((scan, visit.file));
+        self.pending.insert(visit.file);
+        self.files.insert(visit.file, (visit, size));
+    }
+
+    fn observe(&mut self, mark: Option<FileLocationId>, high: Option<FileLocationId>) {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let Some(max) = high else { return };
+        if let Some(id) = mark
+            && let Some((visit, _)) = self.files.get_mut(&id)
+        {
+            visit.observe(mark, high);
+            self.pending.insert(id);
+        }
+        // Once excluded, a file can stay away until its next exact
+        // witness. Every removal pays for one insertion.
+        let range = (mark.map_or(Unbounded, Excluded), Included(max));
+        while let Some(&id) = self.pending.range(range).next() {
+            self.pending.remove(&id);
+            if let Some((visit, _)) = self.files.get_mut(&id) {
+                visit.observe(mark, high);
+            }
+        }
+    }
+
+    fn occupant(&self) -> Result<Option<(FileLocationId, u64)>, VoomError> {
+        let Some((_, file)) = self.order.front() else {
+            return Ok(None);
+        };
+        let (visit, size) = self.files.get(file).ok_or_else(invalid_publication)?;
+        visit.occupant(*size)
+    }
+
+    fn retire(&mut self, high: Option<FileLocationId>) -> Result<FileLocationId, VoomError> {
+        let (_, file) = self.order.pop_front().ok_or_else(invalid_publication)?;
+        self.pending.remove(&file);
+        self.files.remove(&file);
+        // An allocated successor already fixed here at this start
+        // could not have shared the path with the retiring file.
+        if self.occupant()?.is_some_and(|(next, _)| Some(next) <= high) {
+            return Err(invalid_publication());
+        }
+        Ok(file)
+    }
 }
 
 struct DirectSource<'a> {
@@ -597,7 +649,18 @@ impl VisitBound {
         (self.arrival == 0 || self.witnessed) && self.moves == self.arrival + u64::from(leaves)
     }
 
+    // Until its required arrival is witnessed a file can still arrive
+    // later. Callers check when a zero-move file was allocated.
+    fn occupant(&self, size: u64) -> Result<Option<(FileLocationId, u64)>, VoomError> {
+        if self.moves < self.arrival {
+            return Err(invalid_publication());
+        }
+        Ok(self.fixed(false).then_some((self.file, size)))
+    }
+
     fn observe(&mut self, mark: Option<FileLocationId>, high: Option<FileLocationId>) {
+        #[cfg(test)]
+        tests::count_visit();
         if mark == Some(self.file) {
             self.witnessed = true;
         } else if mark < Some(self.file) && Some(self.file) <= high {
@@ -712,13 +775,7 @@ impl Lookup {
         let Some((live, size)) = &self.live else {
             return Ok(None);
         };
-        // A live file must get here eventually. Only a dated arrival
-        // using the last move rules out a later rename. With no moves
-        // at all, fits() still has to check when allocation was proven.
-        if live.moves < live.arrival {
-            return Err(invalid_publication());
-        }
-        Ok(live.fixed(false).then_some((live.file, *size)))
+        live.occupant(*size)
     }
 
     // An attributed local retirement follows its own start. An undated
@@ -761,7 +818,7 @@ impl Lookup {
 }
 
 struct Inheritance<'a> {
-    retirement: Option<Retirement>,
+    retirements: Retirements,
     high: Option<FileLocationId>,
     lookup: Option<Lookup>,
     direct: Option<DirectSource<'a>>,
@@ -778,7 +835,7 @@ impl<'a> Inheritance<'a> {
             .as_ref()
             .is_some_and(|d| d.agrees && d.published != Some(false));
         Self {
-            retirement: None,
+            retirements: Retirements::default(),
             high: None,
             lookup,
             direct,
@@ -796,7 +853,7 @@ impl<'a> Inheritance<'a> {
         tail: bool,
         last_exact: Option<ScanSessionId>,
     ) -> Result<(), VoomError> {
-        let file = self.retirement.take().ok_or_else(invalid_publication)?.file;
+        let file = self.retirements.retire(self.high)?;
         if occupant.is_some_and(|(other, _)| other != file && Some(other) <= self.high) {
             return Err(invalid_publication());
         }
@@ -837,14 +894,12 @@ impl<'a> Inheritance<'a> {
         let Some(lookup) = &mut self.lookup else {
             return Ok(None);
         };
-        let retiree = self
-            .retirement
-            .as_ref()
-            .and_then(|r| r.fixed_size.map(|size| (r.file, size)));
         let mut occupant = None;
         for (&id, start) in starts {
             self.high = self.high.max(start.mark);
             lookup.start(id, start.mark, self.high, last_exact);
+            self.retirements.observe(start.mark, self.high);
+            let retiree = self.retirements.occupant()?;
             let witness = witnesses.and_then(|files| {
                 files
                     .range((Excluded(id), Unbounded))
@@ -1374,8 +1429,8 @@ impl PublicationPage {
             .and_then(|held| self.chronology.last_start.get(&held.file).copied());
         let mut after = lower_bound;
         let mut state = Inheritance::new(direct, lookup);
-        state.retirement = self
-            .next_retirement(tx, last.storage_root_id, &path, after, None)
+        state.retirements = self
+            .retirements(tx, last.storage_root_id, &path, after)
             .await?;
         let sql = page_sql(INHERITANCE_WALKS);
         loop {
@@ -1405,7 +1460,11 @@ impl PublicationPage {
                 starts_after = id;
                 after = id;
                 let seen = super::optional_scan_session_id(row, "scan_session_id")?.is_some();
-                let retired = state.retirement.as_ref().is_some_and(|r| r.scan == id);
+                let retired = state
+                    .retirements
+                    .order
+                    .front()
+                    .is_some_and(|&(scan, _)| scan == id);
                 if checked_u64(row, "retirements")? != u64::from(retired) {
                     return Err(invalid_publication());
                 }
@@ -1432,9 +1491,6 @@ impl PublicationPage {
                             return Err(invalid_publication());
                         }
                         state.retire(id, occupant, tail, last_exact)?;
-                        state.retirement = self
-                            .next_retirement(tx, walk.storage_root_id, &path, id, state.high)
-                            .await?;
                     } else {
                         self.omission(tx, &walk, entry, &mut state, occupant, tail)
                             .await?;
@@ -1499,7 +1555,7 @@ impl PublicationPage {
         let bare_missing = missing
             && held_location(row, verified)?.is_none()
             && !self.has_later_completion(ScanSessionId(checked_u64(row, "last_session_id")?));
-        if state.retirement.is_some()
+        if !state.retirements.order.is_empty()
             || (!missing && state.previous.is_none())
             || (verified.is_some() && !state.proof)
             || (!bare_missing
@@ -1511,53 +1567,47 @@ impl PublicationPage {
         Ok(())
     }
 
-    async fn next_retirement(
+    async fn retirements(
         &self,
         tx: &mut StoreTx<'_>,
         root: StorageRootId,
         path: &str,
-        after: ScanSessionId,
-        prior_high: Option<FileLocationId>,
-    ) -> Result<Option<Retirement>, VoomError> {
-        let row = sqlx::query(NEXT_RETIREMENT)
-            .bind(i64_from_u64(root.0, "retirement root")?)
+        mut after: ScanSessionId,
+    ) -> Result<Retirements, VoomError> {
+        let root = i64_from_u64(root.0, "retirement root")?;
+        let mut files = Retirements::default();
+        // One indexed seek per retirement. Each must advance to a
+        // distinct validated local full walk. The walk checks uniqueness.
+        while let Some(row) = sqlx::query(NEXT_RETIREMENT)
+            .bind(root)
             .bind(path)
             .bind(i64_from_u64(after.0, "retirement session")?)
             .fetch_optional(tx.raw_conn())
             .await
-            .map_err(|e| VoomError::database_context("inventory retirement", e))?;
-        let Some(row) = row else { return Ok(None) };
-        let scan = ScanSessionId(checked_u64(&row, "retired_by_scan_session_id")?);
-        let completed = self
-            .chronology
-            .local
-            .get(&scan)
-            .and_then(|s| s.full_completion)
-            .ok_or_else(invalid_publication)?;
-        let file = FileLocationId(checked_u64(&row, "id")?);
-        let epoch = checked_u64(&row, "epoch")?;
-        if string_column(&row, "address_state")? != "rooted"
-            || epoch == 0
-            || publication_value(timestamp_column(&row, "retired_at"))? != completed
-            || checked_u64(&row, "complete")? != 1
+            .map_err(|e| VoomError::database_context("inventory retirement", e))?
         {
-            return Err(invalid_publication());
-        }
-        // A stationary retiree was here from allocation through the
-        // retiring start, including any earlier verification starts.
-        let fixed_size = if epoch == 1 {
-            if Some(file) <= prior_high {
+            let scan = ScanSessionId(checked_u64(&row, "retired_by_scan_session_id")?);
+            let completed = self
+                .chronology
+                .local
+                .get(&scan)
+                .and_then(|s| s.full_completion)
+                .ok_or_else(invalid_publication)?;
+            let file = FileLocationId(checked_u64(&row, "id")?);
+            let epoch = checked_u64(&row, "epoch")?;
+            if scan <= after
+                || string_column(&row, "address_state")? != "rooted"
+                || epoch == 0
+                || publication_value(timestamp_column(&row, "retired_at"))? != completed
+                || checked_u64(&row, "complete")? != 1
+            {
                 return Err(invalid_publication());
             }
-            Some(required_version_size(&row, "size_bytes")?)
-        } else {
-            None
-        };
-        Ok(Some(Retirement {
-            scan,
-            file,
-            fixed_size,
-        }))
+            let size = required_version_size(&row, "size_bytes")?;
+            files.insert(scan, VisitBound::new(file, epoch - 1), size);
+            after = scan;
+        }
+        Ok(files)
     }
 }
 
