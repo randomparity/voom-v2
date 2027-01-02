@@ -50,9 +50,11 @@ Proposed. Extends [ADR 0192](0192-verification-requests.md).
 > matching relist only if the file it requires could survive. A later
 > rename can use up the only move. An unread path preserves the entry.
 > For a missing entry, check the first feasible lookup after retirement.
-> Check retirements at the original inventory address. #1475 covers
-> held files at their final address. Impossible history stops both readers
-> before a waiting request or event can be written.
+> Apply the same arrival cost to live, held and retiring files at
+> the original address. A later retirement cannot erase an exact
+> arrival that spent the last move before the first omission.
+> #1475 covers held files at their final address. Impossible history
+> stops both readers before a waiting request or event can be written.
 >
 > **Treat each full omission as optional without checking survival.**
 > verified: the [#1471 example](https://github.com/randomparity/voom-v2/issues/1471#issuecomment-8290863975)

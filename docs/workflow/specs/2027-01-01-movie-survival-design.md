@@ -58,7 +58,7 @@ An immobile retiree occupied the path from allocation through that
 walk's start. Reconcile exact starts, other fixed occupants and previous
 retirements across pages. A later immobile successor already allocated
 at the preceding retirement cannot also have occupied the address.
-Keep later arrivals and moved successors possible.
+Keep later arrivals and successors with spare moves possible.
 
 Use the local walk’s validated root, time, count and watermark.
 An attributed retirement needs a unique rooted file at the original
@@ -68,6 +68,35 @@ A different retiree can prevent a fresh hold if the only move must
 follow acquisition. An already acquired missing hold that must still
 end here needs a departure and return around a competing retirement.
 A file that left or retired earlier may keep its original acquisition.
+
+## Movement at the original address
+
+Use the same visit calculation for the live occupant, held file and
+each file later retired at this path. Count epoch increments left after
+retirement. A higher start mark proves allocation of smaller IDs. An
+exact mark also proves presence on this root. A lower mark after
+allocation requires an arrival. After an exact mark it costs a departure
+and a return. Consecutive exclusions may describe the same absence.
+
+A zero-move file stays at its address from allocation. A file that spent
+its last move arriving must occupy its final address once the arrival is
+witnessed. An unwitnessed arrival or a spare rename can allow a later
+arrival at the address. A retiring file must afford the visits through
+its own start. It occupies the address at completion before the missing
+lookup. Apply the same fixed occupancy check at the preceding retirement
+to rule out overlap. Keep earlier viable acquisitions, including an
+undated end when no later exact witness proves survival.
+
+Use the existing indexed retirement cursor to identify the candidates
+before advancing through starts. Track the IDs awaiting exclusion in
+sorted order. At each start remove and update only those strictly above
+the mark through the allocation maximum. An exact witness puts its ID
+back in the set. This accounts for prior starts of every later retiree
+without scanning the prefix again. For S starts and R retirements the
+movement work per path is O((S + R + 1) log(R + 3)) with O(R + 1)
+additional state. Each unique retirement needs a different local full
+walk. Check this as rows are read, bounding the list by local history.
+Keep every movement index inside the projection transaction.
 
 ## Success (C3)
 
